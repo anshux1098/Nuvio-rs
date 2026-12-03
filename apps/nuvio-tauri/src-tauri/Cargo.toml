@@ -1,0 +1,23 @@
+[package]
+name = "nuvio-tauri"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "nuvio_tauri_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+nuvio-core = { path = "../../../crates/nuvio-core" }
+nuvio-engine = { path = "../../../crates/nuvio-engine" }
+nuvio-player = { path = "../../../crates/nuvio-player" }
+nuvio-storage = { path = "../../../crates/nuvio-storage" }
+serde.workspace = true
+serde_json.workspace = true
+tauri = { version = "2", features = [] }
+tauri-plugin-libmpv = "0.3"
+tokio.workspace = true

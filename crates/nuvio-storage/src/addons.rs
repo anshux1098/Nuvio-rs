@@ -1,0 +1,214 @@
+//! Per-profile installed addon persistence with primary-profile inheritance.
+
+use nuvio_core::addon::normalize_manifest_url;
+use rusqlite::{params, OptionalExtension};
+use serde::{Deserialize, Serialize};
+
+use crate::db::StorageDatabase;
+use crate::error::{StorageError, StorageResult};
+use crate::profiles::PRIMARY_PROFILE_INDEX;
+
+/// Installed addon entry scoped to a profile.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstalledAddon {
+    pub profile_id: i32,
+    pub manifest_url: String,
+    pub enabled: bool,
+    pub sort_order: i32,
+}
+
+/// Input payload to install or update an addon entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstalledAddonInput {
+    pub manifest_url: String,
+    pub enabled: bool,
+    pub sort_order: i32,
+}
+
+/// Async repository for per-profile installed Stremio addons.
+#[derive(Debug, Clone)]
+pub struct AddonRepository {
+    db: StorageDatabase,
+}
+
+impl AddonRepository {
+    pub fn new(db: StorageDatabase) -> Self {
+        Self { db }
+    }
+
+    /// Resolves the effective profile ID for reading addons (`1` when `uses_primary_addons = true`).
+    pub async fn effective_profile_id(&self, profile_index: i32) -> StorageResult<i32> {
+        self.db
+            .with_conn(move |conn| resolve_effective_profile_id(conn, profile_index))
+            .await
+    }
+
+    /// Lists installed addons ordered by `sort_order ASC, manifest_url ASC`.
+    /// When `uses_primary_addons = true` on a secondary profile, reads Profile 1's addons.
+    pub async fn list_addons(&self, profile_index: i32) -> StorageResult<Vec<InstalledAddon>> {
+        self.db
+            .with_conn(move |conn| {
+                let effective_id = resolve_effective_profile_id(conn, profile_index)?;
+                let mut stmt = conn.prepare(
+                    "
+                    SELECT profile_id, manifest_url, enabled, sort_order
+                    FROM installed_addons
+                    WHERE profile_id = ?1
+                    ORDER BY sort_order ASC, manifest_url ASC
+                    ",
+                )?;
+                let rows = stmt.query_map([effective_id], |row| {
+                    Ok(InstalledAddon {
+                        profile_id: row.get(0)?,
+                        manifest_url: row.get(1)?,
+                        enabled: row.get::<_, i64>(2)? != 0,
+                        sort_order: row.get(3)?,
+                    })
+                })?;
+                rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+            })
+            .await
+    }
+
+    /// Installs or updates an addon URL for `profile_index`, normalizing the manifest URL.
+    pub async fn upsert_addon(
+        &self,
+        profile_index: i32,
+        input: InstalledAddonInput,
+    ) -> StorageResult<InstalledAddon> {
+        let normalized = normalize_manifest_url(&input.manifest_url)
+            .map_err(|e| StorageError::InvalidInput(e.to_string()))?
+            .to_string();
+
+        self.db
+            .with_conn(move |conn| {
+                conn.execute(
+                    "
+                    INSERT INTO installed_addons (profile_id, manifest_url, enabled, sort_order)
+                    VALUES (?1, ?2, ?3, ?4)
+                    ON CONFLICT(profile_id, manifest_url) DO UPDATE SET
+                        enabled = excluded.enabled,
+                        sort_order = excluded.sort_order
+                    ",
+                    params![
+                        profile_index,
+                        normalized,
+                        input.enabled as i32,
+                        input.sort_order
+                    ],
+                )?;
+                Ok(InstalledAddon {
+                    profile_id: profile_index,
+                    manifest_url: normalized,
+                    enabled: input.enabled,
+                    sort_order: input.sort_order,
+                })
+            })
+            .await
+    }
+
+    pub async fn set_addon_enabled(
+        &self,
+        profile_index: i32,
+        manifest_url: &str,
+        enabled: bool,
+    ) -> StorageResult<bool> {
+        let normalized = normalize_manifest_url(manifest_url)
+            .map_err(|e| StorageError::InvalidInput(e.to_string()))?
+            .to_string();
+
+        self.db
+            .with_conn(move |conn| {
+                let changed = conn.execute(
+                    "
+                    UPDATE installed_addons
+                    SET enabled = ?1
+                    WHERE profile_id = ?2 AND manifest_url = ?3
+                    ",
+                    params![enabled as i32, profile_index, normalized],
+                )?;
+                Ok(changed > 0)
+            })
+            .await
+    }
+
+    pub async fn reorder_addons(
+        &self,
+        profile_index: i32,
+        ordered_urls: &[String],
+    ) -> StorageResult<()> {
+        let normalized_urls: Vec<String> = ordered_urls
+            .iter()
+            .map(|u| {
+                normalize_manifest_url(u)
+                    .map(|parsed| parsed.to_string())
+                    .map_err(|e| StorageError::InvalidInput(e.to_string()))
+            })
+            .collect::<StorageResult<Vec<_>>>()?;
+
+        self.db
+            .with_conn(move |conn| {
+                let tx = conn.transaction()?;
+                for (idx, url) in normalized_urls.iter().enumerate() {
+                    tx.execute(
+                        "
+                        UPDATE installed_addons
+                        SET sort_order = ?1
+                        WHERE profile_id = ?2 AND manifest_url = ?3
+                        ",
+                        params![idx as i32, profile_index, url],
+                    )?;
+                }
+                tx.commit()?;
+                Ok(())
+            })
+            .await
+    }
+
+    pub async fn remove_addon(
+        &self,
+        profile_index: i32,
+        manifest_url: &str,
+    ) -> StorageResult<bool> {
+        let normalized = normalize_manifest_url(manifest_url)
+            .map_err(|e| StorageError::InvalidInput(e.to_string()))?
+            .to_string();
+
+        self.db
+            .with_conn(move |conn| {
+                let deleted = conn.execute(
+                    "
+                    DELETE FROM installed_addons
+                    WHERE profile_id = ?1 AND manifest_url = ?2
+                    ",
+                    params![profile_index, normalized],
+                )?;
+                Ok(deleted > 0)
+            })
+            .await
+    }
+}
+
+fn resolve_effective_profile_id(
+    conn: &rusqlite::Connection,
+    profile_index: i32,
+) -> StorageResult<i32> {
+    if profile_index == PRIMARY_PROFILE_INDEX {
+        return Ok(PRIMARY_PROFILE_INDEX);
+    }
+    let uses_primary: Option<i64> = conn
+        .query_row(
+            "SELECT uses_primary_addons FROM profiles WHERE profile_index = ?1",
+            [profile_index],
+            |row| row.get(0),
+        )
+        .optional()?;
+
+    match uses_primary {
+        Some(1) => Ok(PRIMARY_PROFILE_INDEX),
+        Some(_) => Ok(profile_index),
+        None => Err(StorageError::NotFound(format!(
+            "profile {profile_index} does not exist"
+        ))),
+    }
+}

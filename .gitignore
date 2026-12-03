@@ -1,0 +1,9 @@
+/target
+**/node_modules
+apps/nuvio-tauri/dist
+**/*.rs.bk
+*.db
+*.db-shm
+*.db-wal
+.DS_Store
+Thumbs.db

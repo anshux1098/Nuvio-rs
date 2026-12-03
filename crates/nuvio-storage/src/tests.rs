@@ -1,0 +1,345 @@
+use crate::{
+    AddonRepository, CreateProfileInput, ImageCacheEntryInput, ImageCacheRepository,
+    InstalledAddonInput, LibraryItemInput, LibraryRepository, PlayerSettingsPayload,
+    ProfileRepository, SettingsRepository, StorageDatabase, TrackPreferencePayload,
+    UpsertWatchProgress, WatchProgressRepository,
+};
+
+#[tokio::test]
+async fn seeds_primary_profile_and_enforces_max_six_profiles() {
+    let db = StorageDatabase::open_in_memory().await.expect("open memory db");
+    let profiles = ProfileRepository::new(db);
+
+    let list = profiles.list_profiles().await.expect("list profiles");
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].profile_index, 1);
+    assert_eq!(list[0].name, "Default");
+    assert!(list[0].is_active);
+
+    for idx in 2..=6 {
+        let created = profiles
+            .create_profile(CreateProfileInput {
+                profile_index: None,
+                name: format!("User {idx}"),
+                avatar_color_hex: None,
+                avatar_id: None,
+                avatar_url: None,
+                uses_primary_addons: idx == 2,
+                pin_enabled: false,
+            })
+            .await
+            .expect("create profile");
+        assert_eq!(created.profile_index, idx);
+    }
+
+    let overflow = profiles
+        .create_profile(CreateProfileInput {
+            profile_index: None,
+            name: "User 7".into(),
+            avatar_color_hex: None,
+            avatar_id: None,
+            avatar_url: None,
+            uses_primary_addons: false,
+            pin_enabled: false,
+        })
+        .await;
+    assert!(overflow.is_err());
+
+    let switched = profiles.set_active_profile(2).await.expect("switch profile");
+    assert!(switched.is_active);
+    assert_eq!(profiles.get_active_profile().await.unwrap().profile_index, 2);
+
+    assert!(profiles.delete_profile(1).await.is_err());
+    profiles.delete_profile(2).await.expect("delete profile 2");
+    assert_eq!(profiles.get_active_profile().await.unwrap().profile_index, 1);
+}
+
+#[tokio::test]
+async fn inherits_primary_addons_when_uses_primary_addons_enabled() {
+    let db = StorageDatabase::open_in_memory().await.expect("open memory db");
+    let profiles = ProfileRepository::new(db.clone());
+    let addons = AddonRepository::new(db);
+
+    profiles
+        .create_profile(CreateProfileInput {
+            profile_index: Some(2),
+            name: "Kids".into(),
+            avatar_color_hex: None,
+            avatar_id: None,
+            avatar_url: None,
+            uses_primary_addons: true,
+            pin_enabled: false,
+        })
+        .await
+        .expect("create profile 2");
+
+    profiles
+        .create_profile(CreateProfileInput {
+            profile_index: Some(3),
+            name: "Custom".into(),
+            avatar_color_hex: None,
+            avatar_id: None,
+            avatar_url: None,
+            uses_primary_addons: false,
+            pin_enabled: false,
+        })
+        .await
+        .expect("create profile 3");
+
+    addons
+        .upsert_addon(
+            1,
+            InstalledAddonInput {
+                manifest_url: "stremio://v3-cinemeta.strem.io".into(),
+                enabled: true,
+                sort_order: 1,
+            },
+        )
+        .await
+        .unwrap();
+    addons
+        .upsert_addon(
+            1,
+            InstalledAddonInput {
+                manifest_url: "https://addon-a.test/manifest.json".into(),
+                enabled: false,
+                sort_order: 0,
+            },
+        )
+        .await
+        .unwrap();
+
+    let p2_addons = addons.list_addons(2).await.unwrap();
+    assert_eq!(p2_addons.len(), 2);
+    assert_eq!(p2_addons[0].manifest_url, "https://addon-a.test/manifest.json");
+    assert_eq!(p2_addons[1].manifest_url, "https://v3-cinemeta.strem.io/manifest.json");
+
+    let p3_addons = addons.list_addons(3).await.unwrap();
+    assert!(p3_addons.is_empty());
+}
+
+#[tokio::test]
+async fn watch_progress_enforces_thresholds_and_completion() {
+    let db = StorageDatabase::open_in_memory().await.expect("open memory db");
+    let wp = WatchProgressRepository::new(db);
+
+    // Below 1_000 ms position -> ignored
+    let too_short_pos = wp
+        .upsert_progress(
+            1,
+            UpsertWatchProgress {
+                content_id: "tt1".into(),
+                content_type: "movie".into(),
+                video_id: "tt1".into(),
+                title: "Movie".into(),
+                poster: None,
+                season_number: None,
+                episode_number: None,
+                episode_title: None,
+                position_ms: 999,
+                duration_ms: 5_000_000,
+                is_ended: false,
+                last_updated_epoch_ms: Some(100),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(too_short_pos.is_none());
+
+    // Placeholder duration 1..=120_999 ms -> ignored
+    let placeholder = wp
+        .upsert_progress(
+            1,
+            UpsertWatchProgress {
+                content_id: "tt2".into(),
+                content_type: "movie".into(),
+                video_id: "tt2".into(),
+                title: "Placeholder".into(),
+                poster: None,
+                season_number: None,
+                episode_number: None,
+                episode_title: None,
+                position_ms: 15_000,
+                duration_ms: 120_999,
+                is_ended: false,
+                last_updated_epoch_ms: Some(200),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(placeholder.is_none());
+
+    // Valid in-progress episode -> stored and appears in Continue Watching
+    let ep = wp
+        .upsert_progress(
+            1,
+            UpsertWatchProgress {
+                content_id: "tt0944947".into(),
+                content_type: "series".into(),
+                video_id: "tt0944947:1:2".into(),
+                title: "Show".into(),
+                poster: None,
+                season_number: Some(1),
+                episode_number: Some(2),
+                episode_title: Some("Ep 2".into()),
+                position_ms: 600_000,
+                duration_ms: 3_000_000,
+                is_ended: false,
+                last_updated_epoch_ms: Some(300),
+            },
+        )
+        .await
+        .unwrap()
+        .expect("stored");
+    assert_eq!(ep.progress_key, "tt0944947_s1e2");
+    assert!(!ep.is_completed);
+    assert_eq!(wp.list_continue_watching(1).await.unwrap().len(), 1);
+
+    // >= 90% -> auto-completed and excluded from Continue Watching
+    let finished = wp
+        .upsert_progress(
+            1,
+            UpsertWatchProgress {
+                content_id: "tt0944947".into(),
+                content_type: "series".into(),
+                video_id: "tt0944947:1:2".into(),
+                title: "Show".into(),
+                poster: None,
+                season_number: Some(1),
+                episode_number: Some(2),
+                episode_title: Some("Ep 2".into()),
+                position_ms: 2_700_000,
+                duration_ms: 3_000_000,
+                is_ended: false,
+                last_updated_epoch_ms: Some(400),
+            },
+        )
+        .await
+        .unwrap()
+        .expect("updated");
+    assert!(finished.is_completed);
+    assert!(wp.list_continue_watching(1).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn library_and_settings_crud_work_per_profile() {
+    let db = StorageDatabase::open_in_memory().await.expect("open memory db");
+    let lib = LibraryRepository::new(db.clone());
+    let settings = SettingsRepository::new(db);
+
+    let saved = lib
+        .upsert_item(
+            1,
+            LibraryItemInput {
+                content_id: "tt0133093".into(),
+                content_type: "Movie".into(),
+                name: "The Matrix".into(),
+                poster: Some("https://img/poster.jpg".into()),
+                banner: None,
+                logo: None,
+                description: None,
+                release_info: Some("1999".into()),
+                imdb_rating: Some("8.7".into()),
+                genres: vec!["Action".into(), "Sci-Fi".into()],
+                addon_base_url: None,
+                saved_at_epoch_ms: Some(1000),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(saved.item_key, "movie:tt0133093");
+    assert_eq!(lib.list_items(1).await.unwrap().len(), 1);
+    assert!(lib.get_item(1, "movie", "tt0133093").await.unwrap().is_some());
+    assert!(lib.remove_item(1, "movie", "tt0133093").await.unwrap());
+    assert!(lib.list_items(1).await.unwrap().is_empty());
+
+    let mut ps = PlayerSettingsPayload::default();
+    ps.resize_mode = "Zoom".into();
+    ps.subtitle_font_size_sp = 24;
+    settings.save_player_settings(1, &ps).await.unwrap();
+    let loaded_ps = settings.get_player_settings(1).await.unwrap();
+    assert_eq!(loaded_ps.resize_mode, "Zoom");
+    assert_eq!(loaded_ps.subtitle_font_size_sp, 24);
+
+    let tp = TrackPreferencePayload {
+        subtitle_type: Some("ADDON".into()),
+        subtitle_language: Some("eng".into()),
+        subtitle_delay_ms: -300,
+        ..Default::default()
+    };
+    settings
+        .save_track_preference(1, "tt0133093", &tp)
+        .await
+        .unwrap();
+    let loaded_tp = settings
+        .get_track_preference(1, "tt0133093")
+        .await
+        .unwrap()
+        .expect("track pref");
+    assert_eq!(loaded_tp.subtitle_delay_ms, -300);
+}
+
+#[tokio::test]
+async fn image_cache_evicts_lru_entries_over_byte_budget() {
+    let db = StorageDatabase::open_in_memory().await.expect("open memory db");
+    let cache = ImageCacheRepository::new(db);
+
+    let temp_dir = std::env::temp_dir().join(format!("nuvio-img-lru-{}", std::process::id()));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let p1 = temp_dir.join("1.jpg");
+    let p2 = temp_dir.join("2.jpg");
+    let p3 = temp_dir.join("3.jpg");
+    std::fs::write(&p1, b"aaaa").unwrap();
+    std::fs::write(&p2, b"bbbb").unwrap();
+    std::fs::write(&p3, b"cccc").unwrap();
+
+    cache
+        .record_access(
+            ImageCacheEntryInput {
+                url: "https://img/1.jpg".into(),
+                file_path: p1.to_string_lossy().into_owned(),
+                size_bytes: 500,
+                last_accessed_epoch_ms: Some(10),
+            },
+            1_000,
+        )
+        .await
+        .unwrap();
+    cache
+        .record_access(
+            ImageCacheEntryInput {
+                url: "https://img/2.jpg".into(),
+                file_path: p2.to_string_lossy().into_owned(),
+                size_bytes: 400,
+                last_accessed_epoch_ms: Some(20),
+            },
+            1_000,
+        )
+        .await
+        .unwrap();
+
+    // Refresh 1.jpg so 2.jpg becomes the least-recently-used item
+    assert!(cache.touch("https://img/1.jpg", Some(30)).await.unwrap());
+
+    let evicted = cache
+        .record_access(
+            ImageCacheEntryInput {
+                url: "https://img/3.jpg".into(),
+                file_path: p3.to_string_lossy().into_owned(),
+                size_bytes: 400,
+                last_accessed_epoch_ms: Some(40),
+            },
+            1_000,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(evicted, vec!["https://img/2.jpg"]);
+    assert!(!p2.exists());
+    assert!(p1.exists());
+    assert!(p3.exists());
+    assert_eq!(cache.total_bytes().await.unwrap(), 900);
+    assert!(cache.get_entry("https://img/2.jpg").await.unwrap().is_none());
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}

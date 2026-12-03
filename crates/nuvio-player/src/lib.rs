@@ -1,0 +1,19 @@
+//! Media playback controller (libmpv boundary), track management, and playback events.
+//!
+//! This crate has zero UI or Tauri dependencies.
+
+pub mod commands;
+pub mod config;
+pub mod controller;
+pub mod error;
+pub mod events;
+pub mod snapshot;
+pub mod tracks;
+
+pub use commands::{clamp_speed, clamp_volume, PlayerCommand, MAX_SPEED, MAX_VOLUME, MIN_SPEED, MIN_VOLUME};
+pub use config::MpvLaunchConfig;
+pub use controller::{AspectMode, PlayerController};
+pub use error::{PlayerError, PlayerResult};
+pub use events::PlaybackEvent;
+pub use snapshot::PlayerSnapshot;
+pub use tracks::{parse_mpv_track_list, MediaTrack, ParsedTracks, TrackKind};

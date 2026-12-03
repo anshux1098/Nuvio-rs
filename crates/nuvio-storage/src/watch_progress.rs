@@ -1,0 +1,287 @@
+//! Per-profile watch progress persistence enforcing threshold and completion rules.
+
+use rusqlite::{params, OptionalExtension, Row};
+use serde::{Deserialize, Serialize};
+
+use crate::db::{now_epoch_ms, StorageDatabase};
+use crate::error::StorageResult;
+
+pub const MIN_STORED_POSITION_MS: i64 = 1_000;
+pub const PLACEHOLDER_MIN_DURATION_MS: i64 = 1;
+pub const PLACEHOLDER_MAX_DURATION_MS: i64 = 120_999;
+pub const COMPLETION_PERCENT_THRESHOLD: f64 = 90.0;
+
+/// Stored playback resume entry for a movie or episode.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WatchProgressEntry {
+    pub profile_id: i32,
+    pub progress_key: String,
+    pub content_id: String,
+    pub content_type: String,
+    pub video_id: String,
+    pub title: String,
+    pub poster: Option<String>,
+    pub season_number: Option<i32>,
+    pub episode_number: Option<i32>,
+    pub episode_title: Option<String>,
+    pub position_ms: i64,
+    pub duration_ms: i64,
+    pub progress_percent: f64,
+    pub is_completed: bool,
+    pub last_updated_epoch_ms: i64,
+}
+
+/// Input payload for recording playback progress.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UpsertWatchProgress {
+    pub content_id: String,
+    pub content_type: String,
+    pub video_id: String,
+    pub title: String,
+    pub poster: Option<String>,
+    pub season_number: Option<i32>,
+    pub episode_number: Option<i32>,
+    pub episode_title: Option<String>,
+    pub position_ms: i64,
+    pub duration_ms: i64,
+    pub is_ended: bool,
+    pub last_updated_epoch_ms: Option<i64>,
+}
+
+/// Builds the canonical progress key (`"{content_id}_s{s}e{e}"` or `"{content_id}"`).
+pub fn build_progress_key(
+    content_id: &str,
+    season_number: Option<i32>,
+    episode_number: Option<i32>,
+) -> String {
+    match (season_number, episode_number) {
+        (Some(s), Some(e)) => format!("{content_id}_s{s}e{e}"),
+        _ => content_id.to_string(),
+    }
+}
+
+/// Returns true if duration is not a short placeholder (`1..=120_999` ms).
+pub const fn is_short_placeholder_duration(duration_ms: i64) -> bool {
+    duration_ms >= PLACEHOLDER_MIN_DURATION_MS && duration_ms <= PLACEHOLDER_MAX_DURATION_MS
+}
+
+/// Returns true if progress meets Nuvio's storage threshold (`>= 1_000` ms and non-placeholder).
+pub const fn should_store_progress(position_ms: i64, duration_ms: i64) -> bool {
+    position_ms >= MIN_STORED_POSITION_MS && !is_short_placeholder_duration(duration_ms)
+}
+
+/// Computes normalized progress percentage (`0.0..=100.0`) and completion status (`>= 90%`).
+pub fn compute_completion(position_ms: i64, duration_ms: i64, is_ended: bool) -> (f64, bool) {
+    let pct = if duration_ms > 0 {
+        ((position_ms as f64 / duration_ms as f64) * 100.0).clamp(0.0, 100.0)
+    } else if is_ended {
+        100.0
+    } else {
+        0.0
+    };
+    let completed = !is_short_placeholder_duration(duration_ms)
+        && (is_ended || pct >= COMPLETION_PERCENT_THRESHOLD);
+    (pct, completed)
+}
+
+fn map_progress_row(row: &Row<'_>) -> rusqlite::Result<WatchProgressEntry> {
+    Ok(WatchProgressEntry {
+        profile_id: row.get(0)?,
+        progress_key: row.get(1)?,
+        content_id: row.get(2)?,
+        content_type: row.get(3)?,
+        video_id: row.get(4)?,
+        title: row.get(5)?,
+        poster: row.get(6)?,
+        season_number: row.get(7)?,
+        episode_number: row.get(8)?,
+        episode_title: row.get(9)?,
+        position_ms: row.get(10)?,
+        duration_ms: row.get(11)?,
+        progress_percent: row.get(12)?,
+        is_completed: row.get::<_, i64>(13)? != 0,
+        last_updated_epoch_ms: row.get(14)?,
+    })
+}
+
+/// Async repository for per-profile watch progress and Continue Watching queries.
+#[derive(Debug, Clone)]
+pub struct WatchProgressRepository {
+    db: StorageDatabase,
+}
+
+impl WatchProgressRepository {
+    pub fn new(db: StorageDatabase) -> Self {
+        Self { db }
+    }
+
+    /// Upserts playback progress if it satisfies storage thresholds; returns `Ok(None)` if ignored.
+    pub async fn upsert_progress(
+        &self,
+        profile_index: i32,
+        input: UpsertWatchProgress,
+    ) -> StorageResult<Option<WatchProgressEntry>> {
+        if !should_store_progress(input.position_ms, input.duration_ms) {
+            return Ok(None);
+        }
+
+        let progress_key = build_progress_key(
+            &input.content_id,
+            input.season_number,
+            input.episode_number,
+        );
+        let (progress_percent, is_completed) =
+            compute_completion(input.position_ms, input.duration_ms, input.is_ended);
+        let updated_at = input.last_updated_epoch_ms.unwrap_or_else(now_epoch_ms);
+
+        self.db
+            .with_conn(move |conn| {
+                conn.execute(
+                    "
+                    INSERT INTO watch_progress (
+                        profile_id, progress_key, content_id, content_type, video_id,
+                        title, poster, season_number, episode_number, episode_title,
+                        position_ms, duration_ms, progress_percent, is_completed,
+                        last_updated_epoch_ms
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                    ON CONFLICT(profile_id, progress_key) DO UPDATE SET
+                        video_id = excluded.video_id,
+                        title = excluded.title,
+                        poster = excluded.poster,
+                        episode_title = excluded.episode_title,
+                        position_ms = excluded.position_ms,
+                        duration_ms = excluded.duration_ms,
+                        progress_percent = excluded.progress_percent,
+                        is_completed = excluded.is_completed,
+                        last_updated_epoch_ms = excluded.last_updated_epoch_ms
+                    ",
+                    params![
+                        profile_index,
+                        progress_key,
+                        input.content_id,
+                        input.content_type,
+                        input.video_id,
+                        input.title,
+                        input.poster,
+                        input.season_number,
+                        input.episode_number,
+                        input.episode_title,
+                        input.position_ms,
+                        input.duration_ms,
+                        progress_percent,
+                        is_completed as i32,
+                        updated_at
+                    ],
+                )?;
+
+                Ok(Some(WatchProgressEntry {
+                    profile_id: profile_index,
+                    progress_key,
+                    content_id: input.content_id,
+                    content_type: input.content_type,
+                    video_id: input.video_id,
+                    title: input.title,
+                    poster: input.poster,
+                    season_number: input.season_number,
+                    episode_number: input.episode_number,
+                    episode_title: input.episode_title,
+                    position_ms: input.position_ms,
+                    duration_ms: input.duration_ms,
+                    progress_percent,
+                    is_completed,
+                    last_updated_epoch_ms: updated_at,
+                }))
+            })
+            .await
+    }
+
+    pub async fn get_progress(
+        &self,
+        profile_index: i32,
+        progress_key: &str,
+    ) -> StorageResult<Option<WatchProgressEntry>> {
+        let key = progress_key.to_string();
+        self.db
+            .with_conn(move |conn| {
+                conn.query_row(
+                    "
+                    SELECT profile_id, progress_key, content_id, content_type, video_id,
+                           title, poster, season_number, episode_number, episode_title,
+                           position_ms, duration_ms, progress_percent, is_completed,
+                           last_updated_epoch_ms
+                    FROM watch_progress
+                    WHERE profile_id = ?1 AND progress_key = ?2
+                    ",
+                    params![profile_index, key],
+                    map_progress_row,
+                )
+                .optional()
+                .map_err(Into::into)
+            })
+            .await
+    }
+
+    /// Lists incomplete, resumable items ordered most-recently-watched first.
+    pub async fn list_continue_watching(
+        &self,
+        profile_index: i32,
+    ) -> StorageResult<Vec<WatchProgressEntry>> {
+        self.db
+            .with_conn(move |conn| {
+                let mut stmt = conn.prepare(
+                    "
+                    SELECT profile_id, progress_key, content_id, content_type, video_id,
+                           title, poster, season_number, episode_number, episode_title,
+                           position_ms, duration_ms, progress_percent, is_completed,
+                           last_updated_epoch_ms
+                    FROM watch_progress
+                    WHERE profile_id = ?1 AND is_completed = 0 AND position_ms > 0
+                    ORDER BY last_updated_epoch_ms DESC
+                    ",
+                )?;
+                let rows = stmt.query_map([profile_index], map_progress_row)?;
+                rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+            })
+            .await
+    }
+
+    pub async fn list_all_progress(
+        &self,
+        profile_index: i32,
+    ) -> StorageResult<Vec<WatchProgressEntry>> {
+        self.db
+            .with_conn(move |conn| {
+                let mut stmt = conn.prepare(
+                    "
+                    SELECT profile_id, progress_key, content_id, content_type, video_id,
+                           title, poster, season_number, episode_number, episode_title,
+                           position_ms, duration_ms, progress_percent, is_completed,
+                           last_updated_epoch_ms
+                    FROM watch_progress
+                    WHERE profile_id = ?1
+                    ORDER BY last_updated_epoch_ms DESC
+                    ",
+                )?;
+                let rows = stmt.query_map([profile_index], map_progress_row)?;
+                rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+            })
+            .await
+    }
+
+    pub async fn remove_progress(
+        &self,
+        profile_index: i32,
+        progress_key: &str,
+    ) -> StorageResult<bool> {
+        let key = progress_key.to_string();
+        self.db
+            .with_conn(move |conn| {
+                let deleted = conn.execute(
+                    "DELETE FROM watch_progress WHERE profile_id = ?1 AND progress_key = ?2",
+                    params![profile_index, key],
+                )?;
+                Ok(deleted > 0)
+            })
+            .await
+    }
+}
