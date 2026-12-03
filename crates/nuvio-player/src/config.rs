@@ -16,11 +16,15 @@ pub struct MpvLaunchConfig {
     pub vo: String,
     pub gpu_api: String,
     pub hwdec: String,
-    pub d3d11va_zero_copy: String,
-    pub swapchain_depth: u8,
+    pub hwdec_extra_frames: u8,
     pub vd_lavc_threads: u8,
+    pub scale: String,
+    pub dscale: String,
     pub cscale: String,
     pub linear_downscaling: String,
+    pub hdr_compute_peak: String,
+    pub fbo_format: String,
+    pub dither_depth: String,
     pub icc_profile_auto: String,
     pub tone_mapping: String,
     pub volume_max: u16,
@@ -40,12 +44,16 @@ impl Default for MpvLaunchConfig {
             sub_ass_override: "no".to_string(),
             vo: "gpu".to_string(),
             gpu_api: "d3d11".to_string(),
-            hwdec: "d3d11va,auto-safe".to_string(),
-            d3d11va_zero_copy: "yes".to_string(),
-            swapchain_depth: 2,
+            hwdec: "auto-safe".to_string(),
+            hwdec_extra_frames: 2,
             vd_lavc_threads: 4,
+            scale: "bilinear".to_string(),
+            dscale: "bilinear".to_string(),
             cscale: "bilinear".to_string(),
             linear_downscaling: "no".to_string(),
+            hdr_compute_peak: "no".to_string(),
+            fbo_format: "rgb10_a2".to_string(),
+            dither_depth: "no".to_string(),
             icc_profile_auto: "no".to_string(),
             tone_mapping: "bt.2390".to_string(),
             volume_max: 200,
@@ -89,16 +97,20 @@ impl MpvLaunchConfig {
             opts.insert("gpu-api".to_string(), json!(self.gpu_api));
             opts.insert("hwdec".to_string(), json!(self.hwdec));
             opts.insert(
-                "d3d11va-zero-copy".to_string(),
-                json!(self.d3d11va_zero_copy),
+                "hwdec-extra-frames".to_string(),
+                json!(self.hwdec_extra_frames),
             );
-            opts.insert("swapchain-depth".to_string(), json!(self.swapchain_depth));
             opts.insert("vd-lavc-threads".to_string(), json!(self.vd_lavc_threads));
+            opts.insert("scale".to_string(), json!(self.scale));
+            opts.insert("dscale".to_string(), json!(self.dscale));
             opts.insert("cscale".to_string(), json!(self.cscale));
             opts.insert(
                 "linear-downscaling".to_string(),
                 json!(self.linear_downscaling),
             );
+            opts.insert("hdr-compute-peak".to_string(), json!(self.hdr_compute_peak));
+            opts.insert("fbo-format".to_string(), json!(self.fbo_format));
+            opts.insert("dither-depth".to_string(), json!(self.dither_depth));
             opts.insert("icc-profile-auto".to_string(), json!(self.icc_profile_auto));
             opts.insert("demuxer-max-bytes".to_string(), json!(self.demuxer_max_bytes));
             opts.insert(
@@ -116,11 +128,6 @@ impl MpvLaunchConfig {
             } else {
                 self.vo.as_str()
             };
-            let hwdec = if self.hwdec == "d3d11va,auto-safe" {
-                "auto-safe"
-            } else {
-                self.hwdec.as_str()
-            };
             let demuxer_max_bytes = if self.demuxer_max_bytes == "32MiB" {
                 "150MiB"
             } else {
@@ -132,7 +139,7 @@ impl MpvLaunchConfig {
                 self.demuxer_max_back_bytes.as_str()
             };
             opts.insert("vo".to_string(), json!(vo));
-            opts.insert("hwdec".to_string(), json!(hwdec));
+            opts.insert("hwdec".to_string(), json!(self.hwdec));
             opts.insert("demuxer-max-bytes".to_string(), json!(demuxer_max_bytes));
             opts.insert(
                 "demuxer-max-back-bytes".to_string(),
@@ -156,12 +163,16 @@ mod tests {
         assert_eq!(cfg.sub_ass_override, "no");
         assert_eq!(cfg.vo, "gpu");
         assert_eq!(cfg.gpu_api, "d3d11");
-        assert_eq!(cfg.hwdec, "d3d11va,auto-safe");
-        assert_eq!(cfg.d3d11va_zero_copy, "yes");
-        assert_eq!(cfg.swapchain_depth, 2);
+        assert_eq!(cfg.hwdec, "auto-safe");
+        assert_eq!(cfg.hwdec_extra_frames, 2);
         assert_eq!(cfg.vd_lavc_threads, 4);
+        assert_eq!(cfg.scale, "bilinear");
+        assert_eq!(cfg.dscale, "bilinear");
         assert_eq!(cfg.cscale, "bilinear");
         assert_eq!(cfg.linear_downscaling, "no");
+        assert_eq!(cfg.hdr_compute_peak, "no");
+        assert_eq!(cfg.fbo_format, "rgb10_a2");
+        assert_eq!(cfg.dither_depth, "no");
         assert_eq!(cfg.icc_profile_auto, "no");
         assert_eq!(cfg.tone_mapping, "bt.2390");
         assert_eq!(cfg.volume_max, 200);
@@ -176,21 +187,21 @@ mod tests {
         assert_eq!(opts.get("volume-max").and_then(|v| v.as_u64()), Some(200));
         assert_eq!(opts.get("vo").and_then(|v| v.as_str()), Some("gpu"));
         assert_eq!(opts.get("gpu-api").and_then(|v| v.as_str()), Some("d3d11"));
+        assert_eq!(opts.get("hwdec").and_then(|v| v.as_str()), Some("auto-safe"));
         assert_eq!(
-            opts.get("hwdec").and_then(|v| v.as_str()),
-            Some("d3d11va,auto-safe")
-        );
-        assert_eq!(
-            opts.get("d3d11va-zero-copy").and_then(|v| v.as_str()),
-            Some("yes")
-        );
-        assert_eq!(
-            opts.get("swapchain-depth").and_then(|v| v.as_u64()),
+            opts.get("hwdec-extra-frames").and_then(|v| v.as_u64()),
             Some(2)
         );
+        assert!(!opts.contains_key("d3d11va-zero-copy"));
+        assert!(!opts.contains_key("swapchain-depth"));
         assert_eq!(
             opts.get("vd-lavc-threads").and_then(|v| v.as_u64()),
             Some(4)
+        );
+        assert_eq!(opts.get("scale").and_then(|v| v.as_str()), Some("bilinear"));
+        assert_eq!(
+            opts.get("dscale").and_then(|v| v.as_str()),
+            Some("bilinear")
         );
         assert_eq!(
             opts.get("cscale").and_then(|v| v.as_str()),
@@ -198,6 +209,18 @@ mod tests {
         );
         assert_eq!(
             opts.get("linear-downscaling").and_then(|v| v.as_str()),
+            Some("no")
+        );
+        assert_eq!(
+            opts.get("hdr-compute-peak").and_then(|v| v.as_str()),
+            Some("no")
+        );
+        assert_eq!(
+            opts.get("fbo-format").and_then(|v| v.as_str()),
+            Some("rgb10_a2")
+        );
+        assert_eq!(
+            opts.get("dither-depth").and_then(|v| v.as_str()),
             Some("no")
         );
         assert_eq!(

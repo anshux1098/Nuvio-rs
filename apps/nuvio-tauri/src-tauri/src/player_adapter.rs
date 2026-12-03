@@ -244,29 +244,6 @@ async fn ensure_initialized<R: Runtime>(
     }
 }
 
-fn parse_demuxer_cache_bytes(raw: &Value) -> (u64, u64) {
-    let parsed_storage;
-    let obj = match raw {
-        Value::Object(map) => map,
-        Value::String(text) => {
-            parsed_storage = serde_json::from_str::<Value>(text).unwrap_or(Value::Null);
-            let Some(map) = parsed_storage.as_object() else {
-                return (0, 0);
-            };
-            map
-        }
-        _ => return (0, 0),
-    };
-
-    let read_u64 = |key: &str| -> u64 {
-        obj.get(key)
-            .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f.max(0.0) as u64)))
-            .unwrap_or(0)
-    };
-
-    (read_u64("total-bytes"), read_u64("fw-bytes"))
-}
-
 #[cfg(target_os = "windows")]
 fn process_memory_mib() -> Option<(f64, f64)> {
     #[repr(C)]
@@ -329,7 +306,7 @@ fn process_memory_mib() -> Option<(f64, f64)> {
 
 async fn log_playback_telemetry<R: Runtime>(app: &AppHandle<R>) {
     let app_clone = app.clone();
-    let Ok((vo, hwdec, width, height, total_bytes, fw_bytes)) = run_mpv_blocking(move || {
+    let Ok((vo, hwdec, width, height, total_bytes, fw_bytes, cache_dur)) = run_mpv_blocking(move || {
         let mpv = app_clone.mpv();
         let get_str = |name: &str, default: &str| -> String {
             mpv.get_property(name.to_string(), "string".to_string(), MAIN_WINDOW_LABEL)
@@ -344,29 +321,24 @@ async fn log_playback_telemetry<R: Runtime>(app: &AppHandle<R>) {
                 .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)))
                 .unwrap_or(0)
         };
+        let get_f64 = |name: &str| -> f64 {
+            mpv.get_property(name.to_string(), "double".to_string(), MAIN_WINDOW_LABEL)
+                .ok()
+                .and_then(|v| v.as_f64())
+                .filter(|v| v.is_finite())
+                .unwrap_or(0.0)
+        };
 
         let vo = get_str("vo-configured", "unknown");
         let hwdec = get_str("hwdec-current", "none");
         let width = get_i64("video-params/w");
         let height = get_i64("video-params/h");
+        // Query scalar sub-properties rather than nested `demuxer-cache-state` node maps.
+        let total_bytes = get_i64("demuxer-cache-state/total-bytes").max(0) as u64;
+        let fw_bytes = get_i64("demuxer-cache-state/fw-bytes").max(0) as u64;
+        let cache_dur = get_f64("demuxer-cache-duration").max(0.0);
 
-        let cache_raw = mpv
-            .get_property(
-                "demuxer-cache-state".to_string(),
-                "node".to_string(),
-                MAIN_WINDOW_LABEL,
-            )
-            .or_else(|_| {
-                mpv.get_property(
-                    "demuxer-cache-state".to_string(),
-                    "string".to_string(),
-                    MAIN_WINDOW_LABEL,
-                )
-            })
-            .unwrap_or(Value::Null);
-        let (total_bytes, fw_bytes) = parse_demuxer_cache_bytes(&cache_raw);
-
-        Ok((vo, hwdec, width, height, total_bytes, fw_bytes))
+        Ok((vo, hwdec, width, height, total_bytes, fw_bytes, cache_dur))
     })
     .await
     else {
@@ -378,12 +350,12 @@ async fn log_playback_telemetry<R: Runtime>(app: &AppHandle<R>) {
     let fw_mib = fw_bytes as f64 / MIB;
     match process_memory_mib() {
         Some((ws_mib, priv_mib)) => eprintln!(
-            "[nuvio-telemetry] vo={} hwdec={} res={}x{} cache_total={:.2}MiB cache_fw={:.2}MiB ws={:.2}MiB private={:.2}MiB",
-            vo, hwdec, width, height, total_mib, fw_mib, ws_mib, priv_mib
+            "[nuvio-telemetry] vo={} hwdec={} res={}x{} cache_total={:.2}MiB cache_fw={:.2}MiB cache_dur={:.1}s ws={:.2}MiB private={:.2}MiB",
+            vo, hwdec, width, height, total_mib, fw_mib, cache_dur, ws_mib, priv_mib
         ),
         None => eprintln!(
-            "[nuvio-telemetry] vo={} hwdec={} res={}x{} cache_total={:.2}MiB cache_fw={:.2}MiB",
-            vo, hwdec, width, height, total_mib, fw_mib
+            "[nuvio-telemetry] vo={} hwdec={} res={}x{} cache_total={:.2}MiB cache_fw={:.2}MiB cache_dur={:.1}s",
+            vo, hwdec, width, height, total_mib, fw_mib, cache_dur
         ),
     }
 }
@@ -696,11 +668,8 @@ pub async fn player_destroy<R: Runtime>(
 #[cfg(test)]
 mod tests {
     use nuvio_player::{MpvLaunchConfig, PlayerSnapshot};
-    use serde_json::json;
 
-    use super::{
-        build_mpv_config, map_mpv_error, parse_demuxer_cache_bytes, should_emit_snapshot,
-    };
+    use super::{build_mpv_config, map_mpv_error, should_emit_snapshot};
 
     #[test]
     fn builds_mpv_config_with_observed_properties() {
@@ -753,18 +722,6 @@ mod tests {
             paused: false,
             ..PlayerSnapshot::default()
         }), &snap2));
-    }
-
-    #[test]
-    fn parses_demuxer_cache_state_object_and_json_string() {
-        let obj = json!({ "total-bytes": 16_777_216u64, "fw-bytes": 8_388_608u64 });
-        assert_eq!(
-            parse_demuxer_cache_bytes(&obj),
-            (16_777_216, 8_388_608)
-        );
-
-        let text = json!(r#"{"total-bytes": 1048576, "fw-bytes": 524288}"#);
-        assert_eq!(parse_demuxer_cache_bytes(&text), (1_048_576, 524_288));
     }
 
     #[cfg(target_os = "windows")]
