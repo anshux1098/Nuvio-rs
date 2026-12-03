@@ -19,6 +19,7 @@ interface DetailViewProps {
   contentId: string;
   libraryItems: LibraryItem[];
   continueWatching: WatchProgressEntry[];
+  p2pEnabled?: boolean;
   onBack: () => void;
   onLibraryChanged: () => void;
   onPlayTarget: (target: PlayerLaunchTarget) => void;
@@ -63,6 +64,7 @@ export function DetailView({
   contentId,
   libraryItems,
   continueWatching,
+  p2pEnabled = true,
   onBack,
   onLibraryChanged,
   onPlayTarget,
@@ -228,6 +230,10 @@ export function DetailView({
     );
 
     if (classified.kind === "p2p") {
+      if (p2pEnabled === false) {
+        setStreamNotice("P2P torrent streaming is disabled in Settings.");
+        return;
+      }
       setStreamNotice(null);
       setStreamError(null);
       setP2pStartingTitle(stream.name ?? stream.title ?? meta.name);
@@ -613,11 +619,15 @@ export function DetailView({
                               info.kind === "http"
                                 ? "bg-emerald-500/20 text-emerald-300"
                                 : info.kind === "p2p"
-                                  ? "bg-sky-500/20 text-sky-300"
+                                  ? p2pEnabled === false
+                                    ? "bg-amber-500/15 text-amber-300"
+                                    : "bg-sky-500/20 text-sky-300"
                                   : "bg-white/10 text-neutral-300"
                             }`}
                           >
-                            {info.badge}
+                            {info.kind === "p2p" && p2pEnabled === false
+                              ? "P2P · Disabled"
+                              : info.badge}
                           </span>
                         </button>
                       );

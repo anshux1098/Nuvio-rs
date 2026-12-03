@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 nuvio-core = { path = "../nuvio-core" }
+nuvio-player = { path = "../nuvio-player" }
 rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -8,6 +8,7 @@ pub mod introdb;
 pub mod metadata;
 pub mod stream_scorer;
 pub mod sync;
+pub mod trakt;
 
 pub use addon::{
     AddonClient, BehaviorHints, CatalogExtra, CatalogResponse, ClientResolve, Manifest,
@@ -18,3 +19,7 @@ pub use addon::{
 pub use error::{CoreError, CoreResult};
 pub use introdb::{parse_introdb_segments_json, IntroDbClient, SkipSegment, SkipSegmentKind};
 pub use stream_scorer::{score_stream, StreamScore};
+pub use trakt::{
+    ScrobbleDeduplicator, TraktClient, TraktDeviceCode, TraktScrobbleAction, TraktScrobbleItem,
+    TraktTokenPollResult, TraktTokens,
+};

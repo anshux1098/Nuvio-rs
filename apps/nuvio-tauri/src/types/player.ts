@@ -1,5 +1,31 @@
 export type AspectMode = "fit" | "zoom" | "stretch";
 
+export type AssOverrideMode = "no" | "scale" | "force";
+
+export interface SubtitleStyle {
+  font_size: number;
+  bold: boolean;
+  text_color: string;
+  background_color: string;
+  outline_color: string;
+  outline_width: number;
+  bottom_offset: number;
+  strip_sdh: boolean;
+  ass_override: AssOverrideMode;
+}
+
+export const DEFAULT_SUBTITLE_STYLE: SubtitleStyle = {
+  font_size: 22,
+  bold: false,
+  text_color: "#FFFFFFFF",
+  background_color: "#00000000",
+  outline_color: "#FF000000",
+  outline_width: 2.0,
+  bottom_offset: 10,
+  strip_sdh: false,
+  ass_override: "no",
+};
+
 export type TrackKind = "video" | "audio" | "subtitle";
 
 export interface MediaTrack {
@@ -19,6 +45,7 @@ export interface PlayerSnapshot {
   muted: boolean;
   speed: number;
   aspect_mode: AspectMode;
+  subtitle_delay_sec: number;
   audio_tracks: MediaTrack[];
   subtitle_tracks: MediaTrack[];
   active_audio_id: number | null;
@@ -55,4 +82,6 @@ export type PlayerCommand =
       title: string | null;
       language: string | null;
     }
+  | { type: "set_subtitle_delay"; delay_sec: number }
+  | { type: "apply_subtitle_style"; style: SubtitleStyle }
   | { type: "stop" };

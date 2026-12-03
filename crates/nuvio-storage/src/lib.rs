@@ -23,7 +23,10 @@ pub use profiles::{
     CreateProfileInput, ProfileRecord, ProfileRepository, UpdateProfileInput, MAX_PROFILES,
     PRIMARY_PROFILE_INDEX,
 };
-pub use settings::{PlayerSettingsPayload, SettingsRepository, TrackPreferencePayload};
+pub use settings::{
+    PlayerSettings, PlayerSettingsPayload, SettingsRepository, SubtitleMode, TrackPreference,
+    TrackPreferencePayload, TraktAccountState,
+};
 pub use watch_progress::{
     build_progress_key, compute_completion, should_store_progress, UpsertWatchProgress,
     WatchProgressEntry, WatchProgressRepository, COMPLETION_PERCENT_THRESHOLD,

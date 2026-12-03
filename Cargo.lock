@@ -2922,6 +2922,7 @@ name = "nuvio-storage"
 version = "0.1.0"
 dependencies = [
  "nuvio-core",
+ "nuvio-player",
  "rusqlite",
  "serde",
  "serde_json",

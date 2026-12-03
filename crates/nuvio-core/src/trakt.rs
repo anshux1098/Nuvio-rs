@@ -1,0 +1,591 @@
+//! Trakt Device Code OAuth, token refresh, and scrobbling client (`docs/SPEC_NOTES.md` Section 4).
+
+use std::time::Duration;
+
+use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
+use reqwest::Client;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::error::{CoreError, CoreResult};
+
+pub const DEFAULT_TRAKT_API_BASE: &str = "https://api.trakt.tv";
+pub const TRAKT_API_VERSION: &str = "2";
+pub const TRAKT_HTTP_TIMEOUT: Duration = Duration::from_secs(15);
+pub const SCROBBLE_DEDUP_WINDOW_MS: i64 = 8_000;
+pub const SCROBBLE_DEDUP_PROGRESS_DELTA: f64 = 1.5;
+
+/// Response from `POST /oauth/device/code`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TraktDeviceCode {
+    pub device_code: String,
+    pub user_code: String,
+    pub verification_url: String,
+    pub expires_in: u64,
+    pub interval: u64,
+}
+
+/// OAuth access and refresh tokens returned by Trakt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TraktTokens {
+    pub access_token: String,
+    pub token_type: String,
+    pub expires_in: i64,
+    pub refresh_token: String,
+    pub scope: String,
+    pub created_at: i64,
+}
+
+impl Default for TraktTokens {
+    fn default() -> Self {
+        Self {
+            access_token: String::new(),
+            token_type: "bearer".to_string(),
+            expires_in: 0,
+            refresh_token: String::new(),
+            scope: "public".to_string(),
+            created_at: 0,
+        }
+    }
+}
+
+/// Result of polling `POST /oauth/device/token`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", content = "tokens", rename_all = "snake_case")]
+pub enum TraktTokenPollResult {
+    Authorized(TraktTokens),
+    Pending,
+    SlowDown,
+    Expired,
+    Denied,
+}
+
+/// Scrobble lifecycle action (`start`, `pause`, `stop`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TraktScrobbleAction {
+    Start,
+    Pause,
+    Stop,
+}
+
+impl TraktScrobbleAction {
+    pub const fn as_path_segment(self) -> &'static str {
+        match self {
+            Self::Start => "start",
+            Self::Pause => "pause",
+            Self::Stop => "stop",
+        }
+    }
+}
+
+/// Target movie or episode identified by IMDb ID for Trakt scrobbling.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TraktScrobbleItem {
+    Movie {
+        imdb_id: String,
+    },
+    Episode {
+        show_imdb_id: String,
+        season: i32,
+        episode: i32,
+    },
+}
+
+impl TraktScrobbleItem {
+    /// Returns a canonical deduplication key for this movie or episode.
+    pub fn dedup_key(&self) -> String {
+        match self {
+            Self::Movie { imdb_id } => format!("movie:{imdb_id}"),
+            Self::Episode {
+                show_imdb_id,
+                season,
+                episode,
+            } => format!("episode:{show_imdb_id}:s{season}e{episode}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct LastScrobble {
+    action: TraktScrobbleAction,
+    item_key: String,
+    progress: f64,
+    sent_at_ms: i64,
+}
+
+/// Suppresses duplicate scrobble requests for the same action/item within `8s` and `1.5%` progress.
+#[derive(Debug, Clone, Default)]
+pub struct ScrobbleDeduplicator {
+    last: Option<LastScrobble>,
+}
+
+impl ScrobbleDeduplicator {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns `true` if the scrobble should be sent and records it; `false` if suppressed.
+    pub fn should_send(
+        &mut self,
+        action: TraktScrobbleAction,
+        item: &TraktScrobbleItem,
+        progress: f64,
+        now_epoch_ms: i64,
+    ) -> bool {
+        let clamped_progress = if progress.is_finite() {
+            progress.clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
+        let item_key = item.dedup_key();
+
+        if let Some(ref prev) = self.last {
+            let within_time = (now_epoch_ms - prev.sent_at_ms).abs() < SCROBBLE_DEDUP_WINDOW_MS;
+            let within_progress =
+                (clamped_progress - prev.progress).abs() < SCROBBLE_DEDUP_PROGRESS_DELTA;
+            if prev.action == action && prev.item_key == item_key && within_time && within_progress
+            {
+                return false;
+            }
+        }
+
+        self.last = Some(LastScrobble {
+            action,
+            item_key,
+            progress: clamped_progress,
+            sent_at_ms: now_epoch_ms,
+        });
+        true
+    }
+}
+
+/// Async Trakt API v2 client supporting Device Code OAuth and scrobbling.
+#[derive(Debug, Clone)]
+pub struct TraktClient {
+    http: Client,
+    base_url: String,
+    app_version: String,
+}
+
+impl Default for TraktClient {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TraktClient {
+    pub fn new() -> Self {
+        Self::with_base_url(DEFAULT_TRAKT_API_BASE)
+    }
+
+    pub fn with_base_url(base_url: impl Into<String>) -> Self {
+        Self {
+            http: Client::new(),
+            base_url: base_url.into().trim_end_matches('/').to_string(),
+            app_version: env!("CARGO_PKG_VERSION").to_string(),
+        }
+    }
+
+    /// Starts the Trakt Device Code OAuth flow (`POST /oauth/device/code`).
+    pub async fn request_device_code(&self, client_id: &str) -> CoreResult<TraktDeviceCode> {
+        let clean_id = client_id.trim();
+        if clean_id.is_empty() {
+            return Err(CoreError::Protocol("Trakt client_id cannot be empty".into()));
+        }
+
+        let url = format!("{}/oauth/device/code", self.base_url);
+        let resp = self
+            .http
+            .post(&url)
+            .timeout(TRAKT_HTTP_TIMEOUT)
+            .header(ACCEPT, "application/json")
+            .header(CONTENT_TYPE, "application/json")
+            .header("trakt-api-version", TRAKT_API_VERSION)
+            .header("trakt-api-key", clean_id)
+            .json(&json!({ "client_id": clean_id }))
+            .send()
+            .await?;
+
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(CoreError::HttpStatus {
+                status: status.as_u16(),
+                url,
+            });
+        }
+        Ok(resp.json().await?)
+    }
+
+    /// Polls `POST /oauth/device/token`, distinguishing `400` pending and `429` slow-down.
+    pub async fn poll_device_token(
+        &self,
+        client_id: &str,
+        client_secret: &str,
+        device_code: &str,
+    ) -> CoreResult<TraktTokenPollResult> {
+        let clean_id = client_id.trim();
+        let clean_secret = client_secret.trim();
+        let clean_code = device_code.trim();
+        if clean_id.is_empty() || clean_secret.is_empty() || clean_code.is_empty() {
+            return Err(CoreError::Protocol(
+                "Trakt client_id, client_secret, and device_code are required".into(),
+            ));
+        }
+
+        let url = format!("{}/oauth/device/token", self.base_url);
+        let resp = self
+            .http
+            .post(&url)
+            .timeout(TRAKT_HTTP_TIMEOUT)
+            .header(ACCEPT, "application/json")
+            .header(CONTENT_TYPE, "application/json")
+            .header("trakt-api-version", TRAKT_API_VERSION)
+            .header("trakt-api-key", clean_id)
+            .json(&json!({
+                "code": clean_code,
+                "client_id": clean_id,
+                "client_secret": clean_secret
+            }))
+            .send()
+            .await?;
+
+        match resp.status().as_u16() {
+            200..=299 => Ok(TraktTokenPollResult::Authorized(resp.json().await?)),
+            400 => Ok(TraktTokenPollResult::Pending),
+            404 | 410 => Ok(TraktTokenPollResult::Expired),
+            418 => Ok(TraktTokenPollResult::Denied),
+            429 => Ok(TraktTokenPollResult::SlowDown),
+            status => Err(CoreError::HttpStatus { status, url }),
+        }
+    }
+
+    /// Refreshes an expired Trakt access token (`POST /oauth/token`).
+    pub async fn refresh_token(
+        &self,
+        client_id: &str,
+        client_secret: &str,
+        refresh_token: &str,
+    ) -> CoreResult<TraktTokens> {
+        let clean_id = client_id.trim();
+        let clean_secret = client_secret.trim();
+        let clean_refresh = refresh_token.trim();
+        if clean_id.is_empty() || clean_secret.is_empty() || clean_refresh.is_empty() {
+            return Err(CoreError::Protocol(
+                "Trakt client_id, client_secret, and refresh_token are required".into(),
+            ));
+        }
+
+        let url = format!("{}/oauth/token", self.base_url);
+        let resp = self
+            .http
+            .post(&url)
+            .timeout(TRAKT_HTTP_TIMEOUT)
+            .header(ACCEPT, "application/json")
+            .header(CONTENT_TYPE, "application/json")
+            .header("trakt-api-version", TRAKT_API_VERSION)
+            .header("trakt-api-key", clean_id)
+            .json(&json!({
+                "refresh_token": clean_refresh,
+                "client_id": clean_id,
+                "client_secret": clean_secret,
+                "redirect_uri": "urn:ietf:wg:oauth:2.0:oob",
+                "grant_type": "refresh_token"
+            }))
+            .send()
+            .await?;
+
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(CoreError::HttpStatus {
+                status: status.as_u16(),
+                url,
+            });
+        }
+        Ok(resp.json().await?)
+    }
+
+    /// Sends a playback scrobble event (`POST /scrobble/{start|pause|stop}`).
+    pub async fn scrobble(
+        &self,
+        client_id: &str,
+        access_token: &str,
+        action: TraktScrobbleAction,
+        item: &TraktScrobbleItem,
+        progress: f64,
+    ) -> CoreResult<Value> {
+        let clean_id = client_id.trim();
+        let clean_token = access_token.trim();
+        if clean_id.is_empty() || clean_token.is_empty() {
+            return Err(CoreError::Protocol(
+                "Trakt client_id and access_token are required to scrobble".into(),
+            ));
+        }
+
+        let pct = if progress.is_finite() {
+            progress.clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
+
+        let mut body = match item {
+            TraktScrobbleItem::Movie { imdb_id } => json!({
+                "movie": { "ids": { "imdb": imdb_id.trim() } },
+                "progress": pct,
+                "app_version": self.app_version,
+            }),
+            TraktScrobbleItem::Episode {
+                show_imdb_id,
+                season,
+                episode,
+            } => json!({
+                "show": { "ids": { "imdb": show_imdb_id.trim() } },
+                "episode": { "season": season, "number": episode },
+                "progress": pct,
+                "app_version": self.app_version,
+            }),
+        };
+
+        if let Some(obj) = body.as_object_mut() {
+            obj.entry("app_version")
+                .or_insert_with(|| json!(self.app_version));
+        }
+
+        let url = format!("{}/scrobble/{}", self.base_url, action.as_path_segment());
+        let resp = self
+            .http
+            .post(&url)
+            .timeout(TRAKT_HTTP_TIMEOUT)
+            .header(ACCEPT, "application/json")
+            .header(CONTENT_TYPE, "application/json")
+            .header("trakt-api-version", TRAKT_API_VERSION)
+            .header("trakt-api-key", clean_id)
+            .header(AUTHORIZATION, format!("Bearer {clean_token}"))
+            .json(&body)
+            .send()
+            .await?;
+
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(CoreError::HttpStatus {
+                status: status.as_u16(),
+                url,
+            });
+        }
+        Ok(resp.json().await?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::SocketAddr;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    use axum::extract::Path;
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::response::IntoResponse;
+    use axum::routing::post;
+    use axum::{Json, Router};
+    use serde_json::{json, Value};
+    use tokio::net::TcpListener;
+    use tokio::sync::Mutex;
+
+    use super::{
+        ScrobbleDeduplicator, TraktClient, TraktScrobbleAction, TraktScrobbleItem,
+        TraktTokenPollResult,
+    };
+
+    #[derive(Default)]
+    struct MockTraktState {
+        poll_count: AtomicUsize,
+        last_scrobble_path: Mutex<Option<String>>,
+        last_scrobble_body: Mutex<Option<Value>>,
+        last_auth_header: Mutex<Option<String>>,
+        last_api_key: Mutex<Option<String>>,
+        last_api_version: Mutex<Option<String>>,
+    }
+
+    async fn spawn_mock_trakt() -> (String, Arc<MockTraktState>) {
+        let state = Arc::new(MockTraktState::default());
+        let s_poll = Arc::clone(&state);
+        let s_scrobble = Arc::clone(&state);
+
+        let app = Router::new()
+            .route(
+                "/oauth/device/code",
+                post(|| async {
+                    Json(json!({
+                        "device_code": "dev_123",
+                        "user_code": "ABCD-1234",
+                        "verification_url": "https://trakt.tv/activate",
+                        "expires_in": 600,
+                        "interval": 5
+                    }))
+                }),
+            )
+            .route(
+                "/oauth/device/token",
+                post(move || {
+                    let s = Arc::clone(&s_poll);
+                    async move {
+                        let n = s.poll_count.fetch_add(1, Ordering::SeqCst);
+                        match n {
+                            0 => (StatusCode::BAD_REQUEST, Json(json!({ "error": "pending" })))
+                                .into_response(),
+                            1 => (StatusCode::TOO_MANY_REQUESTS, Json(json!({ "error": "slow" })))
+                                .into_response(),
+                            _ => (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "access_token": "tok_abc",
+                                    "token_type": "bearer",
+                                    "expires_in": 7776000,
+                                    "refresh_token": "ref_xyz",
+                                    "scope": "public",
+                                    "created_at": 1700000000
+                                })),
+                            )
+                                .into_response(),
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/oauth/token",
+                post(|| async {
+                    Json(json!({
+                        "access_token": "tok_refreshed",
+                        "token_type": "bearer",
+                        "expires_in": 7776000,
+                        "refresh_token": "ref_new",
+                        "scope": "public",
+                        "created_at": 1700001000
+                    }))
+                }),
+            )
+            .route(
+                "/scrobble/{action}",
+                post(
+                    move |Path(action): Path<String>, headers: HeaderMap, Json(body): Json<Value>| {
+                        let s = Arc::clone(&s_scrobble);
+                        async move {
+                            *s.last_scrobble_path.lock().await = Some(action);
+                            *s.last_scrobble_body.lock().await = Some(body);
+                            *s.last_auth_header.lock().await = headers
+                                .get("authorization")
+                                .and_then(|v| v.to_str().ok())
+                                .map(ToOwned::to_owned);
+                            *s.last_api_key.lock().await = headers
+                                .get("trakt-api-key")
+                                .and_then(|v| v.to_str().ok())
+                                .map(ToOwned::to_owned);
+                            *s.last_api_version.lock().await = headers
+                                .get("trakt-api-version")
+                                .and_then(|v| v.to_str().ok())
+                                .map(ToOwned::to_owned);
+                            Json(json!({ "id": 42, "action": "scrobble" }))
+                        }
+                    },
+                ),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr: SocketAddr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        (format!("http://{addr}"), state)
+    }
+
+    #[tokio::test]
+    async fn device_oauth_polling_and_scrobble_work_against_mock_server() {
+        let (base_url, state) = spawn_mock_trakt().await;
+        let client = TraktClient::with_base_url(base_url);
+
+        let code = client.request_device_code("cid_1").await.unwrap();
+        assert_eq!(code.user_code, "ABCD-1234");
+        assert_eq!(code.verification_url, "https://trakt.tv/activate");
+
+        assert_eq!(
+            client
+                .poll_device_token("cid_1", "sec_1", &code.device_code)
+                .await
+                .unwrap(),
+            TraktTokenPollResult::Pending
+        );
+        assert_eq!(
+            client
+                .poll_device_token("cid_1", "sec_1", &code.device_code)
+                .await
+                .unwrap(),
+            TraktTokenPollResult::SlowDown
+        );
+        let auth = client
+            .poll_device_token("cid_1", "sec_1", &code.device_code)
+            .await
+            .unwrap();
+        let TraktTokenPollResult::Authorized(tokens) = auth else {
+            panic!("expected Authorized");
+        };
+        assert_eq!(tokens.access_token, "tok_abc");
+
+        let refreshed = client
+            .refresh_token("cid_1", "sec_1", &tokens.refresh_token)
+            .await
+            .unwrap();
+        assert_eq!(refreshed.access_token, "tok_refreshed");
+
+        client
+            .scrobble(
+                "cid_1",
+                &refreshed.access_token,
+                TraktScrobbleAction::Start,
+                &TraktScrobbleItem::Episode {
+                    show_imdb_id: "tt0944947".into(),
+                    season: 1,
+                    episode: 2,
+                },
+                14.5,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            state.last_scrobble_path.lock().await.as_deref(),
+            Some("start")
+        );
+        assert_eq!(
+            state.last_auth_header.lock().await.as_deref(),
+            Some("Bearer tok_refreshed")
+        );
+        assert_eq!(state.last_api_key.lock().await.as_deref(), Some("cid_1"));
+        assert_eq!(state.last_api_version.lock().await.as_deref(), Some("2"));
+        let body = state.last_scrobble_body.lock().await.clone().unwrap();
+        assert_eq!(body["show"]["ids"]["imdb"], "tt0944947");
+        assert_eq!(body["episode"]["season"], 1);
+        assert_eq!(body["episode"]["number"], 2);
+        assert_eq!(body["progress"], 14.5);
+    }
+
+    #[test]
+    fn scrobble_deduplicator_enforces_8s_and_1_5_percent_window() {
+        let mut dedup = ScrobbleDeduplicator::new();
+        let movie = TraktScrobbleItem::Movie {
+            imdb_id: "tt0133093".into(),
+        };
+
+        assert!(dedup.should_send(TraktScrobbleAction::Start, &movie, 10.0, 10_000));
+        // Duplicate within 8s and < 1.5% delta -> suppressed
+        assert!(!dedup.should_send(TraktScrobbleAction::Start, &movie, 11.0, 15_000));
+        // Same window, >= 1.5% delta -> allowed
+        assert!(dedup.should_send(TraktScrobbleAction::Start, &movie, 12.6, 15_500));
+        // Within 1.5% delta, >= 8s elapsed -> allowed
+        assert!(dedup.should_send(TraktScrobbleAction::Start, &movie, 12.8, 24_000));
+        // Different action (Start -> Stop) within 8s and 1.5% -> allowed
+        assert!(dedup.should_send(TraktScrobbleAction::Stop, &movie, 12.9, 25_000));
+    }
+}

@@ -12,10 +12,14 @@ import type {
 import type {
   AddonSubtitleGroup,
   PlayerLaunchTarget,
+  PlayerSettings,
   SkipSegment,
   SkipSegmentKind,
   SubtitleItem,
+  SubtitleMode,
   TorrentStats,
+  TrackPreference,
+  TraktScrobbleAction,
   UpsertWatchProgress,
 } from "../types/stremio";
 
@@ -57,12 +61,26 @@ const INITIAL_SNAPSHOT: PlayerSnapshot = {
   muted: false,
   speed: 1,
   aspect_mode: "fit",
+  subtitle_delay_sec: 0,
   audio_tracks: [],
   subtitle_tracks: [],
   active_audio_id: null,
   active_sub_id: null,
   error: null,
 };
+
+function computeProgressPercent(snap: PlayerSnapshot): number {
+  if (snap.duration_sec <= 0 || !Number.isFinite(snap.position_sec)) return 0;
+  return Math.max(0, Math.min(100, (snap.position_sec / snap.duration_sec) * 100));
+}
+
+function matchesLanguage(trackLang: string | null, preferred: string | null): boolean {
+  if (!trackLang || !preferred) return false;
+  const a = trackLang.trim().toLowerCase();
+  const b = preferred.trim().toLowerCase();
+  if (!a || !b) return false;
+  return a === b || a.startsWith(b) || b.startsWith(a);
+}
 
 function nextAspectMode(mode: AspectMode): AspectMode {
   switch (mode) {
@@ -123,10 +141,17 @@ interface AddonSubOption {
 
 interface PlayerOverlayProps {
   target: PlayerLaunchTarget;
+  settings: PlayerSettings;
+  traktConnected: boolean;
   onClose: () => void;
 }
 
-export function PlayerOverlay({ target, onClose }: PlayerOverlayProps) {
+export function PlayerOverlay({
+  target,
+  settings,
+  traktConnected,
+  onClose,
+}: PlayerOverlayProps) {
   const [streamUrl, setStreamUrl] = useState<string>(target.url || SAMPLE_HLS_URL);
   const [snapshot, setSnapshot] = useState<PlayerSnapshot>(INITIAL_SNAPSHOT);
   const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
@@ -139,15 +164,114 @@ export function PlayerOverlay({ target, onClose }: PlayerOverlayProps) {
   const [skipSegments, setSkipSegments] = useState<SkipSegment[]>([]);
   const [dismissedSkipKeys, setDismissedSkipKeys] = useState<Record<string, boolean>>({});
   const [skipAutoHidden, setSkipAutoHidden] = useState<boolean>(false);
+  const [toastMessage, setToastMessage] = useState<string | null>(null);
 
   const idleTimerRef = useRef<number | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
   const resumeSoughtRef = useRef<boolean>(false);
+  const initialPrefsAppliedRef = useRef<boolean>(false);
+  const addonSubRestoredRef = useRef<boolean>(false);
+  const savedTrackPrefRef = useRef<TrackPreference | null>(null);
+  const autoSkippedKeysRef = useRef<Set<string>>(new Set());
+  const traktStartedRef = useRef<boolean>(false);
   const snapshotRef = useRef<PlayerSnapshot>(INITIAL_SNAPSHOT);
   const activeUrlRef = useRef<string>(target.url);
+
+  const showToast = useCallback((msg: string) => {
+    setToastMessage(msg);
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => {
+      setToastMessage(null);
+    }, 2200);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     snapshotRef.current = snapshot;
   }, [snapshot]);
+
+  const sendTraktScrobble = useCallback(
+    async (action: TraktScrobbleAction, snap: PlayerSnapshot) => {
+      if (!traktConnected || !target.imdbId) return;
+      try {
+        await invoke("trakt_scrobble", {
+          action,
+          mediaType: target.contentType,
+          imdbId: target.imdbId,
+          season: target.seasonNumber,
+          episode: target.episodeNumber,
+          progress: computeProgressPercent(snap),
+        });
+      } catch {
+        // Best-effort scrobble
+      }
+    },
+    [
+      target.contentType,
+      target.episodeNumber,
+      target.imdbId,
+      target.seasonNumber,
+      traktConnected,
+    ]
+  );
+
+  const saveTrackPreference = useCallback(
+    async (patch: Partial<TrackPreference>, snap: PlayerSnapshot, addonUrl: string) => {
+      if (!target.contentId) return;
+      const audioId =
+        patch.audio_track_id !== undefined ? patch.audio_track_id : snap.active_audio_id;
+      const audioTrack = snap.audio_tracks.find((t) => t.id === audioId);
+      const subMode: SubtitleMode =
+        patch.subtitle_mode ??
+        (addonUrl
+          ? "addon"
+          : (patch.subtitle_track_id !== undefined
+                ? patch.subtitle_track_id
+                : snap.active_sub_id) !== null
+            ? "internal"
+            : "disabled");
+      const subId =
+        patch.subtitle_track_id !== undefined ? patch.subtitle_track_id : snap.active_sub_id;
+      const subTrack = snap.subtitle_tracks.find((t) => t.id === subId);
+
+      const pref: TrackPreference = {
+        content_id: target.contentId,
+        audio_track_id: audioId ?? null,
+        audio_lang: patch.audio_lang ?? audioTrack?.language ?? null,
+        subtitle_mode: subMode,
+        subtitle_track_id: subMode === "internal" ? (subId ?? null) : null,
+        subtitle_lang:
+          patch.subtitle_lang ??
+          (subMode === "internal" ? (subTrack?.language ?? null) : null),
+        addon_subtitle_url:
+          patch.addon_subtitle_url !== undefined
+            ? patch.addon_subtitle_url
+            : subMode === "addon" && addonUrl
+              ? addonUrl
+              : null,
+        subtitle_delay_sec:
+          patch.subtitle_delay_sec !== undefined
+            ? patch.subtitle_delay_sec
+            : snap.subtitle_delay_sec,
+      };
+      savedTrackPrefRef.current = pref;
+      try {
+        await invoke("track_pref_save", { pref });
+      } catch {
+        // Best-effort track memory persistence
+      }
+    },
+    [target.contentId]
+  );
 
   const persistProgress = useCallback(
     async (snap: PlayerSnapshot, ended = false) => {
@@ -218,6 +342,21 @@ export function PlayerOverlay({ target, onClose }: PlayerOverlayProps) {
     let mounted = true;
     let unlisten: (() => void) | undefined;
     resumeSoughtRef.current = false;
+    initialPrefsAppliedRef.current = false;
+    addonSubRestoredRef.current = false;
+    savedTrackPrefRef.current = null;
+    autoSkippedKeysRef.current = new Set();
+    traktStartedRef.current = false;
+
+    if (target.contentId) {
+      invoke<TrackPreference | null>("track_pref_get", { contentId: target.contentId })
+        .then((pref) => {
+          if (mounted) {
+            savedTrackPrefRef.current = pref;
+          }
+        })
+        .catch(() => {});
+    }
 
     listen<PlayerSnapshot>("player://snapshot", (event) => {
       if (!mounted) return;
@@ -271,7 +410,7 @@ export function PlayerOverlay({ target, onClose }: PlayerOverlayProps) {
         .catch(() => {});
     }
 
-    if (target.imdbId) {
+    if (target.imdbId && settings.skip_intro_enabled) {
       invoke<SkipSegment[]>("introdb_segments", {
         imdbId: target.imdbId,
         season: target.seasonNumber,
@@ -290,7 +429,7 @@ export function PlayerOverlay({ target, onClose }: PlayerOverlayProps) {
       mounted = false;
       unlisten?.();
     };
-  }, [sendCommand, target]);
+  }, [sendCommand, settings.skip_intro_enabled, target]);
 
   // Poll P2P stats while playing a torrent session
   useEffect(() => {
@@ -316,20 +455,117 @@ export function PlayerOverlay({ target, onClose }: PlayerOverlayProps) {
     };
   }, [target.p2pSessionId]);
 
-  // Seek to saved resume position once duration is known
+  // Seek to saved resume position and apply profile style/track preferences once duration is known
   useEffect(() => {
-    if (
-      !resumeSoughtRef.current &&
-      target.resumePositionMs > 1000 &&
-      snapshot.duration_sec > 0
-    ) {
+    if (snapshot.duration_sec <= 0) return;
+
+    if (!resumeSoughtRef.current && target.resumePositionMs > 1000) {
       resumeSoughtRef.current = true;
       void sendCommand({
         type: "seek_absolute",
         position_sec: target.resumePositionMs / 1000,
       });
     }
-  }, [sendCommand, snapshot.duration_sec, target.resumePositionMs]);
+
+    if (!initialPrefsAppliedRef.current) {
+      initialPrefsAppliedRef.current = true;
+      const pref = savedTrackPrefRef.current;
+
+      void (async () => {
+        await sendCommand({ type: "apply_subtitle_style", style: settings.subtitle_style });
+        await sendCommand({ type: "set_aspect_mode", mode: settings.default_aspect_mode });
+
+        if (pref && Math.abs(pref.subtitle_delay_sec) > 0.001) {
+          await sendCommand({
+            type: "set_subtitle_delay",
+            delay_sec: pref.subtitle_delay_sec,
+          });
+        }
+
+        // Audio track selection: content preference (id -> lang) -> profile preferred language
+        const desiredAudio =
+          (pref?.audio_track_id != null
+            ? snapshot.audio_tracks.find((t) => t.id === pref.audio_track_id)
+            : undefined) ??
+          (pref?.audio_lang
+            ? snapshot.audio_tracks.find((t) => matchesLanguage(t.language, pref.audio_lang))
+            : undefined) ??
+          (settings.preferred_audio_lang
+            ? snapshot.audio_tracks.find((t) =>
+                matchesLanguage(t.language, settings.preferred_audio_lang)
+              )
+            : undefined);
+
+        if (desiredAudio && desiredAudio.id !== snapshot.active_audio_id) {
+          await sendCommand({ type: "select_audio_track", track_id: desiredAudio.id });
+        }
+
+        // Subtitle track selection
+        if (pref?.subtitle_mode === "disabled") {
+          setSelectedAddonSubUrl("");
+          await sendCommand({ type: "select_subtitle_track", track_id: null });
+        } else if (pref?.subtitle_mode !== "addon") {
+          const desiredSub =
+            (pref?.subtitle_track_id != null
+              ? snapshot.subtitle_tracks.find((t) => t.id === pref.subtitle_track_id)
+              : undefined) ??
+            (pref?.subtitle_lang
+              ? snapshot.subtitle_tracks.find((t) =>
+                  matchesLanguage(t.language, pref.subtitle_lang)
+                )
+              : undefined) ??
+            (settings.preferred_subtitle_lang
+              ? snapshot.subtitle_tracks.find((t) =>
+                  matchesLanguage(t.language, settings.preferred_subtitle_lang)
+                )
+              : undefined);
+          if (desiredSub && desiredSub.id !== snapshot.active_sub_id) {
+            setSelectedAddonSubUrl("");
+            await sendCommand({ type: "select_subtitle_track", track_id: desiredSub.id });
+          }
+        }
+      })();
+    }
+  }, [
+    sendCommand,
+    settings.default_aspect_mode,
+    settings.preferred_audio_lang,
+    settings.preferred_subtitle_lang,
+    settings.subtitle_style,
+    snapshot.active_audio_id,
+    snapshot.active_sub_id,
+    snapshot.audio_tracks,
+    snapshot.duration_sec,
+    snapshot.subtitle_tracks,
+    target.resumePositionMs,
+  ]);
+
+  // Restore saved addon subtitle once addon subtitles finish fetching
+  useEffect(() => {
+    if (addonSubRestoredRef.current || snapshot.duration_sec <= 0) return;
+    const pref = savedTrackPrefRef.current;
+    if (pref?.subtitle_mode === "addon" && pref.addon_subtitle_url) {
+      const matched = addonSubtitles.find((a) => a.sub.url === pref.addon_subtitle_url);
+      if (matched) {
+        addonSubRestoredRef.current = true;
+        setSelectedAddonSubUrl(matched.sub.url);
+        void sendCommand({
+          type: "add_external_subtitle",
+          url: matched.sub.url,
+          title: matched.sub.label ?? matched.addonName,
+          language: matched.sub.lang,
+        });
+      }
+    }
+  }, [addonSubtitles, sendCommand, snapshot.duration_sec]);
+
+  // Send initial Trakt "start" scrobble once playback is active
+  useEffect(() => {
+    if (!traktStartedRef.current && snapshot.duration_sec > 0 && !snapshot.paused) {
+      traktStartedRef.current = true;
+      void sendTraktScrobble("start", snapshot);
+    }
+  }, [sendTraktScrobble, snapshot]);
 
   // Auto-save watch progress every 15s while playing
   useEffect(() => {
@@ -342,6 +578,7 @@ export function PlayerOverlay({ target, onClose }: PlayerOverlayProps) {
 
   const handleClose = useCallback(async () => {
     await persistProgress(snapshotRef.current, false);
+    await sendTraktScrobble("stop", snapshotRef.current);
     try {
       await invoke("player_command", { command: { type: "stop" } satisfies PlayerCommand });
     } catch {
@@ -368,14 +605,19 @@ export function PlayerOverlay({ target, onClose }: PlayerOverlayProps) {
       // Ignore outside Tauri
     }
     onClose();
-  }, [onClose, persistProgress, target.p2pSessionId]);
+  }, [onClose, persistProgress, sendTraktScrobble, target.p2pSessionId]);
 
   const handleTogglePause = useCallback(async () => {
     const next = await sendCommand({ type: "toggle_pause" });
-    if (next && next.paused) {
-      void persistProgress(next, false);
+    if (next) {
+      if (next.paused) {
+        void persistProgress(next, false);
+        void sendTraktScrobble("pause", next);
+      } else {
+        void sendTraktScrobble("start", next);
+      }
     }
-  }, [persistProgress, sendCommand]);
+  }, [persistProgress, sendCommand, sendTraktScrobble]);
 
   const handleToggleFullscreen = useCallback(async () => {
     try {
@@ -388,13 +630,36 @@ export function PlayerOverlay({ target, onClose }: PlayerOverlayProps) {
     }
   }, []);
 
-  const activeSkipSegment = skipSegments.find(
-    (seg) =>
-      snapshot.position_sec >= seg.start_sec &&
-      snapshot.position_sec < seg.end_sec &&
-      !dismissedSkipKeys[skipKey(seg)]
-  );
+  const activeSkipSegment = settings.skip_intro_enabled
+    ? skipSegments.find(
+        (seg) =>
+          snapshot.position_sec >= seg.start_sec &&
+          snapshot.position_sec < seg.end_sec &&
+          !dismissedSkipKeys[skipKey(seg)]
+      )
+    : undefined;
   const activeSkipKey = activeSkipSegment ? skipKey(activeSkipSegment) : null;
+
+  // Auto-skip segments configured in settings (once per segment)
+  useEffect(() => {
+    if (!activeSkipSegment || !settings.skip_intro_enabled) return;
+    if (!settings.auto_skip_types.includes(activeSkipSegment.kind)) return;
+    const key = skipKey(activeSkipSegment);
+    if (autoSkippedKeysRef.current.has(key)) return;
+    autoSkippedKeysRef.current.add(key);
+    setDismissedSkipKeys((prev) => ({ ...prev, [key]: true }));
+    void sendCommand({
+      type: "seek_absolute",
+      position_sec: activeSkipSegment.end_sec,
+    });
+    showToast(`Auto-skipped ${activeSkipSegment.kind.replace("_", " ")}`);
+  }, [
+    activeSkipSegment,
+    sendCommand,
+    settings.auto_skip_types,
+    settings.skip_intro_enabled,
+    showToast,
+  ]);
 
   useEffect(() => {
     if (hudVisible) {
@@ -420,6 +685,31 @@ export function PlayerOverlay({ target, onClose }: PlayerOverlayProps) {
       position_sec: activeSkipSegment.end_sec,
     });
   }, [activeSkipSegment, sendCommand]);
+
+  const handleAdjustSubtitleDelay = useCallback(
+    async (delta: number) => {
+      const nextDelay = Math.max(
+        -60,
+        Math.min(60, Math.round((snapshotRef.current.subtitle_delay_sec + delta) * 10) / 10)
+      );
+      const next = await sendCommand({
+        type: "set_subtitle_delay",
+        delay_sec: nextDelay,
+      });
+      const appliedDelay = next?.subtitle_delay_sec ?? nextDelay;
+      showToast(
+        `Subtitle delay: ${appliedDelay >= 0 ? "+" : ""}${appliedDelay.toFixed(1)}s`
+      );
+      if (next) {
+        void saveTrackPreference(
+          { subtitle_delay_sec: appliedDelay },
+          next,
+          selectedAddonSubUrl
+        );
+      }
+    },
+    [saveTrackPreference, selectedAddonSubUrl, sendCommand, showToast]
+  );
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -456,6 +746,14 @@ export function PlayerOverlay({ target, onClose }: PlayerOverlayProps) {
         event.preventDefault();
         resetIdleTimer();
         void handleToggleFullscreen();
+      } else if (event.key === "g" || event.key === "G") {
+        event.preventDefault();
+        resetIdleTimer();
+        void handleAdjustSubtitleDelay(-0.1);
+      } else if (event.key === "h" || event.key === "H") {
+        event.preventDefault();
+        resetIdleTimer();
+        void handleAdjustSubtitleDelay(0.1);
       }
     };
 
@@ -463,6 +761,7 @@ export function PlayerOverlay({ target, onClose }: PlayerOverlayProps) {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
     activeSkipSegment,
+    handleAdjustSubtitleDelay,
     handleClose,
     handleSkipSegment,
     handleToggleFullscreen,
@@ -581,6 +880,13 @@ export function PlayerOverlay({ target, onClose }: PlayerOverlayProps) {
           </div>
         )}
       </div>
+
+      {/* Compact Toast Notice (Subtitle Delay / Auto-Skip) */}
+      {toastMessage && (
+        <div className="pointer-events-none fixed top-20 left-1/2 z-30 -translate-x-1/2 rounded-full border border-white/20 bg-black/80 px-4 py-1.5 text-xs font-medium text-white shadow-lg backdrop-blur-md">
+          {toastMessage}
+        </div>
+      )}
 
       {/* P2P Buffering Pill when HUD is hidden and duration is still resolving */}
       {!hudVisible && p2pStats && snapshot.duration_sec <= 0 && (
@@ -709,9 +1015,22 @@ export function PlayerOverlay({ target, onClose }: PlayerOverlayProps) {
                 value={snapshot.active_audio_id ?? ""}
                 onChange={(e) => {
                   const val = e.target.value;
+                  const trackId = val === "" ? null : Number(val);
                   void sendCommand({
                     type: "select_audio_track",
-                    track_id: val === "" ? null : Number(val),
+                    track_id: trackId,
+                  }).then((next) => {
+                    if (next) {
+                      const matched = next.audio_tracks.find((t) => t.id === trackId);
+                      void saveTrackPreference(
+                        {
+                          audio_track_id: trackId,
+                          audio_lang: matched?.language ?? null,
+                        },
+                        next,
+                        selectedAddonSubUrl
+                      );
+                    }
                   });
                 }}
                 className="rounded border border-white/15 bg-neutral-900/90 px-2 py-1 text-xs text-neutral-100 outline-none"
@@ -740,12 +1059,42 @@ export function PlayerOverlay({ target, onClose }: PlayerOverlayProps) {
                   const val = e.target.value;
                   if (val === "") {
                     setSelectedAddonSubUrl("");
-                    void sendCommand({ type: "select_subtitle_track", track_id: null });
+                    void sendCommand({ type: "select_subtitle_track", track_id: null }).then(
+                      (next) => {
+                        if (next) {
+                          void saveTrackPreference(
+                            {
+                              subtitle_mode: "disabled",
+                              subtitle_track_id: null,
+                              subtitle_lang: null,
+                              addon_subtitle_url: null,
+                            },
+                            next,
+                            ""
+                          );
+                        }
+                      }
+                    );
                   } else if (val.startsWith("track:")) {
+                    const trackId = Number(val.slice("track:".length));
                     setSelectedAddonSubUrl("");
                     void sendCommand({
                       type: "select_subtitle_track",
-                      track_id: Number(val.slice("track:".length)),
+                      track_id: trackId,
+                    }).then((next) => {
+                      if (next) {
+                        const matched = next.subtitle_tracks.find((t) => t.id === trackId);
+                        void saveTrackPreference(
+                          {
+                            subtitle_mode: "internal",
+                            subtitle_track_id: trackId,
+                            subtitle_lang: matched?.language ?? null,
+                            addon_subtitle_url: null,
+                          },
+                          next,
+                          ""
+                        );
+                      }
                     });
                   } else if (val.startsWith("addon:")) {
                     const url = val.slice("addon:".length);
@@ -757,6 +1106,19 @@ export function PlayerOverlay({ target, onClose }: PlayerOverlayProps) {
                         url: matched.sub.url,
                         title: matched.sub.label ?? matched.addonName,
                         language: matched.sub.lang,
+                      }).then((next) => {
+                        if (next) {
+                          void saveTrackPreference(
+                            {
+                              subtitle_mode: "addon",
+                              subtitle_track_id: null,
+                              subtitle_lang: matched.sub.lang,
+                              addon_subtitle_url: matched.sub.url,
+                            },
+                            next,
+                            matched.sub.url
+                          );
+                        }
                       });
                     }
                   }
@@ -780,6 +1142,31 @@ export function PlayerOverlay({ target, onClose }: PlayerOverlayProps) {
                 )}
               </select>
             </label>
+
+            {/* Subtitle Delay Controls (G / H) */}
+            <div
+              className="flex items-center gap-1 rounded border border-white/15 bg-white/5 px-1.5 py-1 text-[11px] text-neutral-200"
+              title="Subtitle delay (G: -0.1s, H: +0.1s)"
+            >
+              <button
+                type="button"
+                onClick={() => void handleAdjustSubtitleDelay(-0.1)}
+                className="rounded px-1 hover:bg-white/15"
+              >
+                -0.1s
+              </button>
+              <span className="font-mono text-neutral-300">
+                {snapshot.subtitle_delay_sec >= 0 ? "+" : ""}
+                {snapshot.subtitle_delay_sec.toFixed(1)}s
+              </span>
+              <button
+                type="button"
+                onClick={() => void handleAdjustSubtitleDelay(0.1)}
+                className="rounded px-1 hover:bg-white/15"
+              >
+                +0.1s
+              </button>
+            </div>
 
             {/* Aspect Ratio Cycle */}
             <button

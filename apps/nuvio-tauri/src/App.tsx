@@ -6,13 +6,26 @@ import { HomeView } from "./components/HomeView";
 import { LibraryView } from "./components/LibraryView";
 import { PlayerOverlay } from "./components/PlayerOverlay";
 import { SearchView } from "./components/SearchView";
+import { SettingsView } from "./components/SettingsView";
+import { DEFAULT_SUBTITLE_STYLE } from "./types/player";
 import type {
   BootstrapPayload,
   PlayerLaunchTarget,
+  PlayerSettings,
   WatchProgressEntry,
 } from "./types/stremio";
 
-type NavTab = "home" | "search" | "library" | "addons";
+type NavTab = "home" | "search" | "library" | "addons" | "settings";
+
+const DEFAULT_PLAYER_SETTINGS: PlayerSettings = {
+  default_aspect_mode: "fit",
+  preferred_audio_lang: null,
+  preferred_subtitle_lang: null,
+  subtitle_style: DEFAULT_SUBTITLE_STYLE,
+  skip_intro_enabled: true,
+  auto_skip_types: [],
+  p2p_enabled: true,
+};
 
 interface DetailRoute {
   mediaType: string;
@@ -130,7 +143,14 @@ export function App() {
   }, [refreshBootstrap]);
 
   if (playerTarget) {
-    return <PlayerOverlay target={playerTarget} onClose={handleClosePlayer} />;
+    return (
+      <PlayerOverlay
+        target={playerTarget}
+        settings={bootstrap?.settings ?? DEFAULT_PLAYER_SETTINGS}
+        traktConnected={bootstrap?.trakt_connected ?? false}
+        onClose={handleClosePlayer}
+      />
+    );
   }
 
   const navItems: { id: NavTab; label: string }[] = [
@@ -138,6 +158,7 @@ export function App() {
     { id: "search", label: "Search" },
     { id: "library", label: "Library" },
     { id: "addons", label: "Addons" },
+    { id: "settings", label: "Settings" },
   ];
 
   return (
@@ -277,6 +298,7 @@ export function App() {
             contentId={detailRoute.id}
             libraryItems={bootstrap.library_items}
             continueWatching={bootstrap.continue_watching}
+            p2pEnabled={bootstrap.settings.p2p_enabled}
             onBack={() => setDetailRoute(null)}
             onLibraryChanged={() => void refreshBootstrap()}
             onPlayTarget={(target) => setPlayerTarget(target)}
@@ -298,11 +320,19 @@ export function App() {
             onOpenDetail={(mediaType, id) => setDetailRoute({ mediaType, id })}
             onLibraryChanged={() => void refreshBootstrap()}
           />
-        ) : (
+        ) : activeTab === "addons" ? (
           <AddonsView
             addons={bootstrap.addons}
             usesPrimaryAddons={bootstrap.active_profile.uses_primary_addons}
             onAddonsChanged={() => void refreshBootstrap()}
+          />
+        ) : (
+          <SettingsView
+            initialSettings={bootstrap.settings}
+            onSettingsChanged={(next) =>
+              setBootstrap((prev) => (prev ? { ...prev, settings: next } : prev))
+            }
+            onTraktChanged={() => void refreshBootstrap()}
           />
         )}
       </main>

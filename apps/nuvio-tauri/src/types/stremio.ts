@@ -1,3 +1,5 @@
+import type { AspectMode, SubtitleStyle } from "./player";
+
 export interface ProfileRecord {
   profile_index: number;
   name: string;
@@ -287,12 +289,66 @@ export interface AddonSubtitleGroup {
   subtitles: SubtitleItem[];
 }
 
+export type SubtitleMode = "internal" | "addon" | "disabled";
+
+export interface PlayerSettings {
+  default_aspect_mode: AspectMode;
+  preferred_audio_lang: string | null;
+  preferred_subtitle_lang: string | null;
+  subtitle_style: SubtitleStyle;
+  skip_intro_enabled: boolean;
+  auto_skip_types: string[];
+  p2p_enabled: boolean;
+}
+
+export interface TrackPreference {
+  content_id: string;
+  audio_track_id: number | null;
+  audio_lang: string | null;
+  subtitle_mode: SubtitleMode;
+  subtitle_track_id: number | null;
+  subtitle_lang: string | null;
+  addon_subtitle_url: string | null;
+  subtitle_delay_sec: number;
+}
+
+export interface TraktStatusResponse {
+  connected: boolean;
+  client_id: string;
+  has_client_secret: boolean;
+  expires_at_epoch_sec: number | null;
+}
+
+export interface TraktDeviceCode {
+  device_code: string;
+  user_code: string;
+  verification_url: string;
+  expires_in: number;
+  interval: number;
+}
+
+export type TraktTokenPollStatus =
+  | "authorized"
+  | "pending"
+  | "slow_down"
+  | "expired"
+  | "denied";
+
+export interface TraktDevicePollResponse {
+  status: TraktTokenPollStatus;
+  expires_at_epoch_sec: number | null;
+}
+
+export type TraktScrobbleAction = "start" | "pause" | "stop";
+
 export interface BootstrapPayload {
   active_profile: ProfileRecord;
   profiles: ProfileRecord[];
   addons: AddonWithManifest[];
   continue_watching: WatchProgressEntry[];
   library_items: LibraryItem[];
+  settings: PlayerSettings;
+  trakt_connected: boolean;
 }
 
 export interface PlayerLaunchTarget {

@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use nuvio_player::{
-    clamp_speed, clamp_volume, parse_mpv_track_list, AspectMode, MpvLaunchConfig, PlayerCommand,
-    PlayerSnapshot,
+    clamp_speed, clamp_subtitle_delay, clamp_volume, parse_mpv_track_list, AspectMode,
+    MpvLaunchConfig, PlayerCommand, PlayerSnapshot,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -115,6 +115,7 @@ pub fn build_mpv_config(launch_config: &MpvLaunchConfig) -> Result<MpvConfig, St
             "track-list": "string",
             "aid": "string",
             "sid": "string",
+            "sub-delay": "double",
             "eof-reached": "flag"
         }
     });
@@ -284,6 +285,7 @@ async fn query_snapshot<R: Runtime>(
         let volume = clamp_volume(get_f64("volume", 100.0));
         let muted = get_bool("mute", false);
         let speed = clamp_speed(get_f64("speed", 1.0));
+        let subtitle_delay_sec = clamp_subtitle_delay(get_f64("sub-delay", 0.0));
 
         let raw_tracks_val = mpv
             .get_property(
@@ -311,6 +313,7 @@ async fn query_snapshot<R: Runtime>(
             subtitle_tracks: parsed.subtitle_tracks,
             active_audio_id: parsed.active_audio_id,
             active_sub_id: parsed.active_sub_id,
+            subtitle_delay_sec,
             error: None,
         })
     })
@@ -449,6 +452,15 @@ pub async fn player_command<R: Runtime>(
                     args.push(json!(l));
                 }
                 mpv.command("sub-add", &args, MAIN_WINDOW_LABEL)?;
+            }
+            PlayerCommand::SetSubtitleDelay { delay_sec } => {
+                let clamped = clamp_subtitle_delay(delay_sec);
+                mpv.set_property("sub-delay", &json!(clamped), MAIN_WINDOW_LABEL)?;
+            }
+            PlayerCommand::ApplySubtitleStyle { style } => {
+                for (prop, val) in style.to_mpv_properties() {
+                    mpv.set_property(prop, &json!(val), MAIN_WINDOW_LABEL)?;
+                }
             }
             PlayerCommand::Stop => {
                 mpv.command("stop", &Vec::new(), MAIN_WINDOW_LABEL)?;

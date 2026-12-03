@@ -7,13 +7,15 @@ use std::sync::Arc;
 use nuvio_core::addon::normalize_manifest_url;
 use nuvio_core::{
     score_stream, AddonClient, CatalogResponse, IntroDbClient, Manifest, MetaResponse,
-    SkipSegment, StreamItem, StreamScore, SubtitleItem,
+    ScrobbleDeduplicator, SkipSegment, StreamItem, StreamScore, SubtitleItem, TraktClient,
+    TraktDeviceCode, TraktScrobbleAction, TraktScrobbleItem, TraktTokenPollResult,
 };
 use nuvio_engine::{LocalHttpBridge, P2pStartRequest, TorrentEngine, TorrentStats};
 use nuvio_storage::{
     AddonRepository, InstalledAddon, InstalledAddonInput, LibraryItem, LibraryItemInput,
-    LibraryRepository, ProfileRecord, ProfileRepository, StorageDatabase, UpsertWatchProgress,
-    WatchProgressEntry, WatchProgressRepository, PRIMARY_PROFILE_INDEX,
+    LibraryRepository, PlayerSettings, ProfileRecord, ProfileRepository, SettingsRepository,
+    StorageDatabase, TrackPreference, TraktAccountState, UpsertWatchProgress, WatchProgressEntry,
+    WatchProgressRepository, PRIMARY_PROFILE_INDEX,
 };
 use serde::{Deserialize, Serialize};
 use tauri::State;
@@ -31,6 +33,8 @@ struct P2pRuntime {
 pub struct AppState {
     pub addon_client: AddonClient,
     pub introdb_client: IntroDbClient,
+    pub trakt_client: TraktClient,
+    pub scrobble_dedup: Mutex<ScrobbleDeduplicator>,
     pub db: StorageDatabase,
     pub manifest_cache: RwLock<HashMap<String, Manifest>>,
     pub bootstrap_lock: Mutex<()>,
@@ -50,6 +54,8 @@ impl AppState {
         Ok(Self {
             addon_client: AddonClient::new(),
             introdb_client: IntroDbClient::new(),
+            trakt_client: TraktClient::new(),
+            scrobble_dedup: Mutex::new(ScrobbleDeduplicator::new()),
             db,
             manifest_cache: RwLock::new(HashMap::new()),
             bootstrap_lock: Mutex::new(()),
@@ -120,6 +126,8 @@ pub struct BootstrapPayload {
     pub addons: Vec<AddonWithManifest>,
     pub continue_watching: Vec<WatchProgressEntry>,
     pub library_items: Vec<LibraryItem>,
+    pub settings: PlayerSettings,
+    pub trakt_connected: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -264,6 +272,17 @@ async fn build_bootstrap_payload(state: &AppState) -> Result<BootstrapPayload, S
         .list_items(active_profile.profile_index)
         .await
         .map_err(|e| e.to_string())?;
+    let settings_repo = SettingsRepository::new(state.db.clone());
+    let settings = settings_repo
+        .get_typed_player_settings(active_profile.profile_index)
+        .await
+        .map_err(|e| e.to_string())?;
+    let trakt_account = settings_repo
+        .get_trakt_account(active_profile.profile_index)
+        .await
+        .map_err(|e| e.to_string())?;
+    let trakt_connected =
+        trakt_account.connected && !trakt_account.access_token.trim().is_empty();
 
     Ok(BootstrapPayload {
         active_profile,
@@ -271,6 +290,8 @@ async fn build_bootstrap_payload(state: &AppState) -> Result<BootstrapPayload, S
         addons,
         continue_watching,
         library_items,
+        settings,
+        trakt_connected,
     })
 }
 
@@ -846,4 +867,349 @@ pub async fn introdb_segments(
         .introdb_client
         .fetch_skip_segments(&imdb_id, season, episode, is_movie)
         .await)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TraktStatusResponse {
+    pub connected: bool,
+    pub client_id: String,
+    pub has_client_secret: bool,
+    pub expires_at_epoch_sec: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TraktDevicePollResponse {
+    pub status: String,
+    pub expires_at_epoch_sec: Option<i64>,
+}
+
+fn non_empty_trimmed(val: Option<String>) -> Option<String> {
+    val.map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn resolve_trakt_credentials(
+    stored: Option<&TraktAccountState>,
+    client_id: Option<String>,
+    client_secret: Option<String>,
+) -> Result<(String, String), String> {
+    let resolved_id = non_empty_trimmed(client_id)
+        .or_else(|| stored.and_then(|s| non_empty_trimmed(Some(s.client_id.clone()))))
+        .or_else(|| non_empty_trimmed(std::env::var("NUVIO_TRAKT_CLIENT_ID").ok()))
+        .ok_or_else(|| {
+            "Trakt client_id is required (enter it in Settings or set NUVIO_TRAKT_CLIENT_ID)"
+                .to_string()
+        })?;
+
+    let resolved_secret = non_empty_trimmed(client_secret)
+        .or_else(|| stored.and_then(|s| non_empty_trimmed(Some(s.client_secret.clone()))))
+        .or_else(|| non_empty_trimmed(std::env::var("NUVIO_TRAKT_CLIENT_SECRET").ok()))
+        .ok_or_else(|| {
+            "Trakt client_secret is required (enter it in Settings or set NUVIO_TRAKT_CLIENT_SECRET)"
+                .to_string()
+        })?;
+
+    Ok((resolved_id, resolved_secret))
+}
+
+fn now_epoch_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+#[tauri::command]
+pub async fn settings_get(state: State<'_, AppState>) -> Result<PlayerSettings, String> {
+    let active = ProfileRepository::new(state.db.clone())
+        .get_active_profile()
+        .await
+        .map_err(|e| e.to_string())?;
+    SettingsRepository::new(state.db.clone())
+        .get_typed_player_settings(active.profile_index)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn settings_save(
+    state: State<'_, AppState>,
+    settings: PlayerSettings,
+) -> Result<PlayerSettings, String> {
+    let active = ProfileRepository::new(state.db.clone())
+        .get_active_profile()
+        .await
+        .map_err(|e| e.to_string())?;
+    SettingsRepository::new(state.db.clone())
+        .save_typed_player_settings(active.profile_index, &settings)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(settings)
+}
+
+#[tauri::command]
+pub async fn track_pref_get(
+    state: State<'_, AppState>,
+    content_id: String,
+) -> Result<Option<TrackPreference>, String> {
+    let clean_id = content_id.trim();
+    if clean_id.is_empty() {
+        return Ok(None);
+    }
+    let active = ProfileRepository::new(state.db.clone())
+        .get_active_profile()
+        .await
+        .map_err(|e| e.to_string())?;
+    SettingsRepository::new(state.db.clone())
+        .get_typed_track_preference(active.profile_index, clean_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn track_pref_save(
+    state: State<'_, AppState>,
+    pref: TrackPreference,
+) -> Result<(), String> {
+    if pref.content_id.trim().is_empty() {
+        return Ok(());
+    }
+    let active = ProfileRepository::new(state.db.clone())
+        .get_active_profile()
+        .await
+        .map_err(|e| e.to_string())?;
+    SettingsRepository::new(state.db.clone())
+        .save_typed_track_preference(active.profile_index, &pref)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn trakt_status(state: State<'_, AppState>) -> Result<TraktStatusResponse, String> {
+    let active = ProfileRepository::new(state.db.clone())
+        .get_active_profile()
+        .await
+        .map_err(|e| e.to_string())?;
+    let acc = SettingsRepository::new(state.db.clone())
+        .get_trakt_account(active.profile_index)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let env_id = non_empty_trimmed(std::env::var("NUVIO_TRAKT_CLIENT_ID").ok());
+    let env_secret = non_empty_trimmed(std::env::var("NUVIO_TRAKT_CLIENT_SECRET").ok());
+
+    let has_secret = !acc.client_secret.trim().is_empty() || env_secret.is_some();
+    let connected = acc.connected && !acc.access_token.trim().is_empty();
+    let client_id = non_empty_trimmed(Some(acc.client_id))
+        .or(env_id)
+        .unwrap_or_default();
+
+    Ok(TraktStatusResponse {
+        connected,
+        client_id,
+        has_client_secret: has_secret,
+        expires_at_epoch_sec: if connected && acc.expires_at_epoch_sec > 0 {
+            Some(acc.expires_at_epoch_sec)
+        } else {
+            None
+        },
+    })
+}
+
+#[tauri::command]
+pub async fn trakt_device_start(
+    state: State<'_, AppState>,
+    client_id: Option<String>,
+    client_secret: Option<String>,
+) -> Result<TraktDeviceCode, String> {
+    let active = ProfileRepository::new(state.db.clone())
+        .get_active_profile()
+        .await
+        .map_err(|e| e.to_string())?;
+    let repo = SettingsRepository::new(state.db.clone());
+    let mut existing = repo
+        .get_trakt_account(active.profile_index)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let (resolved_id, resolved_secret) =
+        resolve_trakt_credentials(Some(&existing), client_id, client_secret)?;
+
+    let device = state
+        .trakt_client
+        .request_device_code(&resolved_id)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    existing.client_id = resolved_id;
+    existing.client_secret = resolved_secret;
+    repo.save_trakt_account(active.profile_index, &existing)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    Ok(device)
+}
+
+#[tauri::command]
+pub async fn trakt_device_poll(
+    state: State<'_, AppState>,
+    device_code: String,
+) -> Result<TraktDevicePollResponse, String> {
+    let active = ProfileRepository::new(state.db.clone())
+        .get_active_profile()
+        .await
+        .map_err(|e| e.to_string())?;
+    let repo = SettingsRepository::new(state.db.clone());
+    let existing = repo
+        .get_trakt_account(active.profile_index)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let (resolved_id, resolved_secret) = resolve_trakt_credentials(Some(&existing), None, None)?;
+    let poll = state
+        .trakt_client
+        .poll_device_token(&resolved_id, &resolved_secret, &device_code)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    match poll {
+        TraktTokenPollResult::Authorized(tokens) => {
+            let base_created = if tokens.created_at > 0 {
+                tokens.created_at
+            } else {
+                now_epoch_secs()
+            };
+            let expires_at = base_created.saturating_add(tokens.expires_in);
+            let account = TraktAccountState {
+                client_id: resolved_id,
+                client_secret: resolved_secret,
+                access_token: tokens.access_token,
+                refresh_token: tokens.refresh_token,
+                expires_at_epoch_sec: expires_at,
+                connected: true,
+            };
+            repo.save_trakt_account(active.profile_index, &account)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(TraktDevicePollResponse {
+                status: "authorized".to_string(),
+                expires_at_epoch_sec: Some(expires_at),
+            })
+        }
+        TraktTokenPollResult::Pending => Ok(TraktDevicePollResponse {
+            status: "pending".to_string(),
+            expires_at_epoch_sec: None,
+        }),
+        TraktTokenPollResult::SlowDown => Ok(TraktDevicePollResponse {
+            status: "slow_down".to_string(),
+            expires_at_epoch_sec: None,
+        }),
+        TraktTokenPollResult::Expired => Ok(TraktDevicePollResponse {
+            status: "expired".to_string(),
+            expires_at_epoch_sec: None,
+        }),
+        TraktTokenPollResult::Denied => Ok(TraktDevicePollResponse {
+            status: "denied".to_string(),
+            expires_at_epoch_sec: None,
+        }),
+    }
+}
+
+#[tauri::command]
+pub async fn trakt_disconnect(state: State<'_, AppState>) -> Result<(), String> {
+    let active = ProfileRepository::new(state.db.clone())
+        .get_active_profile()
+        .await
+        .map_err(|e| e.to_string())?;
+    SettingsRepository::new(state.db.clone())
+        .clear_trakt_account(active.profile_index)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn trakt_scrobble(
+    state: State<'_, AppState>,
+    action: TraktScrobbleAction,
+    media_type: String,
+    imdb_id: String,
+    season: Option<i32>,
+    episode: Option<i32>,
+    progress: f64,
+) -> Result<bool, String> {
+    let clean_imdb = imdb_id.trim();
+    if clean_imdb.is_empty() {
+        return Ok(false);
+    }
+
+    let active = ProfileRepository::new(state.db.clone())
+        .get_active_profile()
+        .await
+        .map_err(|e| e.to_string())?;
+    let repo = SettingsRepository::new(state.db.clone());
+    let mut account = repo
+        .get_trakt_account(active.profile_index)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    if !account.connected || account.access_token.trim().is_empty() {
+        return Ok(false);
+    }
+
+    let item = if media_type == "series" || (season.is_some() && episode.is_some()) {
+        match (season, episode) {
+            (Some(s), Some(e)) => TraktScrobbleItem::Episode {
+                show_imdb_id: clean_imdb.to_string(),
+                season: s,
+                episode: e,
+            },
+            _ => return Ok(false),
+        }
+    } else {
+        TraktScrobbleItem::Movie {
+            imdb_id: clean_imdb.to_string(),
+        }
+    };
+
+    let (resolved_id, resolved_secret) =
+        resolve_trakt_credentials(Some(&account), None, None)?;
+
+    let now_sec = now_epoch_secs();
+    if account.expires_at_epoch_sec > 0
+        && now_sec >= account.expires_at_epoch_sec.saturating_sub(60)
+        && !account.refresh_token.trim().is_empty()
+    {
+        let refreshed = state
+            .trakt_client
+            .refresh_token(&resolved_id, &resolved_secret, &account.refresh_token)
+            .await
+            .map_err(|e| e.to_string())?;
+        let base_created = if refreshed.created_at > 0 {
+            refreshed.created_at
+        } else {
+            now_sec
+        };
+        account.access_token = refreshed.access_token;
+        account.refresh_token = refreshed.refresh_token;
+        account.expires_at_epoch_sec = base_created.saturating_add(refreshed.expires_in);
+        repo.save_trakt_account(active.profile_index, &account)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+
+    let now_ms = now_sec.saturating_mul(1000);
+    {
+        let mut dedup = state.scrobble_dedup.lock().await;
+        if !dedup.should_send(action, &item, progress, now_ms) {
+            return Ok(false);
+        }
+    }
+
+    state
+        .trakt_client
+        .scrobble(&resolved_id, &account.access_token, action, &item, progress)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    Ok(true)
 }

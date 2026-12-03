@@ -1,9 +1,11 @@
 use crate::{
     AddonRepository, CreateProfileInput, ImageCacheEntryInput, ImageCacheRepository,
-    InstalledAddonInput, LibraryItemInput, LibraryRepository, PlayerSettingsPayload,
-    ProfileRepository, SettingsRepository, StorageDatabase, TrackPreferencePayload,
-    UpsertWatchProgress, WatchProgressRepository,
+    InstalledAddonInput, LibraryItemInput, LibraryRepository, PlayerSettings,
+    PlayerSettingsPayload, ProfileRepository, SettingsRepository, StorageDatabase, SubtitleMode,
+    TrackPreference, TrackPreferencePayload, TraktAccountState, UpsertWatchProgress,
+    WatchProgressRepository,
 };
+use nuvio_player::{AspectMode, AssOverrideMode, SubtitleStyle};
 
 #[tokio::test]
 async fn seeds_primary_profile_and_enforces_max_six_profiles() {
@@ -112,7 +114,10 @@ async fn inherits_primary_addons_when_uses_primary_addons_enabled() {
     let p2_addons = addons.list_addons(2).await.unwrap();
     assert_eq!(p2_addons.len(), 2);
     assert_eq!(p2_addons[0].manifest_url, "https://addon-a.test/manifest.json");
-    assert_eq!(p2_addons[1].manifest_url, "https://v3-cinemeta.strem.io/manifest.json");
+    assert_eq!(
+        p2_addons[1].manifest_url,
+        "https://v3-cinemeta.strem.io/manifest.json"
+    );
 
     let p3_addons = addons.list_addons(3).await.unwrap();
     assert!(p3_addons.is_empty());
@@ -318,7 +323,6 @@ async fn image_cache_evicts_lru_entries_over_byte_budget() {
         .await
         .unwrap();
 
-    // Refresh 1.jpg so 2.jpg becomes the least-recently-used item
     assert!(cache.touch("https://img/1.jpg", Some(30)).await.unwrap());
 
     let evicted = cache
@@ -342,4 +346,72 @@ async fn image_cache_evicts_lru_entries_over_byte_budget() {
     assert!(cache.get_entry("https://img/2.jpg").await.unwrap().is_none());
 
     let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[tokio::test]
+async fn typed_player_settings_track_pref_and_trakt_roundtrip_in_memory() {
+    let db = StorageDatabase::open_in_memory().await.expect("open memory db");
+    let repo = SettingsRepository::new(db);
+
+    let typed_settings = PlayerSettings {
+        default_aspect_mode: AspectMode::Zoom,
+        preferred_audio_lang: Some("jpn".into()),
+        preferred_subtitle_lang: Some("eng".into()),
+        subtitle_style: SubtitleStyle {
+            font_size: 26,
+            bold: true,
+            text_color: "#FFFFD700".into(),
+            background_color: "#80000000".into(),
+            outline_color: "#FF000000".into(),
+            outline_width: 3.0,
+            bottom_offset: 18,
+            strip_sdh: true,
+            ass_override: AssOverrideMode::Force,
+        },
+        skip_intro_enabled: true,
+        auto_skip_types: vec!["intro".into(), "recap".into()],
+        p2p_enabled: false,
+    };
+    repo.save_typed_player_settings(1, &typed_settings)
+        .await
+        .unwrap();
+    let loaded_settings = repo.get_typed_player_settings(1).await.unwrap();
+    assert_eq!(loaded_settings, typed_settings);
+
+    let track_pref = TrackPreference {
+        content_id: "tt0944947:1:1".into(),
+        audio_track_id: Some(2),
+        audio_lang: Some("jpn".into()),
+        subtitle_mode: SubtitleMode::Addon,
+        subtitle_track_id: None,
+        subtitle_lang: Some("eng".into()),
+        addon_subtitle_url: Some("https://subs.test/1.srt".into()),
+        subtitle_delay_sec: -0.4,
+    };
+    repo.save_typed_track_preference(1, &track_pref)
+        .await
+        .unwrap();
+    let loaded_pref = repo
+        .get_typed_track_preference(1, "tt0944947:1:1")
+        .await
+        .unwrap()
+        .expect("saved track pref");
+    assert_eq!(loaded_pref, track_pref);
+
+    let trakt = TraktAccountState {
+        client_id: "cid".into(),
+        client_secret: "csec".into(),
+        access_token: "acc".into(),
+        refresh_token: "ref".into(),
+        expires_at_epoch_sec: 1_900_000_000,
+        connected: true,
+    };
+    repo.save_trakt_account(1, &trakt).await.unwrap();
+    assert_eq!(repo.get_trakt_account(1).await.unwrap(), trakt);
+
+    repo.clear_trakt_account(1).await.unwrap();
+    let cleared = repo.get_trakt_account(1).await.unwrap();
+    assert!(!cleared.connected);
+    assert!(cleared.access_token.is_empty());
+    assert_eq!(cleared.client_id, "cid");
 }

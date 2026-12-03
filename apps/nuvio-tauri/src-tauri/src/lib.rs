@@ -6,8 +6,10 @@ mod player_adapter;
 use app_state::{
     addon_install, addon_remove, addon_toggle, bootstrap_app, catalog_fetch, engine_session_stats,
     engine_start_p2p, engine_stop_session, introdb_segments, library_list, library_toggle,
-    meta_fetch, profile_create, profile_switch, search_addons, streams_fetch, subtitles_fetch,
-    watch_progress_list, watch_progress_upsert, AppState,
+    meta_fetch, profile_create, profile_switch, search_addons, settings_get, settings_save,
+    streams_fetch, subtitles_fetch, track_pref_get, track_pref_save, trakt_device_poll,
+    trakt_device_start, trakt_disconnect, trakt_scrobble, trakt_status, watch_progress_list,
+    watch_progress_upsert, AppState,
 };
 use nuvio_core::addon::AddonClient;
 use player_adapter::{
@@ -64,6 +66,15 @@ pub fn run() {
             engine_stop_session,
             engine_session_stats,
             introdb_segments,
+            settings_get,
+            settings_save,
+            track_pref_get,
+            track_pref_save,
+            trakt_status,
+            trakt_device_start,
+            trakt_device_poll,
+            trakt_disconnect,
+            trakt_scrobble,
             player_init,
             player_command,
             player_snapshot,

@@ -20,6 +20,7 @@ pub struct PlayerSnapshot {
     pub subtitle_tracks: Vec<MediaTrack>,
     pub active_audio_id: Option<i64>,
     pub active_sub_id: Option<i64>,
+    pub subtitle_delay_sec: f64,
     pub error: Option<String>,
 }
 
@@ -38,6 +39,7 @@ impl Default for PlayerSnapshot {
             subtitle_tracks: Vec::new(),
             active_audio_id: None,
             active_sub_id: None,
+            subtitle_delay_sec: 0.0,
             error: None,
         }
     }
