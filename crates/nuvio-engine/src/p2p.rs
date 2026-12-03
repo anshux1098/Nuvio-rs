@@ -7,9 +7,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use librqbit::api::TorrentIdOrHash;
-use librqbit::dht::PersistentDhtConfig;
+use librqbit::dht::DhtPersistenceConfig;
 use librqbit::{
-    AddTorrent, AddTorrentOptions, ManagedTorrent, PeerConnectionOptions, Session, SessionOptions,
+    AddTorrent, AddTorrentOptions, ConnectionOptions, DhtSessionConfig, ManagedTorrent,
+    PeerConnectionOptions, Session, SessionOptions,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
@@ -20,13 +21,13 @@ use crate::http_bridge::AsyncReadSeek;
 pub const DEFAULT_METADATA_TIMEOUT: Duration = Duration::from_secs(45);
 const VIDEO_EXTENSIONS: &[&str] = &[".mkv", ".mp4", ".webm", ".avi", ".mov"];
 
-/// Reliable public fallback trackers (UDP + HTTP/HTTPS) merged with addon-supplied trackers.
+/// Reliable public fallback trackers (UDP + HTTP) merged with addon-supplied trackers.
 pub const PUBLIC_FALLBACK_TRACKERS: &[&str] = &[
     "udp://tracker.opentrackr.org:1337/announce",
     "udp://open.stealth.si:80/announce",
     "udp://tracker.torrent.eu.org:451/announce",
-    "https://tracker.tamersunion.org:443/announce",
     "http://tracker.opentrackr.org:1337/announce",
+    "http://tracker.qu.ax:6969/announce",
 ];
 
 /// Live statistics snapshot for an active P2P torrent stream session.
@@ -303,19 +304,25 @@ impl TorrentEngine {
             .collect();
 
         let opts = SessionOptions {
-            disable_dht: false,
-            disable_dht_persistence: false,
-            dht_config: Some(PersistentDhtConfig {
-                config_filename: Some(dir.join("dht.json")),
-                ..Default::default()
+            dht: Some(DhtSessionConfig {
+                bootstrap_addrs: None,
+                port: None,
+                persistence: Some(DhtPersistenceConfig {
+                    config_filename: Some(dir.join("dht.json")),
+                    ..Default::default()
+                }),
             }),
             fastresume: false,
             persistence: None,
-            enable_upnp_port_forwarding: false,
-            peer_opts: Some(PeerConnectionOptions {
-                connect_timeout: Some(Duration::from_secs(10)),
-                read_write_timeout: Some(Duration::from_secs(15)),
-                keep_alive_interval: Some(Duration::from_secs(30)),
+            connect: Some(ConnectionOptions {
+                enable_tcp: true,
+                proxy_url: None,
+                peer_opts: Some(PeerConnectionOptions {
+                    connect_timeout: Some(Duration::from_secs(10)),
+                    read_write_timeout: Some(Duration::from_secs(15)),
+                    keep_alive_interval: Some(Duration::from_secs(30)),
+                    ..Default::default()
+                }),
             }),
             trackers: default_trackers,
             ..Default::default()
@@ -478,6 +485,7 @@ impl TorrentEngine {
         let stream = entry
             .handle
             .stream(entry.file_idx)
+            .await
             .map_err(|e| EngineError::P2p(format!("failed to open torrent file stream: {e:#}")))?;
         Ok((Box::new(stream), entry.file_len, entry.file_name))
     }
@@ -636,5 +644,79 @@ mod tests {
             select_video_file_index(&files, None, Some("S01E01")),
             Some(1)
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "live network diagnostic for librqbit tracker/DHT metadata resolution"]
+    async fn live_diagnose_librqbit_metadata_and_init() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use tracing::field::{Field, Visit};
+        use tracing::{Event, Level, Metadata, Subscriber};
+        use tracing::span::{Attributes, Id, Record};
+
+        struct PrintVisitor;
+        impl Visit for PrintVisitor {
+            fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+                eprint!(" {}={:?}", field.name(), value);
+            }
+        }
+        struct PrintSub(AtomicU64);
+        impl Subscriber for PrintSub {
+            fn enabled(&self, meta: &Metadata<'_>) -> bool {
+                *meta.level() <= Level::DEBUG
+                    && meta.target() != "librqbit::chunk_tracker"
+                    && (meta.target().starts_with("librqbit")
+                        || meta.target().starts_with("nuvio_engine"))
+            }
+            fn new_span(&self, _: &Attributes<'_>) -> Id {
+                Id::from_u64(self.0.fetch_add(1, Ordering::Relaxed) + 1)
+            }
+            fn record(&self, _: &Id, _: &Record<'_>) {}
+            fn record_follows_from(&self, _: &Id, _: &Id) {}
+            fn event(&self, event: &Event<'_>) {
+                let meta = event.metadata();
+                if !self.enabled(meta) {
+                    return;
+                }
+                eprint!("[{}] {}", meta.level(), meta.target());
+                event.record(&mut PrintVisitor);
+                eprintln!();
+            }
+            fn enter(&self, _: &Id) {}
+            fn exit(&self, _: &Id) {}
+        }
+
+        let _ = tracing::subscriber::set_global_default(PrintSub(AtomicU64::new(0)));
+
+        let tmp = std::env::temp_dir().join("nuvio_p2p_diag");
+        let _ = std::fs::remove_dir_all(&tmp);
+        let engine = super::TorrentEngine::with_metadata_timeout(
+            &tmp,
+            std::time::Duration::from_secs(20),
+        )
+        .await
+        .expect("engine init");
+
+        // Test well-seeded public legal magnet (Big Buck Bunny) with Stremio tracker + dht sources.
+        let req = P2pStartRequest {
+            info_hash: Some("dd8255ecdc7ca55fb0bbf81323d87062db1f6d1c".into()),
+            sources: vec![
+                "tracker:udp://tracker.opentrackr.org:1337/announce".into(),
+                "tracker:http://tracker.opentrackr.org:1337/announce".into(),
+                "dht:dd8255ecdc7ca55fb0bbf81323d87062db1f6d1c".into(),
+            ],
+            ..Default::default()
+        };
+        let started = std::time::Instant::now();
+        let res = engine.start_stream(req).await;
+        let handle = res.expect("live torrent resolution should succeed");
+        eprintln!(
+            "DIAG_RESULT elapsed={:?} file_name={} file_len={}",
+            started.elapsed(),
+            handle.file_name,
+            handle.file_len
+        );
+        let _ = engine.stop_all().await;
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

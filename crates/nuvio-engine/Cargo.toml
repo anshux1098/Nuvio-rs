@@ -8,7 +8,10 @@ license.workspace = true
 async-trait.workspace = true
 axum.workspace = true
 bytes = "1"
-librqbit = { version = "8.1.1", default-features = false, features = ["default-tls"] }
+librqbit = { version = "9.1.0", default-features = false }
+librqbit-core = { version = "9.1.0", default-features = false, features = ["sha1-crypto-hash"] }
+librqbit-sha1-wrapper = { version = "9.1.0", default-features = false, features = ["sha1-crypto-hash"] }
+reqwest_013 = { package = "reqwest", version = "0.13", default-features = false, features = ["native-tls"] }
 nuvio-core = { path = "../nuvio-core" }
 serde.workspace = true
 thiserror.workspace = true
