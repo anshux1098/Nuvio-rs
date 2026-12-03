@@ -8,11 +8,229 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::db::{now_epoch_ms, StorageDatabase};
-use crate::error::StorageResult;
+use crate::error::{StorageError, StorageResult};
 
 const PLAYER_SETTINGS_NAMESPACE: &str = "player_settings";
 const TYPED_PLAYER_SETTINGS_NAMESPACE: &str = "player_settings_typed";
 const TRAKT_ACCOUNT_NAMESPACE: &str = "trakt_account";
+const DPAPI_V1_PREFIX: &str = "dpapi:v1:";
+
+fn encode_hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0F) as usize] as char);
+    }
+    out
+}
+
+fn decode_hex(hex: &str) -> StorageResult<Vec<u8>> {
+    let clean = hex.trim();
+    if !clean.len().is_multiple_of(2) {
+        return Err(StorageError::InvalidInput(
+            "invalid DPAPI hex payload length".into(),
+        ));
+    }
+    let mut out = Vec::with_capacity(clean.len() / 2);
+    let bytes = clean.as_bytes();
+    for i in (0..bytes.len()).step_by(2) {
+        let pair = std::str::from_utf8(&bytes[i..i + 2])
+            .map_err(|e| StorageError::InvalidInput(format!("invalid DPAPI hex UTF-8: {e}")))?;
+        let val = u8::from_str_radix(pair, 16)
+            .map_err(|e| StorageError::InvalidInput(format!("invalid DPAPI hex byte: {e}")))?;
+        out.push(val);
+    }
+    Ok(out)
+}
+
+#[cfg(target_os = "windows")]
+mod dpapi {
+    use std::ffi::c_void;
+    use std::ptr;
+
+    use crate::error::{StorageError, StorageResult};
+
+    const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
+
+    #[repr(C)]
+    struct CryptIntegerBlob {
+        cb_data: u32,
+        pb_data: *mut u8,
+    }
+
+    #[link(name = "crypt32")]
+    extern "system" {
+        fn CryptProtectData(
+            p_data_in: *const CryptIntegerBlob,
+            sz_data_descr: *const u16,
+            p_optional_entropy: *const CryptIntegerBlob,
+            pv_reserved: *const c_void,
+            p_prompt_struct: *const c_void,
+            dw_flags: u32,
+            p_data_out: *mut CryptIntegerBlob,
+        ) -> i32;
+
+        fn CryptUnprotectData(
+            p_data_in: *const CryptIntegerBlob,
+            ppsz_data_descr: *mut *mut u16,
+            p_optional_entropy: *const CryptIntegerBlob,
+            pv_reserved: *const c_void,
+            p_prompt_struct: *const c_void,
+            dw_flags: u32,
+            p_data_out: *mut CryptIntegerBlob,
+        ) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
+    }
+
+    pub(super) fn protect(plaintext: &[u8]) -> StorageResult<Vec<u8>> {
+        let len_u32 = u32::try_from(plaintext.len())
+            .map_err(|_| StorageError::InvalidInput("secret payload too large".into()))?;
+        let data_in = CryptIntegerBlob {
+            cb_data: len_u32,
+            pb_data: plaintext.as_ptr() as *mut u8,
+        };
+        let mut data_out = CryptIntegerBlob {
+            cb_data: 0,
+            pb_data: ptr::null_mut(),
+        };
+
+        // SAFETY: `data_in` points to valid `plaintext` bytes for `len_u32`; `data_out` receives DPAPI buffer freed via `LocalFree`.
+        let ok = unsafe {
+            CryptProtectData(
+                &data_in,
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut data_out,
+            )
+        };
+        if ok == 0 {
+            return Err(StorageError::Io(std::io::Error::last_os_error()));
+        }
+        // SAFETY: `data_out.pb_data` was allocated by `CryptProtectData` with `cb_data` bytes.
+        let result = unsafe {
+            let slice = std::slice::from_raw_parts(data_out.pb_data, data_out.cb_data as usize);
+            let out = slice.to_vec();
+            LocalFree(data_out.pb_data.cast());
+            out
+        };
+        Ok(result)
+    }
+
+    pub(super) fn unprotect(ciphertext: &[u8]) -> StorageResult<Vec<u8>> {
+        let len_u32 = u32::try_from(ciphertext.len())
+            .map_err(|_| StorageError::InvalidInput("encrypted payload too large".into()))?;
+        let data_in = CryptIntegerBlob {
+            cb_data: len_u32,
+            pb_data: ciphertext.as_ptr() as *mut u8,
+        };
+        let mut data_out = CryptIntegerBlob {
+            cb_data: 0,
+            pb_data: ptr::null_mut(),
+        };
+
+        // SAFETY: `data_in` points to valid `ciphertext` bytes; `data_out` receives plaintext buffer freed via `LocalFree`.
+        let ok = unsafe {
+            CryptUnprotectData(
+                &data_in,
+                ptr::null_mut(),
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut data_out,
+            )
+        };
+        if ok == 0 {
+            return Err(StorageError::Io(std::io::Error::last_os_error()));
+        }
+        // SAFETY: `data_out.pb_data` was allocated by `CryptUnprotectData` with `cb_data` bytes.
+        let result = unsafe {
+            let slice = std::slice::from_raw_parts(data_out.pb_data, data_out.cb_data as usize);
+            let out = slice.to_vec();
+            LocalFree(data_out.pb_data.cast());
+            out
+        };
+        Ok(result)
+    }
+}
+
+fn protect_secret_field(value: &str) -> StorageResult<String> {
+    if value.is_empty() || value.starts_with(DPAPI_V1_PREFIX) {
+        return Ok(value.to_string());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let encrypted = dpapi::protect(value.as_bytes())?;
+        Ok(format!("{DPAPI_V1_PREFIX}{}", encode_hex_lower(&encrypted)))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = encode_hex_lower;
+        Ok(value.to_string())
+    }
+}
+
+fn unprotect_secret_field(value: &str) -> StorageResult<(String, bool)> {
+    if value.is_empty() {
+        return Ok((String::new(), false));
+    }
+    if let Some(hex_body) = value.strip_prefix(DPAPI_V1_PREFIX) {
+        let cipher = decode_hex(hex_body)?;
+        #[cfg(target_os = "windows")]
+        {
+            let plain_bytes = dpapi::unprotect(&cipher)?;
+            let plain = String::from_utf8(plain_bytes).map_err(|e| {
+                StorageError::InvalidInput(format!("decrypted DPAPI secret is not UTF-8: {e}"))
+            })?;
+            return Ok((plain, false));
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = cipher;
+            return Err(StorageError::InvalidInput(
+                "DPAPI-encrypted secret cannot be decrypted on non-Windows host".into(),
+            ));
+        }
+    }
+    // Legacy plaintext stored in nuvio.db: return value and flag for transparent DPAPI migration.
+    Ok((value.to_string(), cfg!(target_os = "windows")))
+}
+
+fn protect_trakt_account(account: &TraktAccountState) -> StorageResult<TraktAccountState> {
+    Ok(TraktAccountState {
+        client_id: account.client_id.clone(),
+        client_secret: protect_secret_field(&account.client_secret)?,
+        access_token: protect_secret_field(&account.access_token)?,
+        refresh_token: protect_secret_field(&account.refresh_token)?,
+        expires_at_epoch_sec: account.expires_at_epoch_sec,
+        connected: account.connected,
+    })
+}
+
+fn unprotect_trakt_account(account: &TraktAccountState) -> StorageResult<(TraktAccountState, bool)> {
+    let (client_secret, m1) = unprotect_secret_field(&account.client_secret)?;
+    let (access_token, m2) = unprotect_secret_field(&account.access_token)?;
+    let (refresh_token, m3) = unprotect_secret_field(&account.refresh_token)?;
+    Ok((
+        TraktAccountState {
+            client_id: account.client_id.clone(),
+            client_secret,
+            access_token,
+            refresh_token,
+            expires_at_epoch_sec: account.expires_at_epoch_sec,
+            connected: account.connected,
+        },
+        m1 || m2 || m3,
+    ))
+}
 
 /// Typed per-profile playback, subtitle, auto-skip, and P2P settings.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -198,9 +416,46 @@ impl SettingsRepository {
         &self,
         profile_index: i32,
     ) -> StorageResult<TraktAccountState> {
-        self.get_namespaced_json(profile_index, TRAKT_ACCOUNT_NAMESPACE)
+        self.db
+            .with_conn(move |conn| {
+                let raw: Option<String> = conn
+                    .query_row(
+                        "
+                        SELECT payload_json
+                        FROM profile_settings
+                        WHERE profile_id = ?1 AND namespace = ?2
+                        ",
+                        params![profile_index, TRAKT_ACCOUNT_NAMESPACE],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+
+                let Some(json) = raw else {
+                    return Ok(TraktAccountState::default());
+                };
+
+                let stored: TraktAccountState = serde_json::from_str(&json)?;
+                let (plain, needs_migration) = unprotect_trakt_account(&stored)?;
+
+                if needs_migration {
+                    let protected = protect_trakt_account(&plain)?;
+                    let updated_json = serde_json::to_string(&protected)?;
+                    let now = now_epoch_ms();
+                    conn.execute(
+                        "
+                        INSERT INTO profile_settings (profile_id, namespace, payload_json, updated_at_ms)
+                        VALUES (?1, ?2, ?3, ?4)
+                        ON CONFLICT(profile_id, namespace) DO UPDATE SET
+                            payload_json = excluded.payload_json,
+                            updated_at_ms = excluded.updated_at_ms
+                        ",
+                        params![profile_index, TRAKT_ACCOUNT_NAMESPACE, updated_json, now],
+                    )?;
+                }
+
+                Ok(plain)
+            })
             .await
-            .map(Option::unwrap_or_default)
     }
 
     pub async fn save_trakt_account(
@@ -208,7 +463,24 @@ impl SettingsRepository {
         profile_index: i32,
         account: &TraktAccountState,
     ) -> StorageResult<()> {
-        self.save_namespaced_json(profile_index, TRAKT_ACCOUNT_NAMESPACE, account)
+        let account_owned = account.clone();
+        self.db
+            .with_conn(move |conn| {
+                let protected = protect_trakt_account(&account_owned)?;
+                let json = serde_json::to_string(&protected)?;
+                let now = now_epoch_ms();
+                conn.execute(
+                    "
+                    INSERT INTO profile_settings (profile_id, namespace, payload_json, updated_at_ms)
+                    VALUES (?1, ?2, ?3, ?4)
+                    ON CONFLICT(profile_id, namespace) DO UPDATE SET
+                        payload_json = excluded.payload_json,
+                        updated_at_ms = excluded.updated_at_ms
+                    ",
+                    params![profile_index, TRAKT_ACCOUNT_NAMESPACE, json, now],
+                )?;
+                Ok(())
+            })
             .await
     }
 

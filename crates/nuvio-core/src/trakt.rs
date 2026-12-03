@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::error::{CoreError, CoreResult};
+use crate::http::{build_hardened_client, read_limited_bytes, METADATA_API_MAX_RESPONSE_BYTES};
 
 pub const DEFAULT_TRAKT_API_BASE: &str = "https://api.trakt.tv";
 pub const TRAKT_API_VERSION: &str = "2";
@@ -183,7 +184,7 @@ impl TraktClient {
 
     pub fn with_base_url(base_url: impl Into<String>) -> Self {
         Self {
-            http: Client::new(),
+            http: build_hardened_client(),
             base_url: base_url.into().trim_end_matches('/').to_string(),
             app_version: env!("CARGO_PKG_VERSION").to_string(),
         }
@@ -216,7 +217,8 @@ impl TraktClient {
                 url,
             });
         }
-        Ok(resp.json().await?)
+        let bytes = read_limited_bytes(resp, METADATA_API_MAX_RESPONSE_BYTES, &url).await?;
+        Ok(serde_json::from_slice(&bytes)?)
     }
 
     /// Polls `POST /oauth/device/token`, distinguishing `400` pending and `429` slow-down.
@@ -253,7 +255,13 @@ impl TraktClient {
             .await?;
 
         match resp.status().as_u16() {
-            200..=299 => Ok(TraktTokenPollResult::Authorized(resp.json().await?)),
+            200..=299 => {
+                let bytes =
+                    read_limited_bytes(resp, METADATA_API_MAX_RESPONSE_BYTES, &url).await?;
+                Ok(TraktTokenPollResult::Authorized(serde_json::from_slice(
+                    &bytes,
+                )?))
+            }
             400 => Ok(TraktTokenPollResult::Pending),
             404 | 410 => Ok(TraktTokenPollResult::Expired),
             418 => Ok(TraktTokenPollResult::Denied),
@@ -304,7 +312,8 @@ impl TraktClient {
                 url,
             });
         }
-        Ok(resp.json().await?)
+        let bytes = read_limited_bytes(resp, METADATA_API_MAX_RESPONSE_BYTES, &url).await?;
+        Ok(serde_json::from_slice(&bytes)?)
     }
 
     /// Sends a playback scrobble event (`POST /scrobble/{start|pause|stop}`).
@@ -374,7 +383,8 @@ impl TraktClient {
                 url,
             });
         }
-        Ok(resp.json().await?)
+        let bytes = read_limited_bytes(resp, METADATA_API_MAX_RESPONSE_BYTES, &url).await?;
+        Ok(serde_json::from_slice(&bytes)?)
     }
 }
 

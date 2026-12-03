@@ -4,10 +4,9 @@
 
 pub mod addon;
 pub mod error;
+pub(crate) mod http;
 pub mod introdb;
-pub mod metadata;
 pub mod stream_scorer;
-pub mod sync;
 pub mod trakt;
 
 pub use addon::{

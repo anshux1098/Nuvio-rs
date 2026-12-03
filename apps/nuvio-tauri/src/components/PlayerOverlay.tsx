@@ -176,6 +176,7 @@ export function PlayerOverlay({
   const traktStartedRef = useRef<boolean>(false);
   const snapshotRef = useRef<PlayerSnapshot>(INITIAL_SNAPSHOT);
   const activeUrlRef = useRef<string>(target.url);
+  const closedExplicitlyRef = useRef<boolean>(false);
 
   const showToast = useCallback((msg: string) => {
     setToastMessage(msg);
@@ -347,6 +348,7 @@ export function PlayerOverlay({
     savedTrackPrefRef.current = null;
     autoSkippedKeysRef.current = new Set();
     traktStartedRef.current = false;
+    closedExplicitlyRef.current = false;
 
     if (target.contentId) {
       invoke<TrackPreference | null>("track_pref_get", { contentId: target.contentId })
@@ -428,6 +430,12 @@ export function PlayerOverlay({
     return () => {
       mounted = false;
       unlisten?.();
+      if (!closedExplicitlyRef.current) {
+        void invoke("player_destroy").catch(() => {});
+        if (target.p2pSessionId) {
+          void invoke("engine_stop_session", { sessionId: target.p2pSessionId }).catch(() => {});
+        }
+      }
     };
   }, [sendCommand, settings.skip_intro_enabled, target]);
 
@@ -577,6 +585,7 @@ export function PlayerOverlay({
   }, [persistProgress, snapshot.duration_sec, snapshot.paused]);
 
   const handleClose = useCallback(async () => {
+    closedExplicitlyRef.current = true;
     await persistProgress(snapshotRef.current, false);
     await sendTraktScrobble("stop", snapshotRef.current);
     try {

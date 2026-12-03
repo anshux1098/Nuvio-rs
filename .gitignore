@@ -8,3 +8,4 @@ apps/nuvio-tauri/dist
 .DS_Store
 Thumbs.db
 apps/nuvio-tauri/src-tauri/resources/mpv/*.dll
+*.tsbuildinfo

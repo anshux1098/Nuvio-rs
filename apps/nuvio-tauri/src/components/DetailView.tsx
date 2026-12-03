@@ -279,7 +279,7 @@ export function DetailView({
 
     if (!classified.playableUrl) {
       setStreamNotice(
-        `${classified.badge} streams are not directly playable in Phase 4A.`
+        `${classified.badge} streams cannot be played directly in the built-in player.`
       );
       return;
     }

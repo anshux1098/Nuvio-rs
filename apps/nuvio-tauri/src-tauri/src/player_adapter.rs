@@ -1,7 +1,6 @@
 //! Thin Tauri v2 IPC adapter bridging `nuvio_player` types to `tauri_plugin_libmpv`.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use nuvio_player::{
@@ -12,6 +11,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, Manager, Runtime, State};
 use tauri_plugin_libmpv::{MpvConfig, MpvExt};
+use tokio_util::sync::CancellationToken;
+use url::Url;
 
 const MAIN_WINDOW_LABEL: &str = "main";
 pub const PLAYER_SNAPSHOT_EVENT: &str = "player://snapshot";
@@ -39,7 +40,7 @@ pub struct PlayerInitStatus {
 pub struct PlayerSessionState {
     inner: Mutex<PlayerSessionInner>,
     init_lock: tokio::sync::Mutex<()>,
-    emitter_running: Arc<AtomicBool>,
+    emitter_cancel: Mutex<Option<CancellationToken>>,
 }
 
 #[derive(Default)]
@@ -50,11 +51,51 @@ struct PlayerSessionInner {
     last_emitted_snapshot: Option<PlayerSnapshot>,
 }
 
+/// Validates that playback and subtitle URLs passed to `libmpv` use `http://` or `https://` only.
+pub fn validate_playable_url(raw: &str) -> Result<String, PlayerErrorPayload> {
+    let trimmed = raw.trim();
+    let parsed = Url::parse(trimmed).map_err(|err| PlayerErrorPayload {
+        code: "MPV_INVALID_URL".to_string(),
+        message: "Only valid http:// and https:// URLs are allowed for media playback.".to_string(),
+        detail: format!("invalid URL '{trimmed}': {err}"),
+        dll_search_paths: Vec::new(),
+    })?;
+
+    let scheme = parsed.scheme();
+    if (scheme == "http" || scheme == "https") && parsed.has_host() {
+        Ok(parsed.into())
+    } else {
+        Err(PlayerErrorPayload {
+            code: "MPV_INVALID_URL".to_string(),
+            message: "Blocked unsupported or unsafe URL scheme for media playback.".to_string(),
+            detail: format!("disallowed URL scheme '{scheme}' in '{trimmed}'"),
+            dll_search_paths: Vec::new(),
+        })
+    }
+}
+
 fn should_emit_snapshot(last: &Option<PlayerSnapshot>, next: &PlayerSnapshot) -> bool {
     last.as_ref() != Some(next)
 }
 
 impl PlayerSessionState {
+    fn cancel_emitter(&self) {
+        if let Ok(mut guard) = self.emitter_cancel.lock() {
+            if let Some(token) = guard.take() {
+                token.cancel();
+            }
+        }
+    }
+
+    fn replace_emitter_token(&self) -> CancellationToken {
+        let next = CancellationToken::new();
+        if let Ok(mut guard) = self.emitter_cancel.lock() {
+            if let Some(prev) = guard.replace(next.clone()) {
+                prev.cancel();
+            }
+        }
+        next
+    }
     fn is_initialized(&self) -> bool {
         self.inner
             .lock()
@@ -361,22 +402,17 @@ async fn log_playback_telemetry<R: Runtime>(app: &AppHandle<R>) {
 }
 
 fn start_snapshot_emitter<R: Runtime>(app: AppHandle<R>) {
-    let state = app.state::<PlayerSessionState>();
-    if state
-        .emitter_running
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
-        return;
-    }
+    let cancel = app.state::<PlayerSessionState>().replace_emitter_token();
 
-    let running_flag = Arc::clone(&state.emitter_running);
     tauri::async_runtime::spawn(async move {
         let mut interval = tokio::time::interval(SNAPSHOT_INTERVAL);
         let mut last_telemetry_at = Instant::now();
         loop {
-            interval.tick().await;
-            if !running_flag.load(Ordering::SeqCst) {
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                _ = interval.tick() => {}
+            }
+            if cancel.is_cancelled() {
                 break;
             }
             let session = app.state::<PlayerSessionState>();
@@ -398,7 +434,6 @@ fn start_snapshot_emitter<R: Runtime>(app: AppHandle<R>) {
                 Err(_) => {}
             }
         }
-        running_flag.store(false, Ordering::SeqCst);
     });
 }
 
@@ -502,20 +537,39 @@ pub async fn player_init<R: Runtime>(
 pub async fn player_command<R: Runtime>(
     app: AppHandle<R>,
     state: State<'_, PlayerSessionState>,
-    command: PlayerCommand,
+    mut command: PlayerCommand,
 ) -> Result<PlayerSnapshot, PlayerErrorPayload> {
-    if let PlayerCommand::LoadUrl { .. } = &command {
-        ensure_initialized(&app, &state, None).await?;
-    } else if !state.is_initialized() {
-        return Err(PlayerErrorPayload {
-            code: "MPV_NOT_INITIALIZED".to_string(),
-            message: state.last_error().unwrap_or_else(|| {
-                "Player is not initialized. Load a stream URL or initialize libmpv first."
-                    .to_string()
-            }),
-            detail: "no active mpv instance".to_string(),
-            dll_search_paths: resolve_dll_search_paths(),
-        });
+    match &mut command {
+        PlayerCommand::LoadUrl { url } => {
+            *url = validate_playable_url(url)?;
+            ensure_initialized(&app, &state, None).await?;
+        }
+        PlayerCommand::AddExternalSubtitle { url, .. } => {
+            *url = validate_playable_url(url)?;
+            if !state.is_initialized() {
+                return Err(PlayerErrorPayload {
+                    code: "MPV_NOT_INITIALIZED".to_string(),
+                    message: state.last_error().unwrap_or_else(|| {
+                        "Player is not initialized. Load a stream URL or initialize libmpv first."
+                            .to_string()
+                    }),
+                    detail: "no active mpv instance".to_string(),
+                    dll_search_paths: resolve_dll_search_paths(),
+                });
+            }
+        }
+        _ if !state.is_initialized() => {
+            return Err(PlayerErrorPayload {
+                code: "MPV_NOT_INITIALIZED".to_string(),
+                message: state.last_error().unwrap_or_else(|| {
+                    "Player is not initialized. Load a stream URL or initialize libmpv first."
+                        .to_string()
+                }),
+                detail: "no active mpv instance".to_string(),
+                dll_search_paths: resolve_dll_search_paths(),
+            });
+        }
+        _ => {}
     }
 
     let app_clone = app.clone();
@@ -649,12 +703,12 @@ pub async fn player_snapshot<R: Runtime>(
     query_snapshot(&app, &state).await
 }
 
-#[tauri::command]
-pub async fn player_destroy<R: Runtime>(
-    app: AppHandle<R>,
-    state: State<'_, PlayerSessionState>,
+/// Destroys the active `libmpv` instance if initialized (used by commands and window/exit teardown).
+pub async fn destroy_player_if_initialized<R: Runtime>(
+    app: &AppHandle<R>,
 ) -> Result<(), PlayerErrorPayload> {
-    state.emitter_running.store(false, Ordering::SeqCst);
+    let state = app.state::<PlayerSessionState>();
+    state.cancel_emitter();
     if !state.is_initialized() {
         return Ok(());
     }
@@ -665,11 +719,21 @@ pub async fn player_destroy<R: Runtime>(
     Ok(())
 }
 
+#[tauri::command]
+pub async fn player_destroy<R: Runtime>(
+    app: AppHandle<R>,
+    _state: State<'_, PlayerSessionState>,
+) -> Result<(), PlayerErrorPayload> {
+    destroy_player_if_initialized(&app).await
+}
+
 #[cfg(test)]
 mod tests {
     use nuvio_player::{MpvLaunchConfig, PlayerSnapshot};
 
-    use super::{build_mpv_config, map_mpv_error, should_emit_snapshot};
+    use super::{
+        build_mpv_config, map_mpv_error, should_emit_snapshot, validate_playable_url,
+    };
 
     #[test]
     fn builds_mpv_config_with_observed_properties() {
@@ -742,5 +806,29 @@ mod tests {
             .dll_search_paths
             .iter()
             .any(|p| p.ends_with("mpv")));
+    }
+
+    #[test]
+    fn validates_playable_http_https_and_blocks_unsafe_schemes() {
+        assert_eq!(
+            validate_playable_url(" https://cdn.example/video.m3u8 ").unwrap(),
+            "https://cdn.example/video.m3u8"
+        );
+        assert_eq!(
+            validate_playable_url("http://127.0.0.1:4567/stream/abc").unwrap(),
+            "http://127.0.0.1:4567/stream/abc"
+        );
+
+        for bad in [
+            "file:///C:/Windows/System32/calc.exe",
+            "edl://[url]",
+            "avdevice://dshow:video=foo",
+            "javascript:alert(1)",
+            "C:\\Users\\ASUS\\video.mkv",
+            "",
+        ] {
+            let err = validate_playable_url(bad).unwrap_err();
+            assert_eq!(err.code, "MPV_INVALID_URL", "expected rejection for {bad}");
+        }
     }
 }

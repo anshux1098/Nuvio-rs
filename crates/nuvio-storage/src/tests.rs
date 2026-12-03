@@ -258,9 +258,11 @@ async fn library_and_settings_crud_work_per_profile() {
     assert!(lib.remove_item(1, "movie", "tt0133093").await.unwrap());
     assert!(lib.list_items(1).await.unwrap().is_empty());
 
-    let mut ps = PlayerSettingsPayload::default();
-    ps.resize_mode = "Zoom".into();
-    ps.subtitle_font_size_sp = 24;
+    let ps = PlayerSettingsPayload {
+        resize_mode: "Zoom".into(),
+        subtitle_font_size_sp: 24,
+        ..Default::default()
+    };
     settings.save_player_settings(1, &ps).await.unwrap();
     let loaded_ps = settings.get_player_settings(1).await.unwrap();
     assert_eq!(loaded_ps.resize_mode, "Zoom");
@@ -414,4 +416,90 @@ async fn typed_player_settings_track_pref_and_trakt_roundtrip_in_memory() {
     assert!(!cleared.connected);
     assert!(cleared.access_token.is_empty());
     assert_eq!(cleared.client_id, "cid");
+}
+
+#[cfg(target_os = "windows")]
+#[tokio::test]
+async fn trakt_secrets_encrypt_with_dpapi_and_migrate_plaintext() {
+    use rusqlite::params;
+
+    let db = StorageDatabase::open_in_memory().await.expect("open memory db");
+    let repo = SettingsRepository::new(db.clone());
+
+    let account = TraktAccountState {
+        client_id: "cid_dpapi".into(),
+        client_secret: "super_secret_client_value".into(),
+        access_token: "access_tok_value".into(),
+        refresh_token: "refresh_tok_value".into(),
+        expires_at_epoch_sec: 1_900_000_000,
+        connected: true,
+    };
+    repo.save_trakt_account(1, &account).await.unwrap();
+
+    // Verify stored JSON in SQLite is encrypted with DPAPI (no plaintext secrets on disk).
+    let raw_saved: String = db
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT payload_json FROM profile_settings WHERE profile_id = 1 AND namespace = 'trakt_account'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(Into::into)
+        })
+        .await
+        .unwrap();
+    assert!(!raw_saved.contains("super_secret_client_value"));
+    assert!(!raw_saved.contains("access_tok_value"));
+    assert!(!raw_saved.contains("refresh_tok_value"));
+    let stored_dto: TraktAccountState = serde_json::from_str(&raw_saved).unwrap();
+    assert!(stored_dto.client_secret.starts_with("dpapi:v1:"));
+    assert!(stored_dto.access_token.starts_with("dpapi:v1:"));
+    assert!(stored_dto.refresh_token.starts_with("dpapi:v1:"));
+
+    // Reading decrypts transparently.
+    assert_eq!(repo.get_trakt_account(1).await.unwrap(), account);
+
+    // Simulate a legacy plaintext row in SQLite and verify transparent migration to DPAPI on read.
+    let legacy_plaintext = serde_json::to_string(&TraktAccountState {
+        client_id: "legacy_cid".into(),
+        client_secret: "legacy_plain_secret".into(),
+        access_token: "legacy_plain_access".into(),
+        refresh_token: "legacy_plain_refresh".into(),
+        expires_at_epoch_sec: 1_950_000_000,
+        connected: true,
+    })
+    .unwrap();
+    db.with_conn(move |conn| {
+        conn.execute(
+            "UPDATE profile_settings SET payload_json = ?1 WHERE profile_id = 1 AND namespace = 'trakt_account'",
+            params![legacy_plaintext],
+        )?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    let migrated_read = repo.get_trakt_account(1).await.unwrap();
+    assert_eq!(migrated_read.client_secret, "legacy_plain_secret");
+    assert_eq!(migrated_read.access_token, "legacy_plain_access");
+    assert_eq!(migrated_read.refresh_token, "legacy_plain_refresh");
+
+    let raw_after_read: String = db
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT payload_json FROM profile_settings WHERE profile_id = 1 AND namespace = 'trakt_account'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(Into::into)
+        })
+        .await
+        .unwrap();
+    assert!(!raw_after_read.contains("legacy_plain_secret"));
+    assert!(!raw_after_read.contains("legacy_plain_access"));
+    assert!(!raw_after_read.contains("legacy_plain_refresh"));
+    let migrated_dto: TraktAccountState = serde_json::from_str(&raw_after_read).unwrap();
+    assert!(migrated_dto.client_secret.starts_with("dpapi:v1:"));
+    assert!(migrated_dto.access_token.starts_with("dpapi:v1:"));
+    assert!(migrated_dto.refresh_token.starts_with("dpapi:v1:"));
 }

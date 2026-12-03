@@ -1,8 +1,8 @@
 //! P2P torrent session management backed by `librqbit`.
 
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -266,6 +266,68 @@ pub fn select_video_file_index(
     files.iter().max_by_key(|(_, _, len)| *len).map(|(i, _, _)| *i)
 }
 
+/// Generates a 128-bit random lowercase hex session token.
+pub fn generate_session_id() -> String {
+    let mut bytes = [0u8; 16];
+    rand::fill(&mut bytes);
+    let mut out = String::with_capacity(32);
+    for b in bytes {
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn dir_size_excluding_dht(dir: &Path) -> std::io::Result<u64> {
+    if !dir.exists() {
+        return Ok(0);
+    }
+    let mut total = 0u64;
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.file_name().and_then(|n| n.to_str()) == Some("dht.json") {
+            continue;
+        }
+        let meta = entry.metadata()?;
+        if meta.is_dir() {
+            total = total.saturating_add(dir_size_excluding_dht(&path)?);
+        } else {
+            total = total.saturating_add(meta.len());
+        }
+    }
+    Ok(total)
+}
+
+/// Removes orphaned files and subdirectories in `cache_dir` while preserving `dht.json`.
+pub async fn sweep_orphan_cache(cache_dir: impl AsRef<Path>) -> EngineResult<u64> {
+    let dir = cache_dir.as_ref().to_path_buf();
+    tokio::task::spawn_blocking(move || -> std::io::Result<u64> {
+        if !dir.exists() {
+            return Ok(0);
+        }
+        let mut reclaimed = 0u64;
+        for entry in std::fs::read_dir(&dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.file_name().and_then(|n| n.to_str()) == Some("dht.json") {
+                continue;
+            }
+            let meta = entry.metadata()?;
+            if meta.is_dir() {
+                reclaimed = reclaimed.saturating_add(dir_size_excluding_dht(&path).unwrap_or(0));
+                std::fs::remove_dir_all(&path)?;
+            } else {
+                reclaimed = reclaimed.saturating_add(meta.len());
+                std::fs::remove_file(&path)?;
+            }
+        }
+        Ok(reclaimed)
+    })
+    .await
+    .map_err(|e| EngineError::P2p(format!("cache sweep task failed: {e}")))?
+    .map_err(EngineError::from)
+}
+
 /// Embedded `librqbit` P2P torrent session manager.
 pub struct TorrentEngine {
     session: Arc<Session>,
@@ -273,7 +335,6 @@ pub struct TorrentEngine {
     dht_enabled: bool,
     metadata_timeout: Duration,
     active: RwLock<HashMap<String, TorrentSessionHandle>>,
-    next_seq: AtomicU64,
 }
 
 impl std::fmt::Debug for TorrentEngine {
@@ -300,6 +361,7 @@ impl TorrentEngine {
     ) -> EngineResult<Self> {
         let dir = cache_dir.as_ref().to_path_buf();
         tokio::fs::create_dir_all(&dir).await?;
+        let _ = sweep_orphan_cache(&dir).await;
 
         let default_trackers: HashSet<url::Url> = PUBLIC_FALLBACK_TRACKERS
             .iter()
@@ -345,7 +407,6 @@ impl TorrentEngine {
             dht_enabled: true,
             metadata_timeout,
             active: RwLock::new(HashMap::new()),
-            next_seq: AtomicU64::new(1),
         })
     }
 
@@ -458,8 +519,7 @@ impl TorrentEngine {
             .await
             .map_err(|e| EngineError::P2p(format!("failed to restrict torrent files: {e:#}")))?;
 
-        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
-        let session_id = format!("p2p-{seq}-{}", handle.info_hash().as_string());
+        let session_id = generate_session_id();
 
         let entry = TorrentSessionHandle {
             session_id: session_id.clone(),
@@ -524,7 +584,7 @@ impl TorrentEngine {
             Some(live) => (
                 (live.download_speed.mbps.max(0.0) * 1024.0 * 1024.0) as u64,
                 (live.upload_speed.mbps.max(0.0) * 1024.0 * 1024.0) as u64,
-                u32::try_from(live.snapshot.peer_stats.live).unwrap_or(u32::MAX),
+                live.snapshot.peer_stats.live,
             ),
             None => (0, 0, 0),
         };
@@ -566,6 +626,21 @@ impl TorrentEngine {
                 .await;
         }
         Ok(())
+    }
+
+    /// Returns total disk bytes currently used in `cache_dir` (excluding `dht.json`).
+    pub async fn cache_size_bytes(&self) -> EngineResult<u64> {
+        let dir = self.cache_dir.clone();
+        tokio::task::spawn_blocking(move || dir_size_excluding_dht(&dir))
+            .await
+            .map_err(|e| EngineError::P2p(format!("cache size task failed: {e}")))?
+            .map_err(EngineError::from)
+    }
+
+    /// Stops active sessions and sweeps all cached torrent files while preserving `dht.json`.
+    pub async fn clear_cache(&self) -> EngineResult<u64> {
+        self.stop_all().await?;
+        sweep_orphan_cache(&self.cache_dir).await
     }
 }
 
@@ -658,6 +733,37 @@ mod tests {
     fn bounds_peer_limit_and_http_chunk_size() {
         assert_eq!(super::DEFAULT_PEER_LIMIT, 32);
         assert_eq!(crate::http_bridge::STREAM_CHUNK_SIZE, 65_536);
+    }
+
+    #[test]
+    fn generates_128_bit_random_hex_session_ids() {
+        let a = super::generate_session_id();
+        let b = super::generate_session_id();
+        assert_eq!(a.len(), 32);
+        assert_eq!(b.len(), 32);
+        assert!(a.bytes().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(a, b);
+    }
+
+    #[tokio::test]
+    async fn sweep_orphan_cache_deletes_stale_files_and_preserves_dht_json() {
+        let dir = std::env::temp_dir().join(format!("nuvio-p2p-sweep-{}", super::generate_session_id()));
+        let sub = dir.join("stale_torrent_dir");
+        tokio::fs::create_dir_all(&sub).await.unwrap();
+        let dht = dir.join("dht.json");
+        let stale_file = dir.join("orphan.mkv");
+        let nested_file = sub.join("chunk.bin");
+        tokio::fs::write(&dht, b"{\"routing\":true}").await.unwrap();
+        tokio::fs::write(&stale_file, vec![0xAA; 1024]).await.unwrap();
+        tokio::fs::write(&nested_file, vec![0xBB; 2048]).await.unwrap();
+
+        let reclaimed = super::sweep_orphan_cache(&dir).await.unwrap();
+        assert!(reclaimed >= 3072);
+        assert!(dht.exists());
+        assert!(!stale_file.exists());
+        assert!(!sub.exists());
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

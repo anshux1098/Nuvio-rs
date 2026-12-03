@@ -3070,6 +3070,7 @@ dependencies = [
  "librqbit-core",
  "librqbit-sha1-wrapper",
  "nuvio-core",
+ "rand 0.10.4",
  "reqwest 0.12.28",
  "reqwest 0.13.5",
  "serde",
@@ -3120,6 +3121,8 @@ dependencies = [
  "tauri-build",
  "tauri-plugin-libmpv",
  "tokio",
+ "tokio-util",
+ "url",
 ]
 
 [[package]]

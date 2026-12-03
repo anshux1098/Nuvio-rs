@@ -21,3 +21,5 @@ serde_json.workspace = true
 tauri = { version = "2", features = [] }
 tauri-plugin-libmpv = "0.3"
 tokio.workspace = true
+tokio-util = "0.7"
+url.workspace = true

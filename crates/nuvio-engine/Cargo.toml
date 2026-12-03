@@ -13,6 +13,7 @@ librqbit-core = { version = "9.1.0", default-features = false, features = ["sha1
 librqbit-sha1-wrapper = { version = "9.1.0", default-features = false, features = ["sha1-crypto-hash"] }
 reqwest_013 = { package = "reqwest", version = "0.13", default-features = false, features = ["native-tls"] }
 nuvio-core = { path = "../nuvio-core" }
+rand = "0.10"
 serde.workspace = true
 thiserror.workspace = true
 tokio.workspace = true

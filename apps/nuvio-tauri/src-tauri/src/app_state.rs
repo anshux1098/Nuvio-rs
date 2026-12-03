@@ -82,6 +82,14 @@ impl AppState {
         init_or_get_p2p_runtime(&self.p2p_runtime, &self.torrent_cache_dir).await
     }
 
+    /// Stops active P2P torrent sessions cleanly during window close or application exit.
+    pub async fn shutdown(&self) {
+        let guard = self.p2p_runtime.lock().await;
+        if let Some(ref rt) = *guard {
+            let _ = rt.engine.stop_all().await;
+        }
+    }
+
     async fn get_or_fetch_manifest(&self, manifest_url: &str) -> Result<Manifest, String> {
         {
             let cache = self.manifest_cache.read().await;
@@ -695,7 +703,7 @@ pub async fn streams_fetch(
                         ScoredStreamItem { stream, score }
                     })
                     .collect();
-                scored.sort_by(|a, b| b.score.score.cmp(&a.score.score));
+                scored.sort_by_key(|s| std::cmp::Reverse(s.score.score));
 
                 groups.push((
                     order,
@@ -887,6 +895,41 @@ pub async fn engine_stop_session(
         .stop_session(&session_id)
         .await
         .map_err(|e| e.to_string())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TorrentCacheStats {
+    pub size_bytes: u64,
+    pub cache_dir: String,
+}
+
+#[tauri::command]
+pub async fn engine_cache_stats(state: State<'_, AppState>) -> Result<TorrentCacheStats, String> {
+    let guard = state.p2p_runtime.lock().await;
+    let size_bytes = if let Some(ref rt) = *guard {
+        rt.engine
+            .cache_size_bytes()
+            .await
+            .map_err(|e| e.to_string())?
+    } else {
+        0
+    };
+    Ok(TorrentCacheStats {
+        size_bytes,
+        cache_dir: state.torrent_cache_dir.to_string_lossy().into_owned(),
+    })
+}
+
+#[tauri::command]
+pub async fn engine_clear_cache(state: State<'_, AppState>) -> Result<u64, String> {
+    let guard = state.p2p_runtime.lock().await;
+    if let Some(ref rt) = *guard {
+        rt.engine.clear_cache().await.map_err(|e| e.to_string())
+    } else {
+        nuvio_engine::sweep_orphan_cache(&state.torrent_cache_dir)
+            .await
+            .map_err(|e| e.to_string())
+    }
 }
 
 #[tauri::command]

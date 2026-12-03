@@ -8,7 +8,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use axum::body::Body;
 use axum::extract::{Path, State};
-use axum::http::header::{ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, RANGE};
+use axum::http::header::{ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, HOST, RANGE};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -43,8 +43,25 @@ pub trait RangeStreamSource: Send + Sync {
 
 #[derive(Clone, Default)]
 struct BridgeState {
+    expected_port: Option<u16>,
     torrent_engine: Option<Arc<TorrentEngine>>,
     custom_sources: Arc<RwLock<HashMap<String, Arc<dyn RangeStreamSource>>>>,
+}
+
+fn validate_loopback_host(headers: &HeaderMap, expected_port: Option<u16>) -> Result<(), StatusCode> {
+    let Some(port) = expected_port else {
+        return Ok(());
+    };
+    let Some(host) = headers.get(HOST).and_then(|v| v.to_str().ok()) else {
+        return Err(StatusCode::FORBIDDEN);
+    };
+    let expected_ip = format!("127.0.0.1:{port}");
+    let expected_localhost = format!("localhost:{port}");
+    if host.eq_ignore_ascii_case(&expected_ip) || host.eq_ignore_ascii_case(&expected_localhost) {
+        Ok(())
+    } else {
+        Err(StatusCode::FORBIDDEN)
+    }
 }
 
 /// Running local loopback HTTP bridge server handle.
@@ -91,6 +108,7 @@ impl LocalHttpBridge {
         let addr = listener.local_addr()?;
         let custom_sources = Arc::new(RwLock::new(HashMap::new()));
         let state = BridgeState {
+            expected_port: Some(addr.port()),
             torrent_engine,
             custom_sources: Arc::clone(&custom_sources),
         };
@@ -118,7 +136,7 @@ impl LocalHttpBridge {
 
     fn router_with_state(state: BridgeState) -> Router {
         Router::new()
-            .route("/health", get(|| async { "ok" }))
+            .route("/health", get(handle_health))
             .route("/stream/{session_id}", get(handle_stream))
             .route("/stats/{session_id}", get(handle_stats))
             .with_state(state)
@@ -199,11 +217,22 @@ async fn open_session_reader(
     Ok((reader, total_len, content_type))
 }
 
+async fn handle_health(State(state): State<BridgeState>, headers: HeaderMap) -> Response {
+    if let Err(status) = validate_loopback_host(&headers, state.expected_port) {
+        return status.into_response();
+    }
+    (StatusCode::OK, "ok").into_response()
+}
+
 async fn handle_stream(
     State(state): State<BridgeState>,
     Path(session_id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
+    if let Err(status) = validate_loopback_host(&headers, state.expected_port) {
+        return status.into_response();
+    }
+
     let (mut reader, total_len, content_type) = match open_session_reader(&state, &session_id).await
     {
         Ok(res) => res,
@@ -224,11 +253,14 @@ async fn handle_stream(
             return (StatusCode::RANGE_NOT_SATISFIABLE, err_headers).into_response();
         };
 
+        let Some(len) = end.checked_sub(start).and_then(|d| d.checked_add(1)) else {
+            return StatusCode::RANGE_NOT_SATISFIABLE.into_response();
+        };
+
         if reader.seek(SeekFrom::Start(start)).await.is_err() {
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
 
-        let len = end - start + 1;
         if let Ok(val) = HeaderValue::from_str(&len.to_string()) {
             resp_headers.insert(CONTENT_LENGTH, val);
         }
@@ -255,7 +287,11 @@ async fn handle_stream(
 async fn handle_stats(
     State(state): State<BridgeState>,
     Path(session_id): Path<String>,
+    headers: HeaderMap,
 ) -> Response {
+    if let Err(status) = validate_loopback_host(&headers, state.expected_port) {
+        return status.into_response();
+    }
     if let Some(custom) = state.custom_sources.read().await.get(&session_id).cloned() {
         if let Some(stats) = custom.stats().await {
             return (StatusCode::OK, Json(stats)).into_response();
@@ -275,7 +311,7 @@ mod tests {
     use std::sync::Arc;
 
     use async_trait::async_trait;
-    use reqwest::header::{ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, RANGE};
+    use reqwest::header::{ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, HOST, RANGE};
     use reqwest::StatusCode;
 
     use super::{AsyncReadSeek, LocalHttpBridge, RangeStreamSource};
@@ -373,6 +409,23 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(bad_resp.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+
+        // 4. Reject mismatched Host header (DNS rebinding guard) with 403 Forbidden
+        let evil_host_resp = client
+            .get(&url)
+            .header(HOST, "evil.example:8080")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(evil_host_resp.status(), StatusCode::FORBIDDEN);
+
+        let localhost_ok = client
+            .get(&url)
+            .header(HOST, format!("localhost:{}", bridge.addr().port()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(localhost_ok.status(), StatusCode::OK);
 
         drop(bridge);
         let _ = tokio::fs::remove_dir_all(&temp_dir).await;

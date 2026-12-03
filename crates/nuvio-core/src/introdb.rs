@@ -5,6 +5,8 @@ use std::time::Duration;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 
+use crate::http::{build_hardened_client, read_limited_bytes, METADATA_API_MAX_RESPONSE_BYTES};
+
 pub const INTRODB_TIMEOUT: Duration = Duration::from_secs(5);
 pub const DEFAULT_INTRODB_BASE_URL: &str = "https://api.introdb.app";
 
@@ -130,7 +132,7 @@ impl IntroDbClient {
     /// Creates an IntroDB client targeting a custom base URL (useful for testing).
     pub fn with_base_url(base_url: impl Into<String>) -> Self {
         Self {
-            http: Client::new(),
+            http: build_hardened_client(),
             base_url: base_url.into().trim_end_matches('/').to_string(),
         }
     }
@@ -166,10 +168,13 @@ impl IntroDbClient {
         if !resp.status().is_success() {
             return Vec::new();
         }
-        let Ok(body) = resp.text().await else {
+        let Ok(bytes) = read_limited_bytes(resp, METADATA_API_MAX_RESPONSE_BYTES, &url).await else {
             return Vec::new();
         };
-        parse_introdb_segments_json(&body, is_movie)
+        let Ok(body) = std::str::from_utf8(&bytes) else {
+            return Vec::new();
+        };
+        parse_introdb_segments_json(body, is_movie)
     }
 }
 

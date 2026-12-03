@@ -15,6 +15,7 @@ use crate::addon::url::{
     build_subtitles_url, normalize_manifest_url,
 };
 use crate::error::{CoreError, CoreResult};
+use crate::http::{build_hardened_client, read_limited_bytes, ADDON_MAX_RESPONSE_BYTES};
 
 pub const MANIFEST_TIMEOUT: Duration = Duration::from_secs(60);
 pub const CATALOG_TIMEOUT: Duration = Duration::from_secs(60);
@@ -29,10 +30,10 @@ pub struct AddonClient {
 }
 
 impl AddonClient {
-    /// Creates a new addon client with default HTTP settings.
+    /// Creates a new addon client with redirect-limited, bounded-body HTTP settings.
     pub fn new() -> Self {
         Self {
-            http: Client::new(),
+            http: build_hardened_client(),
         }
     }
 
@@ -163,13 +164,16 @@ impl AddonClient {
                 url: url.to_string(),
             });
         }
-        let body = resp.text().await?;
+        let url_str = url.to_string();
+        let bytes = read_limited_bytes(resp, ADDON_MAX_RESPONSE_BYTES, &url_str).await?;
+        let body = std::str::from_utf8(&bytes)
+            .map_err(|e| CoreError::Protocol(format!("invalid UTF-8 JSON from {url_str}: {e}")))?;
         if body.trim().is_empty() {
             return Err(CoreError::Protocol(format!(
-                "empty JSON response body from {url}"
+                "empty JSON response body from {url_str}"
             )));
         }
-        Ok(serde_json::from_str(&body)?)
+        Ok(serde_json::from_str(body)?)
     }
 }
 
