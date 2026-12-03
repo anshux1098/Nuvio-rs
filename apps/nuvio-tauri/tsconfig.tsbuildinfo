@@ -1,1 +1,1 @@
-{"root":["./src/app.tsx","./src/main.tsx","./src/types/player.ts"],"version":"5.7.3"}
+{"root":["./src/app.tsx","./src/main.tsx","./src/components/addonsview.tsx","./src/components/detailview.tsx","./src/components/homeview.tsx","./src/components/libraryview.tsx","./src/components/playeroverlay.tsx","./src/components/postercard.tsx","./src/components/searchview.tsx","./src/types/player.ts","./src/types/stremio.ts"],"version":"5.7.3"}

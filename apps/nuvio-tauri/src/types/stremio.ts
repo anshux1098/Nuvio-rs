@@ -1,0 +1,275 @@
+export interface ProfileRecord {
+  profile_index: number;
+  name: string;
+  avatar_color_hex: string;
+  avatar_id: string | null;
+  avatar_url: string | null;
+  uses_primary_addons: boolean;
+  pin_enabled: boolean;
+  is_active: boolean;
+  created_at_ms: number;
+  updated_at_ms: number;
+}
+
+export interface InstalledAddon {
+  profile_id: number;
+  manifest_url: string;
+  enabled: boolean;
+  sort_order: number;
+}
+
+export interface CatalogExtra {
+  name: string;
+  isRequired: boolean;
+  options: string[];
+  optionsLimit: number | null;
+}
+
+export interface ManifestCatalog {
+  type: string;
+  id: string;
+  name: string | null;
+  extra: CatalogExtra[];
+}
+
+export interface ManifestResource {
+  name: string;
+  types: string[];
+  idPrefixes: string[];
+}
+
+export interface Manifest {
+  id: string;
+  name: string;
+  version: string;
+  description: string;
+  logo: string | null;
+  types: string[];
+  idPrefixes: string[];
+  resources: ManifestResource[];
+  catalogs: ManifestCatalog[];
+}
+
+export interface AddonWithManifest {
+  addon: InstalledAddon;
+  manifest: Manifest | null;
+  error: string | null;
+}
+
+export interface MetaPreview {
+  id: string;
+  type: string;
+  name: string;
+  poster: string | null;
+  banner: string | null;
+  background: string | null;
+  landscapePoster: string | null;
+  logo: string | null;
+  posterShape: "poster" | "square" | "landscape";
+  description: string | null;
+  releaseInfo: string | null;
+  released: string | null;
+  imdbRating: string | null;
+  genres: string[];
+  runtime: string | null;
+  status: string | null;
+}
+
+export interface CatalogResponse {
+  metas: MetaPreview[];
+  raw_item_count: number;
+  next_skip: number | null;
+}
+
+export interface StreamBehaviorHints {
+  bingeGroup: string | null;
+  notWebReady: boolean;
+  videoHash: string | null;
+  videoSize: number | null;
+  filename: string | null;
+}
+
+export interface StreamItem {
+  name: string | null;
+  title: string | null;
+  description: string | null;
+  url: string | null;
+  infoHash: string | null;
+  fileIdx: number | null;
+  externalUrl: string | null;
+  ytId: string | null;
+  sources: string[];
+  type: string | null;
+  nzbUrl: string | null;
+  behaviorHints: StreamBehaviorHints | null;
+  clientResolve: unknown | null;
+}
+
+export interface MetaCastMember {
+  name: string;
+  role: string | null;
+  photo: string | null;
+}
+
+export interface VideoItem {
+  id: string;
+  title: string;
+  released: string | null;
+  available: boolean;
+  thumbnail: string | null;
+  seasonPoster: string | null;
+  season: number | null;
+  episode: number | null;
+  overview: string | null;
+  runtimeMinutes: number | null;
+  rating: number | null;
+  streams: StreamItem[];
+}
+
+export interface MetaDetail {
+  id: string;
+  type: string;
+  name: string;
+  imdbId: string | null;
+  poster: string | null;
+  background: string | null;
+  logo: string | null;
+  description: string | null;
+  releaseInfo: string | null;
+  status: string | null;
+  imdbRating: string | null;
+  runtime: string | null;
+  genres: string[];
+  director: string[];
+  writer: string[];
+  cast: MetaCastMember[];
+  videos: VideoItem[];
+}
+
+export interface MetaResponse {
+  meta: MetaDetail;
+}
+
+export interface SubtitleItem {
+  id: string;
+  url: string;
+  lang: string;
+  label: string | null;
+}
+
+export interface WatchProgressEntry {
+  profile_id: number;
+  progress_key: string;
+  content_id: string;
+  content_type: string;
+  video_id: string;
+  title: string;
+  poster: string | null;
+  season_number: number | null;
+  episode_number: number | null;
+  episode_title: string | null;
+  position_ms: number;
+  duration_ms: number;
+  progress_percent: number;
+  is_completed: boolean;
+  last_updated_epoch_ms: number;
+}
+
+export interface UpsertWatchProgress {
+  content_id: string;
+  content_type: string;
+  video_id: string;
+  title: string;
+  poster: string | null;
+  season_number: number | null;
+  episode_number: number | null;
+  episode_title: string | null;
+  position_ms: number;
+  duration_ms: number;
+  is_ended: boolean;
+  last_updated_epoch_ms: number | null;
+}
+
+export interface LibraryItem {
+  profile_id: number;
+  item_key: string;
+  content_id: string;
+  content_type: string;
+  name: string;
+  poster: string | null;
+  banner: string | null;
+  logo: string | null;
+  description: string | null;
+  release_info: string | null;
+  imdb_rating: string | null;
+  genres: string[];
+  addon_base_url: string | null;
+  saved_at_epoch_ms: number;
+}
+
+export interface LibraryItemInput {
+  content_id: string;
+  content_type: string;
+  name: string;
+  poster: string | null;
+  banner: string | null;
+  logo: string | null;
+  description: string | null;
+  release_info: string | null;
+  imdb_rating: string | null;
+  genres: string[];
+  addon_base_url: string | null;
+  saved_at_epoch_ms: number | null;
+}
+
+export interface LibraryToggleResult {
+  saved: boolean;
+  item: LibraryItem | null;
+}
+
+export interface SearchAddonGroup {
+  addon_id: string;
+  addon_name: string;
+  manifest_url: string;
+  catalog_id: string;
+  catalog_name: string;
+  media_type: string;
+  metas: MetaPreview[];
+}
+
+export interface AddonStreamGroup {
+  addon_id: string;
+  addon_name: string;
+  manifest_url: string;
+  streams: StreamItem[];
+}
+
+export interface AddonSubtitleGroup {
+  addon_id: string;
+  addon_name: string;
+  manifest_url: string;
+  subtitles: SubtitleItem[];
+}
+
+export interface BootstrapPayload {
+  active_profile: ProfileRecord;
+  profiles: ProfileRecord[];
+  addons: AddonWithManifest[];
+  continue_watching: WatchProgressEntry[];
+  library_items: LibraryItem[];
+}
+
+export interface PlayerLaunchTarget {
+  url: string;
+  title: string;
+  subtitle?: string;
+  contentId: string;
+  contentType: string;
+  videoId: string;
+  poster: string | null;
+  seasonNumber: number | null;
+  episodeNumber: number | null;
+  episodeTitle: string | null;
+  resumePositionMs: number;
+  showTestBar?: boolean;
+}
