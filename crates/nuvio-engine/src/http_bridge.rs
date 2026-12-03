@@ -21,7 +21,7 @@ use tokio_util::io::ReaderStream;
 use crate::error::EngineResult;
 use crate::p2p::{infer_video_content_type, TorrentEngine, TorrentStats};
 
-const STREAM_CHUNK_SIZE: usize = 65_536;
+pub const STREAM_CHUNK_SIZE: usize = 65_536;
 
 /// Combined `AsyncRead + AsyncSeek` trait alias for seekable stream readers.
 pub trait AsyncReadSeek: AsyncRead + AsyncSeek + Send + Unpin {}

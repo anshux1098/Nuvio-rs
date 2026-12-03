@@ -2,7 +2,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use nuvio_player::{
     clamp_speed, clamp_subtitle_delay, clamp_volume, parse_mpv_track_list, AspectMode,
@@ -15,6 +15,8 @@ use tauri_plugin_libmpv::{MpvConfig, MpvExt};
 
 const MAIN_WINDOW_LABEL: &str = "main";
 pub const PLAYER_SNAPSHOT_EVENT: &str = "player://snapshot";
+const SNAPSHOT_INTERVAL: Duration = Duration::from_millis(500);
+const TELEMETRY_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Structured error returned to the frontend HUD on playback or DLL loading failures.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,6 +47,11 @@ struct PlayerSessionInner {
     initialized: bool,
     aspect_mode: AspectMode,
     last_error: Option<String>,
+    last_emitted_snapshot: Option<PlayerSnapshot>,
+}
+
+fn should_emit_snapshot(last: &Option<PlayerSnapshot>, next: &PlayerSnapshot) -> bool {
+    last.as_ref() != Some(next)
 }
 
 impl PlayerSessionState {
@@ -58,7 +65,33 @@ impl PlayerSessionState {
     fn set_initialized(&self, initialized: bool) {
         if let Ok(mut guard) = self.inner.lock() {
             guard.initialized = initialized;
+            if !initialized {
+                guard.last_emitted_snapshot = None;
+            }
         }
+    }
+
+    fn emit_snapshot_if_changed<R: Runtime>(
+        &self,
+        app: &AppHandle<R>,
+        snapshot: &PlayerSnapshot,
+    ) -> bool {
+        let changed = self
+            .inner
+            .lock()
+            .map(|mut guard| {
+                if should_emit_snapshot(&guard.last_emitted_snapshot, snapshot) {
+                    guard.last_emitted_snapshot = Some(snapshot.clone());
+                    true
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(true);
+        if changed {
+            let _ = app.emit_to(MAIN_WINDOW_LABEL, PLAYER_SNAPSHOT_EVENT, snapshot);
+        }
+        changed
     }
 
     fn aspect_mode(&self) -> AspectMode {
@@ -211,6 +244,150 @@ async fn ensure_initialized<R: Runtime>(
     }
 }
 
+fn parse_demuxer_cache_bytes(raw: &Value) -> (u64, u64) {
+    let parsed_storage;
+    let obj = match raw {
+        Value::Object(map) => map,
+        Value::String(text) => {
+            parsed_storage = serde_json::from_str::<Value>(text).unwrap_or(Value::Null);
+            let Some(map) = parsed_storage.as_object() else {
+                return (0, 0);
+            };
+            map
+        }
+        _ => return (0, 0),
+    };
+
+    let read_u64 = |key: &str| -> u64 {
+        obj.get(key)
+            .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f.max(0.0) as u64)))
+            .unwrap_or(0)
+    };
+
+    (read_u64("total-bytes"), read_u64("fw-bytes"))
+}
+
+#[cfg(target_os = "windows")]
+fn process_memory_mib() -> Option<(f64, f64)> {
+    #[repr(C)]
+    #[allow(non_snake_case)]
+    struct ProcessMemoryCountersEx {
+        cb: u32,
+        page_fault_count: u32,
+        peak_working_set_size: usize,
+        working_set_size: usize,
+        quota_peak_paged_pool_usage: usize,
+        quota_paged_pool_usage: usize,
+        quota_peak_non_paged_pool_usage: usize,
+        quota_non_paged_pool_usage: usize,
+        pagefile_usage: usize,
+        peak_pagefile_usage: usize,
+        private_usage: usize,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> *mut std::ffi::c_void;
+        fn K32GetProcessMemoryInfo(
+            process: *mut std::ffi::c_void,
+            ppsmemcounters: *mut ProcessMemoryCountersEx,
+            cb: u32,
+        ) -> i32;
+    }
+
+    let mut counters = ProcessMemoryCountersEx {
+        cb: std::mem::size_of::<ProcessMemoryCountersEx>() as u32,
+        page_fault_count: 0,
+        peak_working_set_size: 0,
+        working_set_size: 0,
+        quota_peak_paged_pool_usage: 0,
+        quota_paged_pool_usage: 0,
+        quota_peak_non_paged_pool_usage: 0,
+        quota_non_paged_pool_usage: 0,
+        pagefile_usage: 0,
+        peak_pagefile_usage: 0,
+        private_usage: 0,
+    };
+
+    // SAFETY: `counters` is properly aligned and `cb` matches its exact byte size.
+    let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
+    if ok == 0 {
+        return None;
+    }
+
+    const MIB: f64 = 1024.0 * 1024.0;
+    Some((
+        counters.working_set_size as f64 / MIB,
+        counters.private_usage as f64 / MIB,
+    ))
+}
+
+#[cfg(not(target_os = "windows"))]
+fn process_memory_mib() -> Option<(f64, f64)> {
+    None
+}
+
+async fn log_playback_telemetry<R: Runtime>(app: &AppHandle<R>) {
+    let app_clone = app.clone();
+    let Ok((vo, hwdec, width, height, total_bytes, fw_bytes)) = run_mpv_blocking(move || {
+        let mpv = app_clone.mpv();
+        let get_str = |name: &str, default: &str| -> String {
+            mpv.get_property(name.to_string(), "string".to_string(), MAIN_WINDOW_LABEL)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_string))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| default.to_string())
+        };
+        let get_i64 = |name: &str| -> i64 {
+            mpv.get_property(name.to_string(), "int64".to_string(), MAIN_WINDOW_LABEL)
+                .ok()
+                .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)))
+                .unwrap_or(0)
+        };
+
+        let vo = get_str("vo-configured", "unknown");
+        let hwdec = get_str("hwdec-current", "none");
+        let width = get_i64("video-params/w");
+        let height = get_i64("video-params/h");
+
+        let cache_raw = mpv
+            .get_property(
+                "demuxer-cache-state".to_string(),
+                "node".to_string(),
+                MAIN_WINDOW_LABEL,
+            )
+            .or_else(|_| {
+                mpv.get_property(
+                    "demuxer-cache-state".to_string(),
+                    "string".to_string(),
+                    MAIN_WINDOW_LABEL,
+                )
+            })
+            .unwrap_or(Value::Null);
+        let (total_bytes, fw_bytes) = parse_demuxer_cache_bytes(&cache_raw);
+
+        Ok((vo, hwdec, width, height, total_bytes, fw_bytes))
+    })
+    .await
+    else {
+        return;
+    };
+
+    const MIB: f64 = 1024.0 * 1024.0;
+    let total_mib = total_bytes as f64 / MIB;
+    let fw_mib = fw_bytes as f64 / MIB;
+    match process_memory_mib() {
+        Some((ws_mib, priv_mib)) => eprintln!(
+            "[nuvio-telemetry] vo={} hwdec={} res={}x{} cache_total={:.2}MiB cache_fw={:.2}MiB ws={:.2}MiB private={:.2}MiB",
+            vo, hwdec, width, height, total_mib, fw_mib, ws_mib, priv_mib
+        ),
+        None => eprintln!(
+            "[nuvio-telemetry] vo={} hwdec={} res={}x{} cache_total={:.2}MiB cache_fw={:.2}MiB",
+            vo, hwdec, width, height, total_mib, fw_mib
+        ),
+    }
+}
+
 fn start_snapshot_emitter<R: Runtime>(app: AppHandle<R>) {
     let state = app.state::<PlayerSessionState>();
     if state
@@ -223,7 +400,8 @@ fn start_snapshot_emitter<R: Runtime>(app: AppHandle<R>) {
 
     let running_flag = Arc::clone(&state.emitter_running);
     tauri::async_runtime::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_millis(250));
+        let mut interval = tokio::time::interval(SNAPSHOT_INTERVAL);
+        let mut last_telemetry_at = Instant::now();
         loop {
             interval.tick().await;
             if !running_flag.load(Ordering::SeqCst) {
@@ -235,7 +413,11 @@ fn start_snapshot_emitter<R: Runtime>(app: AppHandle<R>) {
             }
             match query_snapshot(&app, &session).await {
                 Ok(snapshot) => {
-                    let _ = app.emit_to(MAIN_WINDOW_LABEL, PLAYER_SNAPSHOT_EVENT, &snapshot);
+                    session.emit_snapshot_if_changed(&app, &snapshot);
+                    if !snapshot.paused && last_telemetry_at.elapsed() >= TELEMETRY_INTERVAL {
+                        last_telemetry_at = Instant::now();
+                        log_playback_telemetry(&app).await;
+                    }
                 }
                 Err(err) if err.code == "MPV_NOT_INITIALIZED" => {
                     session.set_initialized(false);
@@ -483,7 +665,7 @@ pub async fn player_command<R: Runtime>(
     state.set_last_error(None);
 
     let snapshot = query_snapshot(&app, &state).await?;
-    let _ = app.emit_to(MAIN_WINDOW_LABEL, PLAYER_SNAPSHOT_EVENT, &snapshot);
+    state.emit_snapshot_if_changed(&app, &snapshot);
     Ok(snapshot)
 }
 
@@ -513,9 +695,12 @@ pub async fn player_destroy<R: Runtime>(
 
 #[cfg(test)]
 mod tests {
-    use nuvio_player::MpvLaunchConfig;
+    use nuvio_player::{MpvLaunchConfig, PlayerSnapshot};
+    use serde_json::json;
 
-    use super::{build_mpv_config, map_mpv_error};
+    use super::{
+        build_mpv_config, map_mpv_error, parse_demuxer_cache_bytes, should_emit_snapshot,
+    };
 
     #[test]
     fn builds_mpv_config_with_observed_properties() {
@@ -533,9 +718,61 @@ mod tests {
             Some(200)
         );
         assert_eq!(
+            mpv_cfg.initial_options.get("vo").and_then(|v| v.as_str()),
+            Some("gpu")
+        );
+        assert_eq!(
+            mpv_cfg
+                .initial_options
+                .get("demuxer-max-bytes")
+                .and_then(|v| v.as_str()),
+            Some("32MiB")
+        );
+        assert_eq!(
             mpv_cfg.observed_properties.get("track-list").map(String::as_str),
             Some("string")
         );
+    }
+
+    #[test]
+    fn skips_emitting_unchanged_snapshot() {
+        let snap1 = PlayerSnapshot {
+            position_sec: 12.5,
+            paused: false,
+            ..PlayerSnapshot::default()
+        };
+        assert!(should_emit_snapshot(&None, &snap1));
+        assert!(!should_emit_snapshot(&Some(snap1.clone()), &snap1));
+
+        let snap2 = PlayerSnapshot {
+            position_sec: 13.0,
+            ..snap1
+        };
+        assert!(should_emit_snapshot(&Some(PlayerSnapshot {
+            position_sec: 12.5,
+            paused: false,
+            ..PlayerSnapshot::default()
+        }), &snap2));
+    }
+
+    #[test]
+    fn parses_demuxer_cache_state_object_and_json_string() {
+        let obj = json!({ "total-bytes": 16_777_216u64, "fw-bytes": 8_388_608u64 });
+        assert_eq!(
+            parse_demuxer_cache_bytes(&obj),
+            (16_777_216, 8_388_608)
+        );
+
+        let text = json!(r#"{"total-bytes": 1048576, "fw-bytes": 524288}"#);
+        assert_eq!(parse_demuxer_cache_bytes(&text), (1_048_576, 524_288));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn reads_windows_process_memory_metrics() {
+        let (ws_mib, priv_mib) = super::process_memory_mib().expect("process memory metrics");
+        assert!(ws_mib > 0.0);
+        assert!(priv_mib > 0.0);
     }
 
     #[test]

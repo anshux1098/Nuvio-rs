@@ -9,55 +9,136 @@ use serde_json::{json, Value};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MpvLaunchConfig {
+    pub low_memory_mode: bool,
     pub osc: String,
     pub keep_open: String,
     pub sub_ass_override: String,
     pub vo: String,
+    pub gpu_api: String,
     pub hwdec: String,
+    pub d3d11va_zero_copy: String,
+    pub swapchain_depth: u8,
+    pub vd_lavc_threads: u8,
+    pub cscale: String,
+    pub linear_downscaling: String,
+    pub icc_profile_auto: String,
     pub tone_mapping: String,
     pub volume_max: u16,
     pub demuxer_max_bytes: String,
     pub demuxer_max_back_bytes: String,
+    pub demuxer_readahead_secs: u32,
+    pub cache_secs: u32,
     pub demuxer_seekable_cache: String,
 }
 
 impl Default for MpvLaunchConfig {
     fn default() -> Self {
         Self {
+            low_memory_mode: true,
             osc: "no".to_string(),
             keep_open: "yes".to_string(),
             sub_ass_override: "no".to_string(),
-            vo: "gpu-next,gpu".to_string(),
-            hwdec: "auto-safe".to_string(),
+            vo: "gpu".to_string(),
+            gpu_api: "d3d11".to_string(),
+            hwdec: "d3d11va,auto-safe".to_string(),
+            d3d11va_zero_copy: "yes".to_string(),
+            swapchain_depth: 2,
+            vd_lavc_threads: 4,
+            cscale: "bilinear".to_string(),
+            linear_downscaling: "no".to_string(),
+            icc_profile_auto: "no".to_string(),
             tone_mapping: "bt.2390".to_string(),
             volume_max: 200,
-            demuxer_max_bytes: "150MiB".to_string(),
-            demuxer_max_back_bytes: "50MiB".to_string(),
+            demuxer_max_bytes: "32MiB".to_string(),
+            demuxer_max_back_bytes: "8MiB".to_string(),
+            demuxer_readahead_secs: 10,
+            cache_secs: 10,
             demuxer_seekable_cache: "yes".to_string(),
         }
     }
 }
 
 impl MpvLaunchConfig {
+    /// Returns the higher-memory `gpu-next` configuration (`low_memory_mode = false`).
+    pub fn high_quality() -> Self {
+        Self {
+            low_memory_mode: false,
+            vo: "gpu-next,gpu".to_string(),
+            hwdec: "auto-safe".to_string(),
+            demuxer_max_bytes: "150MiB".to_string(),
+            demuxer_max_back_bytes: "50MiB".to_string(),
+            ..Self::default()
+        }
+    }
+
     /// Converts configuration fields to mpv kebab-case initial option pairs.
     pub fn to_mpv_options(&self) -> BTreeMap<String, Value> {
         let mut opts = BTreeMap::new();
         opts.insert("osc".to_string(), json!(self.osc));
         opts.insert("keep-open".to_string(), json!(self.keep_open));
         opts.insert("sub-ass-override".to_string(), json!(self.sub_ass_override));
-        opts.insert("vo".to_string(), json!(self.vo));
-        opts.insert("hwdec".to_string(), json!(self.hwdec));
         opts.insert("tone-mapping".to_string(), json!(self.tone_mapping));
         opts.insert("volume-max".to_string(), json!(self.volume_max));
-        opts.insert("demuxer-max-bytes".to_string(), json!(self.demuxer_max_bytes));
-        opts.insert(
-            "demuxer-max-back-bytes".to_string(),
-            json!(self.demuxer_max_back_bytes),
-        );
         opts.insert(
             "demuxer-seekable-cache".to_string(),
             json!(self.demuxer_seekable_cache),
         );
+
+        if self.low_memory_mode {
+            opts.insert("vo".to_string(), json!(self.vo));
+            opts.insert("gpu-api".to_string(), json!(self.gpu_api));
+            opts.insert("hwdec".to_string(), json!(self.hwdec));
+            opts.insert(
+                "d3d11va-zero-copy".to_string(),
+                json!(self.d3d11va_zero_copy),
+            );
+            opts.insert("swapchain-depth".to_string(), json!(self.swapchain_depth));
+            opts.insert("vd-lavc-threads".to_string(), json!(self.vd_lavc_threads));
+            opts.insert("cscale".to_string(), json!(self.cscale));
+            opts.insert(
+                "linear-downscaling".to_string(),
+                json!(self.linear_downscaling),
+            );
+            opts.insert("icc-profile-auto".to_string(), json!(self.icc_profile_auto));
+            opts.insert("demuxer-max-bytes".to_string(), json!(self.demuxer_max_bytes));
+            opts.insert(
+                "demuxer-max-back-bytes".to_string(),
+                json!(self.demuxer_max_back_bytes),
+            );
+            opts.insert(
+                "demuxer-readahead-secs".to_string(),
+                json!(self.demuxer_readahead_secs),
+            );
+            opts.insert("cache-secs".to_string(), json!(self.cache_secs));
+        } else {
+            let vo = if self.vo == "gpu" {
+                "gpu-next,gpu"
+            } else {
+                self.vo.as_str()
+            };
+            let hwdec = if self.hwdec == "d3d11va,auto-safe" {
+                "auto-safe"
+            } else {
+                self.hwdec.as_str()
+            };
+            let demuxer_max_bytes = if self.demuxer_max_bytes == "32MiB" {
+                "150MiB"
+            } else {
+                self.demuxer_max_bytes.as_str()
+            };
+            let demuxer_max_back_bytes = if self.demuxer_max_back_bytes == "8MiB" {
+                "50MiB"
+            } else {
+                self.demuxer_max_back_bytes.as_str()
+            };
+            opts.insert("vo".to_string(), json!(vo));
+            opts.insert("hwdec".to_string(), json!(hwdec));
+            opts.insert("demuxer-max-bytes".to_string(), json!(demuxer_max_bytes));
+            opts.insert(
+                "demuxer-max-back-bytes".to_string(),
+                json!(demuxer_max_back_bytes),
+            );
+        }
         opts
     }
 }
@@ -69,20 +150,99 @@ mod tests {
     #[test]
     fn default_config_matches_spec_values() {
         let cfg = MpvLaunchConfig::default();
+        assert!(cfg.low_memory_mode);
         assert_eq!(cfg.osc, "no");
         assert_eq!(cfg.keep_open, "yes");
         assert_eq!(cfg.sub_ass_override, "no");
-        assert_eq!(cfg.vo, "gpu-next,gpu");
-        assert_eq!(cfg.hwdec, "auto-safe");
+        assert_eq!(cfg.vo, "gpu");
+        assert_eq!(cfg.gpu_api, "d3d11");
+        assert_eq!(cfg.hwdec, "d3d11va,auto-safe");
+        assert_eq!(cfg.d3d11va_zero_copy, "yes");
+        assert_eq!(cfg.swapchain_depth, 2);
+        assert_eq!(cfg.vd_lavc_threads, 4);
+        assert_eq!(cfg.cscale, "bilinear");
+        assert_eq!(cfg.linear_downscaling, "no");
+        assert_eq!(cfg.icc_profile_auto, "no");
         assert_eq!(cfg.tone_mapping, "bt.2390");
         assert_eq!(cfg.volume_max, 200);
-        assert_eq!(cfg.demuxer_max_bytes, "150MiB");
-        assert_eq!(cfg.demuxer_max_back_bytes, "50MiB");
+        assert_eq!(cfg.demuxer_max_bytes, "32MiB");
+        assert_eq!(cfg.demuxer_max_back_bytes, "8MiB");
+        assert_eq!(cfg.demuxer_readahead_secs, 10);
+        assert_eq!(cfg.cache_secs, 10);
         assert_eq!(cfg.demuxer_seekable_cache, "yes");
 
         let opts = cfg.to_mpv_options();
         assert_eq!(opts.get("keep-open").and_then(|v| v.as_str()), Some("yes"));
         assert_eq!(opts.get("volume-max").and_then(|v| v.as_u64()), Some(200));
+        assert_eq!(opts.get("vo").and_then(|v| v.as_str()), Some("gpu"));
+        assert_eq!(opts.get("gpu-api").and_then(|v| v.as_str()), Some("d3d11"));
+        assert_eq!(
+            opts.get("hwdec").and_then(|v| v.as_str()),
+            Some("d3d11va,auto-safe")
+        );
+        assert_eq!(
+            opts.get("d3d11va-zero-copy").and_then(|v| v.as_str()),
+            Some("yes")
+        );
+        assert_eq!(
+            opts.get("swapchain-depth").and_then(|v| v.as_u64()),
+            Some(2)
+        );
+        assert_eq!(
+            opts.get("vd-lavc-threads").and_then(|v| v.as_u64()),
+            Some(4)
+        );
+        assert_eq!(
+            opts.get("cscale").and_then(|v| v.as_str()),
+            Some("bilinear")
+        );
+        assert_eq!(
+            opts.get("linear-downscaling").and_then(|v| v.as_str()),
+            Some("no")
+        );
+        assert_eq!(
+            opts.get("icc-profile-auto").and_then(|v| v.as_str()),
+            Some("no")
+        );
+        assert_eq!(
+            opts.get("demuxer-max-bytes").and_then(|v| v.as_str()),
+            Some("32MiB")
+        );
+        assert_eq!(
+            opts.get("demuxer-max-back-bytes").and_then(|v| v.as_str()),
+            Some("8MiB")
+        );
+        assert_eq!(
+            opts.get("demuxer-readahead-secs").and_then(|v| v.as_u64()),
+            Some(10)
+        );
+        assert_eq!(opts.get("cache-secs").and_then(|v| v.as_u64()), Some(10));
+    }
+
+    #[test]
+    fn high_quality_mode_uses_gpu_next_and_larger_cache() {
+        let cfg = MpvLaunchConfig::high_quality();
+        assert!(!cfg.low_memory_mode);
+        let opts = cfg.to_mpv_options();
+        assert_eq!(
+            opts.get("vo").and_then(|v| v.as_str()),
+            Some("gpu-next,gpu")
+        );
+        assert_eq!(
+            opts.get("demuxer-max-bytes").and_then(|v| v.as_str()),
+            Some("150MiB")
+        );
+        assert_eq!(
+            opts.get("demuxer-max-back-bytes").and_then(|v| v.as_str()),
+            Some("50MiB")
+        );
+
+        let partial: MpvLaunchConfig =
+            serde_json::from_str(r#"{"low_memory_mode":false}"#).expect("high quality flag");
+        assert_eq!(
+            partial.to_mpv_options().get("vo").and_then(|v| v.as_str()),
+            Some("gpu-next,gpu")
+        );
     }
 
     #[test]
@@ -94,8 +254,9 @@ mod tests {
 
         let partial: MpvLaunchConfig =
             serde_json::from_str(r#"{"hwdec":"no"}"#).expect("partial config");
+        assert!(partial.low_memory_mode);
         assert_eq!(partial.hwdec, "no");
-        assert_eq!(partial.vo, "gpu-next,gpu");
+        assert_eq!(partial.vo, "gpu");
         assert_eq!(partial.volume_max, 200);
     }
 }

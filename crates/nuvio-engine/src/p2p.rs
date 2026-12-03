@@ -8,6 +8,8 @@ use std::time::Duration;
 
 use librqbit::api::TorrentIdOrHash;
 use librqbit::dht::DhtPersistenceConfig;
+use librqbit::storage::filesystem::FilesystemStorageFactory;
+use librqbit::storage::StorageFactoryExt;
 use librqbit::{
     AddTorrent, AddTorrentOptions, ConnectionOptions, DhtSessionConfig, ManagedTorrent,
     PeerConnectionOptions, Session, SessionOptions,
@@ -19,6 +21,7 @@ use crate::error::{EngineError, EngineResult};
 use crate::http_bridge::AsyncReadSeek;
 
 pub const DEFAULT_METADATA_TIMEOUT: Duration = Duration::from_secs(45);
+pub const DEFAULT_PEER_LIMIT: usize = 32;
 const VIDEO_EXTENSIONS: &[&str] = &[".mkv", ".mp4", ".webm", ".avi", ".mov"];
 
 /// Reliable public fallback trackers (UDP + HTTP) merged with addon-supplied trackers.
@@ -314,6 +317,10 @@ impl TorrentEngine {
             }),
             fastresume: false,
             persistence: None,
+            // Explicitly use standard positioned filesystem I/O (not mmap) to bound virtual/working-set RAM.
+            default_storage_factory: Some(FilesystemStorageFactory::default().boxed()),
+            concurrent_init_limit: Some(1),
+            peer_limit: Some(DEFAULT_PEER_LIMIT),
             connect: Some(ConnectionOptions {
                 enable_tcp: true,
                 proxy_url: None,
@@ -350,6 +357,7 @@ impl TorrentEngine {
         let tracker_count = trackers.len();
         let add_opts = AddTorrentOptions {
             overwrite: true,
+            peer_limit: Some(DEFAULT_PEER_LIMIT),
             trackers: Some(trackers),
             ..Default::default()
         };
@@ -644,6 +652,12 @@ mod tests {
             select_video_file_index(&files, None, Some("S01E01")),
             Some(1)
         );
+    }
+
+    #[test]
+    fn bounds_peer_limit_and_http_chunk_size() {
+        assert_eq!(super::DEFAULT_PEER_LIMIT, 32);
+        assert_eq!(crate::http_bridge::STREAM_CHUNK_SIZE, 65_536);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
