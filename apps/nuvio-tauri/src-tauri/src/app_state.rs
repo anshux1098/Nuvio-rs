@@ -6,9 +6,9 @@ use std::sync::Arc;
 
 use nuvio_core::addon::normalize_manifest_url;
 use nuvio_core::{
-    score_stream, AddonClient, CatalogResponse, IntroDbClient, Manifest, MetaResponse,
-    ScrobbleDeduplicator, SkipSegment, StreamItem, StreamScore, SubtitleItem, TraktClient,
-    TraktDeviceCode, TraktScrobbleAction, TraktScrobbleItem, TraktTokenPollResult,
+    score_stream, AddonClient, CatalogResponse, HomeCatalogSummary, IntroDbClient, Manifest,
+    MetaResponse, ScrobbleDeduplicator, SkipSegment, StreamItem, StreamScore, SubtitleItem,
+    TraktClient, TraktDeviceCode, TraktScrobbleAction, TraktScrobbleItem, TraktTokenPollResult,
 };
 use nuvio_engine::{LocalHttpBridge, P2pStartRequest, TorrentEngine, TorrentStats};
 use nuvio_storage::{
@@ -116,7 +116,30 @@ impl AppState {
 pub struct AddonWithManifest {
     pub addon: InstalledAddon,
     pub manifest: Option<Manifest>,
+    #[serde(default)]
+    pub home_catalogs: Vec<HomeCatalogSummary>,
     pub error: Option<String>,
+}
+
+impl AddonWithManifest {
+    pub fn from_manifest(addon: InstalledAddon, manifest: Manifest) -> Self {
+        let home_catalogs = manifest.home_catalogs();
+        Self {
+            addon,
+            manifest: Some(manifest),
+            home_catalogs,
+            error: None,
+        }
+    }
+
+    pub fn from_error(addon: InstalledAddon, error: String) -> Self {
+        Self {
+            addon,
+            manifest: None,
+            home_catalogs: Vec::new(),
+            error: Some(error),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -178,7 +201,10 @@ pub struct LibraryToggleResult {
     pub item: Option<LibraryItem>,
 }
 
-async fn build_bootstrap_payload(state: &AppState) -> Result<BootstrapPayload, String> {
+async fn build_bootstrap_payload(
+    state: &AppState,
+    force_refresh: bool,
+) -> Result<BootstrapPayload, String> {
     let profile_repo = ProfileRepository::new(state.db.clone());
     let addon_repo = AddonRepository::new(state.db.clone());
     let wp_repo = WatchProgressRepository::new(state.db.clone());
@@ -219,7 +245,9 @@ async fn build_bootstrap_payload(state: &AppState) -> Result<BootstrapPayload, S
     let mut manifest_tasks = JoinSet::new();
     for (idx, entry) in installed.iter().cloned().enumerate() {
         let client = state.addon_client.clone();
-        let cached = {
+        let cached = if force_refresh {
+            None
+        } else {
             let guard = state.manifest_cache.read().await;
             guard.get(&entry.manifest_url).cloned()
         };
@@ -228,7 +256,7 @@ async fn build_bootstrap_payload(state: &AppState) -> Result<BootstrapPayload, S
                 return (idx, entry, Ok(m));
             }
             let res = client
-                .fetch_manifest(&entry.manifest_url, false)
+                .fetch_manifest(&entry.manifest_url, force_refresh)
                 .await
                 .map_err(|e| e.to_string());
             (idx, entry, res)
@@ -245,17 +273,15 @@ async fn build_bootstrap_payload(state: &AppState) -> Result<BootstrapPayload, S
                         .write()
                         .await
                         .insert(addon.manifest_url.clone(), manifest.clone());
-                    AddonWithManifest {
-                        addon,
-                        manifest: Some(manifest),
-                        error: None,
-                    }
+                    AddonWithManifest::from_manifest(addon, manifest)
                 }
-                Err(err) => AddonWithManifest {
-                    addon,
-                    manifest: None,
-                    error: Some(err),
-                },
+                Err(err) => {
+                    eprintln!(
+                        "[nuvio-tauri] manifest fetch failed for {}: {err}",
+                        addon.manifest_url
+                    );
+                    AddonWithManifest::from_error(addon, err)
+                }
             };
             if idx < ordered.len() {
                 ordered[idx] = Some(item);
@@ -315,8 +341,11 @@ async fn resolve_enabled_addons_with_manifests(
 }
 
 #[tauri::command]
-pub async fn bootstrap_app(state: State<'_, AppState>) -> Result<BootstrapPayload, String> {
-    build_bootstrap_payload(&state).await
+pub async fn bootstrap_app(
+    state: State<'_, AppState>,
+    force_refresh: Option<bool>,
+) -> Result<BootstrapPayload, String> {
+    build_bootstrap_payload(&state, force_refresh.unwrap_or(false)).await
 }
 
 #[tauri::command]
@@ -328,7 +357,7 @@ pub async fn profile_switch(
         .set_active_profile(profile_index)
         .await
         .map_err(|e| e.to_string())?;
-    build_bootstrap_payload(&state).await
+    build_bootstrap_payload(&state, false).await
 }
 
 #[tauri::command]
@@ -353,7 +382,7 @@ pub async fn profile_create(
         .set_active_profile(created.profile_index)
         .await
         .map_err(|e| e.to_string())?;
-    build_bootstrap_payload(&state).await
+    build_bootstrap_payload(&state, false).await
 }
 
 #[tauri::command]
@@ -404,11 +433,7 @@ pub async fn addon_install(
         .await
         .insert(manifest_url, manifest.clone());
 
-    Ok(AddonWithManifest {
-        addon,
-        manifest: Some(manifest),
-        error: None,
-    })
+    Ok(AddonWithManifest::from_manifest(addon, manifest))
 }
 
 #[tauri::command]
@@ -1212,4 +1237,74 @@ pub async fn trakt_scrobble(
         .map_err(|e| e.to_string())?;
 
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AddonWithManifest, DEFAULT_CINEMETA_URL};
+    use nuvio_core::Manifest;
+    use nuvio_storage::InstalledAddon;
+    use serde_json::json;
+
+    #[test]
+    fn addon_with_manifest_dto_preserves_cinemeta_home_catalogs() {
+        let raw = json!({
+            "id": "com.linvo.cinemeta",
+            "version": "3.0.14",
+            "description": "The official addon for movie and series catalogs",
+            "name": "Cinemeta",
+            "resources": ["catalog", "meta", "addon_catalog"],
+            "types": ["movie", "series"],
+            "idPrefixes": ["tt"],
+            "catalogs": [
+                {
+                    "type": "movie",
+                    "id": "top",
+                    "name": "Popular",
+                    "extra": [
+                        { "name": "genre", "options": ["Action"] },
+                        { "name": "search" },
+                        { "name": "skip" }
+                    ]
+                },
+                {
+                    "type": "movie",
+                    "id": "year",
+                    "name": "New",
+                    "extra": [
+                        { "name": "genre", "options": ["2026"], "isRequired": true },
+                        { "name": "skip" }
+                    ]
+                },
+                {
+                    "type": "series",
+                    "id": "curated",
+                    "name": "Curated"
+                }
+            ]
+        });
+
+        let manifest =
+            Manifest::from_json_value(&raw, Some(DEFAULT_CINEMETA_URL)).expect("manifest parses");
+        let dto = AddonWithManifest::from_manifest(
+            InstalledAddon {
+                profile_id: 1,
+                manifest_url: DEFAULT_CINEMETA_URL.to_string(),
+                enabled: true,
+                sort_order: 0,
+            },
+            manifest,
+        );
+
+        let serialized = serde_json::to_value(&dto).expect("serialize AddonWithManifest");
+        let home_catalogs = serialized["home_catalogs"]
+            .as_array()
+            .expect("home_catalogs array");
+        assert_eq!(home_catalogs.len(), 2);
+        assert_eq!(home_catalogs[0]["catalogId"], "top");
+        assert_eq!(home_catalogs[0]["mediaType"], "movie");
+        assert_eq!(home_catalogs[0]["isHomeCatalog"], true);
+        assert_eq!(home_catalogs[1]["catalogId"], "curated");
+        assert_eq!(home_catalogs[1]["mediaType"], "series");
+    }
 }

@@ -22,6 +22,8 @@ interface HomeViewProps {
   continueWatching: WatchProgressEntry[];
   onOpenDetail: (mediaType: string, id: string) => void;
   onResumeProgress: (entry: WatchProgressEntry) => void;
+  onRetry: () => void;
+  onOpenAddons: () => void;
 }
 
 export function HomeView({
@@ -29,26 +31,52 @@ export function HomeView({
   continueWatching,
   onOpenDetail,
   onResumeProgress,
+  onRetry,
+  onOpenAddons,
 }: HomeViewProps) {
   const catalogDefs = useMemo<HomeCatalogDef[]>(() => {
     const defs: HomeCatalogDef[] = [];
     for (const entry of addons) {
       if (!entry.addon.enabled || !entry.manifest) continue;
-      for (const cat of entry.manifest.catalogs) {
-        const isHome = cat.extra.every((e) => !e.isRequired);
-        if (!isHome) continue;
-        defs.push({
-          key: `${entry.manifest.id}:${cat.type}:${cat.id}`,
-          addonName: entry.manifest.name,
-          manifestUrl: entry.addon.manifest_url,
-          mediaType: cat.type,
-          catalogId: cat.id,
-          title: cat.name && cat.name.trim() ? cat.name : cat.id,
-        });
+      if (Array.isArray(entry.home_catalogs)) {
+        for (const cat of entry.home_catalogs) {
+          if (!cat.isHomeCatalog) continue;
+          defs.push({
+            key: `${entry.manifest.id}:${cat.mediaType}:${cat.catalogId}`,
+            addonName: entry.manifest.name,
+            manifestUrl: entry.addon.manifest_url,
+            mediaType: cat.mediaType,
+            catalogId: cat.catalogId,
+            title: cat.name && cat.name.trim() ? cat.name : cat.catalogId,
+          });
+        }
+      } else {
+        for (const cat of entry.manifest.catalogs) {
+          const isHome = cat.extra.every((e) => !e.isRequired);
+          if (!isHome) continue;
+          defs.push({
+            key: `${entry.manifest.id}:${cat.type}:${cat.id}`,
+            addonName: entry.manifest.name,
+            manifestUrl: entry.addon.manifest_url,
+            mediaType: cat.type,
+            catalogId: cat.id,
+            title: cat.name && cat.name.trim() ? cat.name : cat.id,
+          });
+        }
       }
     }
     return defs;
   }, [addons]);
+
+  const failedEnabledAddons = useMemo(
+    () => addons.filter((entry) => entry.addon.enabled && !entry.manifest && entry.error),
+    [addons]
+  );
+
+  const allAddonsDisabled = useMemo(
+    () => addons.length > 0 && addons.every((entry) => !entry.addon.enabled),
+    [addons]
+  );
 
   const [catalogData, setCatalogData] = useState<
     Record<string, { loading: boolean; metas: MetaPreview[]; error?: string }>
@@ -96,6 +124,13 @@ export function HomeView({
     };
   }, [catalogDefs]);
 
+  const isAnyCatalogLoading = useMemo(
+    () =>
+      catalogDefs.length > 0 &&
+      catalogDefs.some((def) => catalogData[def.key]?.loading ?? true),
+    [catalogData, catalogDefs]
+  );
+
   const heroItem = useMemo<MetaPreview | null>(() => {
     for (const def of catalogDefs) {
       const items = catalogData[def.key]?.metas;
@@ -108,7 +143,7 @@ export function HomeView({
 
   return (
     <div className="space-y-8 pb-12">
-      {/* Hero Banner */}
+      {/* Hero Banner: render only when a hero item exists or catalogs are actively loading */}
       {heroItem ? (
         <section className="relative overflow-hidden rounded-2xl border border-white/10 bg-white/[0.03]">
           {(heroItem.background ?? heroItem.banner ?? heroItem.poster) && (
@@ -146,9 +181,9 @@ export function HomeView({
             </div>
           </div>
         </section>
-      ) : (
+      ) : isAnyCatalogLoading ? (
         <section className="h-[260px] animate-pulse rounded-2xl border border-white/10 bg-white/[0.03]" />
-      )}
+      ) : null}
 
       {/* Continue Watching */}
       {continueWatching.length > 0 && (
@@ -197,11 +232,100 @@ export function HomeView({
         </section>
       )}
 
+      {/* Manifest Error Banner when enabled addons failed alongside other catalogs */}
+      {catalogDefs.length > 0 && failedEnabledAddons.length > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/40 bg-amber-950/30 px-4 py-3 text-xs text-amber-200">
+          <div className="space-y-1">
+            <p className="font-semibold">Some enabled addons failed to load their manifest:</p>
+            {failedEnabledAddons.map((entry) => (
+              <p key={entry.addon.manifest_url} className="font-mono text-[11px] text-amber-200/90">
+                {entry.addon.manifest_url}: {entry.error}
+              </p>
+            ))}
+          </div>
+          <button
+            type="button"
+            onClick={onRetry}
+            className="rounded-lg border border-amber-400/40 bg-amber-500/20 px-3 py-1.5 text-xs font-semibold text-amber-100 hover:bg-amber-500/30"
+          >
+            Retry
+          </button>
+        </div>
+      )}
+
       {/* Home Catalog Rows */}
       {catalogDefs.length === 0 ? (
-        <p className="rounded-xl border border-white/10 bg-white/[0.03] p-6 text-sm text-neutral-400">
-          No enabled home catalogs found. Install or enable a catalog addon in the Addons tab.
-        </p>
+        failedEnabledAddons.length > 0 ? (
+          <div className="space-y-3 rounded-xl border border-red-500/40 bg-red-950/30 p-6 text-sm text-red-100">
+            <p className="font-semibold text-red-200">
+              Failed to load enabled catalog addon manifest{failedEnabledAddons.length > 1 ? "s" : ""}
+            </p>
+            <div className="space-y-1.5">
+              {failedEnabledAddons.map((entry) => (
+                <p
+                  key={entry.addon.manifest_url}
+                  className="rounded-lg border border-red-500/20 bg-black/30 px-3 py-2 font-mono text-xs text-red-200"
+                >
+                  {entry.addon.manifest_url} — {entry.error}
+                </p>
+              ))}
+            </div>
+            <div className="flex flex-wrap gap-3 pt-1">
+              <button
+                type="button"
+                onClick={onRetry}
+                className="rounded-lg bg-sky-500 px-4 py-2 text-xs font-semibold text-neutral-950 transition hover:bg-sky-400"
+              >
+                Retry
+              </button>
+              <button
+                type="button"
+                onClick={onOpenAddons}
+                className="rounded-lg border border-white/15 bg-white/5 px-4 py-2 text-xs font-medium text-neutral-200 transition hover:bg-white/10"
+              >
+                Open Addons
+              </button>
+            </div>
+          </div>
+        ) : allAddonsDisabled ? (
+          <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-white/10 bg-white/[0.03] p-6 text-sm text-neutral-300">
+            <div>
+              <p className="font-medium text-white">All installed addons are currently disabled.</p>
+              <p className="mt-1 text-xs text-neutral-400">
+                Enable a catalog addon such as Cinemeta in the Addons tab to populate Home.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={onOpenAddons}
+              className="rounded-lg bg-sky-500 px-4 py-2 text-xs font-semibold text-neutral-950 transition hover:bg-sky-400"
+            >
+              Open Addons
+            </button>
+          </div>
+        ) : (
+          <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-white/10 bg-white/[0.03] p-6 text-sm text-neutral-400">
+            <span>
+              No enabled home catalogs found. Install or enable a catalog addon in the Addons tab.
+            </span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={onRetry}
+                className="rounded-lg border border-white/15 bg-white/5 px-3.5 py-2 text-xs font-medium text-neutral-200 hover:bg-white/10"
+              >
+                Retry
+              </button>
+              <button
+                type="button"
+                onClick={onOpenAddons}
+                className="rounded-lg bg-sky-500 px-3.5 py-2 text-xs font-semibold text-neutral-950 hover:bg-sky-400"
+              >
+                Open Addons
+              </button>
+            </div>
+          </div>
+        )
       ) : (
         catalogDefs.map((def) => {
           const state = catalogData[def.key];

@@ -52,9 +52,18 @@ export interface Manifest {
   catalogs: ManifestCatalog[];
 }
 
+export interface HomeCatalogSummary {
+  catalogId: string;
+  mediaType: string;
+  name: string;
+  isHomeCatalog: boolean;
+  supportsSkip: boolean;
+}
+
 export interface AddonWithManifest {
   addon: InstalledAddon;
   manifest: Manifest | null;
+  home_catalogs: HomeCatalogSummary[];
   error: string | null;
 }
 

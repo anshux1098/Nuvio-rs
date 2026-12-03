@@ -11,10 +11,10 @@ pub mod sync;
 pub mod trakt;
 
 pub use addon::{
-    AddonClient, BehaviorHints, CatalogExtra, CatalogResponse, ClientResolve, Manifest,
-    ManifestCatalog, ManifestResource, MetaBehaviorHints, MetaCastMember, MetaDetail, MetaLink,
-    MetaPreview, MetaResponse, MetaTrailer, PosterShape, ProxyHeaders, StreamBehaviorHints,
-    StreamItem, StreamResponse, SubtitleItem, SubtitleResponse, VideoItem,
+    AddonClient, BehaviorHints, CatalogExtra, CatalogResponse, ClientResolve, HomeCatalogSummary,
+    Manifest, ManifestCatalog, ManifestResource, MetaBehaviorHints, MetaCastMember, MetaDetail,
+    MetaLink, MetaPreview, MetaResponse, MetaTrailer, PosterShape, ProxyHeaders,
+    StreamBehaviorHints, StreamItem, StreamResponse, SubtitleItem, SubtitleResponse, VideoItem,
 };
 pub use error::{CoreError, CoreResult};
 pub use introdb::{parse_introdb_segments_json, IntroDbClient, SkipSegment, SkipSegmentKind};

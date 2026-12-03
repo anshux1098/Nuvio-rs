@@ -112,6 +112,37 @@ where
     Ok(trimmed_non_empty(val.as_ref()))
 }
 
+fn deserialize_string_null_default<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+fn deserialize_bool_null_default<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = Option::<Value>::deserialize(deserializer)?;
+    Ok(match val {
+        Some(Value::Bool(b)) => b,
+        Some(Value::Number(n)) => n.as_i64().unwrap_or(0) != 0,
+        Some(Value::String(s)) => matches!(
+            s.trim().to_ascii_lowercase().as_str(),
+            "true" | "1" | "yes"
+        ),
+        _ => false,
+    })
+}
+
+fn deserialize_vec_null_default<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Ok(Option::<Vec<T>>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 // ---------------------------------------------------------------------------
 // Manifest
 // ---------------------------------------------------------------------------
@@ -120,9 +151,13 @@ where
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct BehaviorHints {
+    #[serde(deserialize_with = "deserialize_bool_null_default")]
     pub configurable: bool,
+    #[serde(deserialize_with = "deserialize_bool_null_default")]
     pub configuration_required: bool,
+    #[serde(deserialize_with = "deserialize_bool_null_default")]
     pub adult: bool,
+    #[serde(deserialize_with = "deserialize_bool_null_default")]
     pub p2p: bool,
 }
 
@@ -130,23 +165,46 @@ pub struct BehaviorHints {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct CatalogExtra {
+    #[serde(deserialize_with = "deserialize_string_null_default")]
     pub name: String,
+    #[serde(deserialize_with = "deserialize_bool_null_default")]
     pub is_required: bool,
+    #[serde(deserialize_with = "deserialize_vec_null_default")]
     pub options: Vec<String>,
     #[serde(deserialize_with = "deserialize_opt_u32_tolerant")]
     pub options_limit: Option<u32>,
+}
+
+/// Pre-computed home catalog descriptor sent to frontend views.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HomeCatalogSummary {
+    pub catalog_id: String,
+    pub media_type: String,
+    pub name: String,
+    pub is_home_catalog: bool,
+    pub supports_skip: bool,
 }
 
 /// Catalog entry advertised by an addon manifest.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ManifestCatalog {
-    #[serde(rename = "type")]
+    #[serde(rename = "type", deserialize_with = "deserialize_string_null_default")]
     pub media_type: String,
+    #[serde(deserialize_with = "deserialize_string_null_default")]
     pub id: String,
     #[serde(deserialize_with = "deserialize_opt_string_tolerant")]
     pub name: Option<String>,
+    #[serde(deserialize_with = "deserialize_vec_null_default")]
     pub extra: Vec<CatalogExtra>,
+    #[serde(
+        rename = "extraRequired",
+        default,
+        skip_serializing,
+        deserialize_with = "deserialize_vec_null_default"
+    )]
+    pub extra_required: Vec<String>,
 }
 
 impl ManifestCatalog {
@@ -161,7 +219,19 @@ impl ManifestCatalog {
 
     /// Home screen only shows catalogs with no required extra arguments.
     pub fn is_home_catalog(&self) -> bool {
-        self.extra.iter().all(|e| !e.is_required)
+        let no_required_extra = self.extra.iter().all(|e| !e.is_required);
+        let no_legacy_required = self
+            .extra_required
+            .iter()
+            .all(|name| name.trim().is_empty());
+        no_required_extra && no_legacy_required
+    }
+
+    /// Returns true if this catalog accepts the `skip` extra parameter.
+    pub fn supports_skip(&self) -> bool {
+        self.extra
+            .iter()
+            .any(|e| e.name.eq_ignore_ascii_case("skip"))
     }
 
     /// Search catalogs declare a `search` extra and no other required extras.
@@ -242,20 +312,42 @@ impl<'de> Deserialize<'de> for ManifestResource {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Manifest {
+    #[serde(deserialize_with = "deserialize_string_null_default")]
     pub id: String,
+    #[serde(deserialize_with = "deserialize_string_null_default")]
     pub name: String,
+    #[serde(deserialize_with = "deserialize_string_null_default")]
     pub version: String,
+    #[serde(deserialize_with = "deserialize_string_null_default")]
     pub description: String,
     #[serde(deserialize_with = "deserialize_opt_string_tolerant")]
     pub logo: Option<String>,
+    #[serde(deserialize_with = "deserialize_vec_null_default")]
     pub types: Vec<String>,
+    #[serde(deserialize_with = "deserialize_vec_null_default")]
     pub id_prefixes: Vec<String>,
+    #[serde(deserialize_with = "deserialize_vec_null_default")]
     pub resources: Vec<ManifestResource>,
+    #[serde(deserialize_with = "deserialize_vec_null_default")]
     pub catalogs: Vec<ManifestCatalog>,
     pub behavior_hints: BehaviorHints,
 }
 
 impl Manifest {
+    /// Computes eligible home catalogs (`is_home_catalog()`) for UI rows.
+    pub fn home_catalogs(&self) -> Vec<HomeCatalogSummary> {
+        self.catalogs
+            .iter()
+            .filter(|cat| cat.is_home_catalog())
+            .map(|cat| HomeCatalogSummary {
+                catalog_id: cat.id.clone(),
+                media_type: cat.media_type.clone(),
+                name: cat.display_name().to_string(),
+                is_home_catalog: true,
+                supports_skip: cat.supports_skip(),
+            })
+            .collect()
+    }
     /// Parses a manifest from raw JSON, validating required fields and normalizing
     /// logo URLs, catalog names, and blank resources/extras.
     pub fn from_json_value(value: &Value, manifest_url: Option<&str>) -> CoreResult<Self> {

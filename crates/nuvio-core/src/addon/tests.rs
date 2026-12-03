@@ -392,3 +392,121 @@ async fn addon_client_queries_mock_http_server_correctly() {
     let _ = CatalogExtra::default();
     let _ = ManifestCatalog::default();
 }
+
+#[test]
+fn cinemeta_real_manifest_yields_home_catalogs_with_exact_camel_case_dto() {
+    let raw = json!({
+        "id": "com.linvo.cinemeta",
+        "version": "3.0.14",
+        "description": "The official addon for movie and series catalogs",
+        "name": "Cinemeta",
+        "resources": ["catalog", "meta", "addon_catalog"],
+        "types": ["movie", "series"],
+        "idPrefixes": ["tt"],
+        "catalogs": [
+            {
+                "type": "movie",
+                "id": "top",
+                "name": "Popular",
+                "extra": [
+                    { "name": "genre", "options": ["Action", "Drama"] },
+                    { "name": "search" },
+                    { "name": "skip" }
+                ],
+                "extraSupported": ["search", "genre", "skip"]
+            },
+            {
+                "type": "series",
+                "id": "top",
+                "name": "Popular",
+                "extra": [
+                    { "name": "genre", "options": ["Comedy"] },
+                    { "name": "search" },
+                    { "name": "skip" }
+                ]
+            },
+            {
+                "type": "movie",
+                "id": "year",
+                "name": "New",
+                "extra": [
+                    { "name": "genre", "options": ["2026"], "isRequired": true },
+                    { "name": "skip" }
+                ],
+                "extraRequired": ["genre"]
+            },
+            {
+                "type": "movie",
+                "id": "imdbRating",
+                "name": "Featured",
+                "extra": [
+                    { "name": "genre", "options": ["Action"] },
+                    { "name": "skip" }
+                ]
+            },
+            {
+                "type": "series",
+                "id": "last-videos",
+                "name": "Last videos",
+                "extra": [
+                    { "name": "lastVideosIds", "isRequired": true, "optionsLimit": 100 }
+                ],
+                "extraRequired": ["lastVideosIds"]
+            },
+            {
+                "type": "movie",
+                "id": "omitted-extra",
+                "name": "Default Curated"
+            },
+            {
+                "type": "movie",
+                "id": "null-extra",
+                "name": null,
+                "extra": null
+            },
+            {
+                "type": "movie",
+                "id": "legacy-required-only",
+                "name": "Legacy Required",
+                "extraRequired": ["genre"]
+            }
+        ],
+        "behaviorHints": { "newEpisodeNotifications": true }
+    });
+
+    let manifest =
+        Manifest::from_json_value(&raw, Some("https://v3-cinemeta.strem.io/manifest.json"))
+            .expect("Cinemeta manifest should parse cleanly");
+
+    let home = manifest.home_catalogs();
+    let keys: Vec<(&str, &str)> = home
+        .iter()
+        .map(|h| (h.media_type.as_str(), h.catalog_id.as_str()))
+        .collect();
+
+    assert_eq!(
+        keys,
+        vec![
+            ("movie", "top"),
+            ("series", "top"),
+            ("movie", "imdbRating"),
+            ("movie", "omitted-extra"),
+            ("movie", "null-extra"),
+        ]
+    );
+    assert!(home.iter().all(|h| h.is_home_catalog));
+    assert!(home[0].supports_skip);
+    assert!(!home[3].supports_skip);
+
+    let dto_json = serde_json::to_value(&home).expect("serialize home_catalogs");
+    assert_eq!(dto_json[0]["catalogId"], "top");
+    assert_eq!(dto_json[0]["mediaType"], "movie");
+    assert_eq!(dto_json[0]["name"], "Popular");
+    assert_eq!(dto_json[0]["isHomeCatalog"], true);
+    assert_eq!(dto_json[0]["supportsSkip"], true);
+    assert_eq!(dto_json[4]["name"], "null-extra");
+
+    let manifest_json = serde_json::to_value(&manifest).expect("serialize manifest");
+    assert_eq!(manifest_json["catalogs"][2]["extra"][0]["isRequired"], true);
+    assert_eq!(manifest_json["catalogs"][0]["extra"][0]["isRequired"], false);
+}
