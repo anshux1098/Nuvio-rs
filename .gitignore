@@ -7,3 +7,4 @@ apps/nuvio-tauri/dist
 *.db-wal
 .DS_Store
 Thumbs.db
+apps/nuvio-tauri/src-tauri/resources/mpv/*.dll

@@ -95,6 +95,13 @@ pub fn resolve_dll_search_paths() -> Vec<String> {
         if let Some(exe_dir) = exe_path.parent() {
             paths.push(exe_dir.to_string_lossy().into_owned());
             paths.push(exe_dir.join("lib").to_string_lossy().into_owned());
+            paths.push(
+                exe_dir
+                    .join("resources")
+                    .join("mpv")
+                    .to_string_lossy()
+                    .into_owned(),
+            );
         }
     }
     paths
@@ -537,5 +544,9 @@ mod tests {
         let payload = map_mpv_error(&err);
         assert_eq!(payload.code, "MPV_BINARY_MISSING");
         assert!(payload.message.contains("libmpv-2.dll"));
+        assert!(payload
+            .dll_search_paths
+            .iter()
+            .any(|p| p.ends_with("mpv")));
     }
 }

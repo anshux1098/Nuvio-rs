@@ -24,6 +24,15 @@
     }
   },
   "bundle": {
-    "active": false
+    "active": true,
+    "targets": ["nsis"],
+    "icon": [
+      "icons/icon.ico",
+      "icons/icon.png"
+    ],
+    "resources": {
+      "resources/mpv/libmpv-wrapper.dll": "libmpv-wrapper.dll",
+      "resources/mpv/libmpv-2.dll": "libmpv-2.dll"
+    }
   }
 }
