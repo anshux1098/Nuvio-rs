@@ -1,12 +1,15 @@
 //! Thin Tauri v2 IPC commands and managed application state for `nuvio-core` and `nuvio-storage`.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use nuvio_core::addon::normalize_manifest_url;
 use nuvio_core::{
-    AddonClient, CatalogResponse, Manifest, MetaResponse, StreamItem, SubtitleItem,
+    score_stream, AddonClient, CatalogResponse, IntroDbClient, Manifest, MetaResponse,
+    SkipSegment, StreamItem, StreamScore, SubtitleItem,
 };
+use nuvio_engine::{LocalHttpBridge, P2pStartRequest, TorrentEngine, TorrentStats};
 use nuvio_storage::{
     AddonRepository, InstalledAddon, InstalledAddonInput, LibraryItem, LibraryItemInput,
     LibraryRepository, ProfileRecord, ProfileRepository, StorageDatabase, UpsertWatchProgress,
@@ -19,26 +22,62 @@ use tokio::task::JoinSet;
 
 pub const DEFAULT_CINEMETA_URL: &str = "https://v3-cinemeta.strem.io/manifest.json";
 
+struct P2pRuntime {
+    engine: Arc<TorrentEngine>,
+    bridge: Arc<LocalHttpBridge>,
+}
+
 /// Managed application state shared across Tauri async commands.
 pub struct AppState {
     pub addon_client: AddonClient,
+    pub introdb_client: IntroDbClient,
     pub db: StorageDatabase,
     pub manifest_cache: RwLock<HashMap<String, Manifest>>,
     pub bootstrap_lock: Mutex<()>,
+    torrent_cache_dir: PathBuf,
+    p2p_runtime: Mutex<Option<P2pRuntime>>,
 }
 
 impl AppState {
-    /// Opens SQLite at `db_path` (running migrations) and initializes empty manifest cache.
-    pub async fn initialize(db_path: impl AsRef<Path>) -> Result<Self, String> {
+    /// Opens SQLite at `db_path` (running migrations) and configures lazy P2P cache directory.
+    pub async fn initialize(
+        db_path: impl AsRef<Path>,
+        torrent_cache_dir: impl AsRef<Path>,
+    ) -> Result<Self, String> {
         let db = StorageDatabase::open(db_path)
             .await
             .map_err(|e| format!("failed to open storage database: {e}"))?;
         Ok(Self {
             addon_client: AddonClient::new(),
+            introdb_client: IntroDbClient::new(),
             db,
             manifest_cache: RwLock::new(HashMap::new()),
             bootstrap_lock: Mutex::new(()),
+            torrent_cache_dir: torrent_cache_dir.as_ref().to_path_buf(),
+            p2p_runtime: Mutex::new(None),
         })
+    }
+
+    async fn ensure_p2p_runtime(&self) -> Result<(Arc<TorrentEngine>, Arc<LocalHttpBridge>), String> {
+        let mut guard = self.p2p_runtime.lock().await;
+        if let Some(ref rt) = *guard {
+            return Ok((Arc::clone(&rt.engine), Arc::clone(&rt.bridge)));
+        }
+        let engine = Arc::new(
+            TorrentEngine::new(&self.torrent_cache_dir)
+                .await
+                .map_err(|e| e.to_string())?,
+        );
+        let bridge = Arc::new(
+            LocalHttpBridge::start(Some(Arc::clone(&engine)))
+                .await
+                .map_err(|e| e.to_string())?,
+        );
+        *guard = Some(P2pRuntime {
+            engine: Arc::clone(&engine),
+            bridge: Arc::clone(&bridge),
+        });
+        Ok((engine, bridge))
     }
 
     async fn get_or_fetch_manifest(&self, manifest_url: &str) -> Result<Manifest, String> {
@@ -95,11 +134,26 @@ pub struct SearchAddonGroup {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScoredStreamItem {
+    #[serde(flatten)]
+    pub stream: StreamItem,
+    pub score: StreamScore,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AddonStreamGroup {
     pub addon_id: String,
     pub addon_name: String,
     pub manifest_url: String,
-    pub streams: Vec<StreamItem>,
+    pub streams: Vec<ScoredStreamItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct P2pStartResponse {
+    pub session_id: String,
+    pub stream_url: String,
+    pub file_name: String,
+    pub file_len: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -566,6 +620,16 @@ pub async fn streams_fetch(
     while let Some(joined) = join_set.join_next().await {
         if let Ok((order, idx, addon_id, addon_name, manifest_url, Ok(stream_res))) = joined {
             if !stream_res.streams.is_empty() {
+                let mut scored: Vec<ScoredStreamItem> = stream_res
+                    .streams
+                    .into_iter()
+                    .map(|stream| {
+                        let score = score_stream(&stream);
+                        ScoredStreamItem { stream, score }
+                    })
+                    .collect();
+                scored.sort_by(|a, b| b.score.score.cmp(&a.score.score));
+
                 groups.push((
                     order,
                     idx,
@@ -573,7 +637,7 @@ pub async fn streams_fetch(
                         addon_id,
                         addon_name,
                         manifest_url,
-                        streams: stream_res.streams,
+                        streams: scored,
                     },
                 ));
             }
@@ -711,4 +775,75 @@ pub async fn watch_progress_list(
         .list_continue_watching(profile_index)
         .await
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn engine_start_p2p(
+    state: State<'_, AppState>,
+    info_hash: Option<String>,
+    file_idx: Option<usize>,
+    magnet_uri: Option<String>,
+    sources: Option<Vec<String>>,
+    file_must_include: Option<String>,
+) -> Result<P2pStartResponse, String> {
+    let (engine, bridge) = state.ensure_p2p_runtime().await?;
+    let session = engine
+        .start_stream(P2pStartRequest {
+            info_hash,
+            file_idx,
+            magnet_uri,
+            sources: sources.unwrap_or_default(),
+            file_must_include,
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let stream_url = bridge.stream_url(&session.session_id);
+    Ok(P2pStartResponse {
+        session_id: session.session_id,
+        stream_url,
+        file_name: session.file_name,
+        file_len: session.file_len,
+    })
+}
+
+#[tauri::command]
+pub async fn engine_stop_session(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<bool, String> {
+    let guard = state.p2p_runtime.lock().await;
+    let Some(ref rt) = *guard else {
+        return Ok(false);
+    };
+    rt.engine
+        .stop_session(&session_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn engine_session_stats(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<Option<TorrentStats>, String> {
+    let guard = state.p2p_runtime.lock().await;
+    let Some(ref rt) = *guard else {
+        return Ok(None);
+    };
+    Ok(rt.engine.stats(&session_id).await)
+}
+
+#[tauri::command]
+pub async fn introdb_segments(
+    state: State<'_, AppState>,
+    imdb_id: String,
+    season: Option<i32>,
+    episode: Option<i32>,
+    is_movie: bool,
+) -> Result<Vec<SkipSegment>, String> {
+    Ok(state
+        .introdb_client
+        .fetch_skip_segments(&imdb_id, season, episode, is_movie)
+        .await)
 }

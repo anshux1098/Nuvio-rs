@@ -1,4 +1,4 @@
-//! Stream resolution, P2P torrent engine boundary (`librqbit`), and local HTTP streaming bridge.
+//! Stream resolution, P2P torrent engine (`librqbit`), and local HTTP range bridge.
 //!
 //! All I/O executes asynchronously on Tokio; this crate has zero UI or Tauri dependencies.
 
@@ -8,3 +8,9 @@ pub mod p2p;
 pub mod resolver;
 
 pub use error::{EngineError, EngineResult};
+pub use http_bridge::{AsyncReadSeek, LocalHttpBridge, RangeStreamSource};
+pub use p2p::{
+    build_magnet_uri, infer_video_content_type, is_video_filename, select_video_file_index,
+    P2pStartRequest, TorrentEngine, TorrentSessionHandle, TorrentStats,
+};
+pub use resolver::ResolvedStream;

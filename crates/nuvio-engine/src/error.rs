@@ -9,6 +9,9 @@ pub enum EngineError {
     #[error("P2P engine error: {0}")]
     P2p(String),
 
+    #[error("stream session not found: {0}")]
+    NotFound(String),
+
     #[error("HTTP bridge error: {0}")]
     Bridge(#[from] std::io::Error),
 }

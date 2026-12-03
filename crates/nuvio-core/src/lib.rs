@@ -4,7 +4,9 @@
 
 pub mod addon;
 pub mod error;
+pub mod introdb;
 pub mod metadata;
+pub mod stream_scorer;
 pub mod sync;
 
 pub use addon::{
@@ -14,3 +16,5 @@ pub use addon::{
     StreamItem, StreamResponse, SubtitleItem, SubtitleResponse, VideoItem,
 };
 pub use error::{CoreError, CoreResult};
+pub use introdb::{parse_introdb_segments_json, IntroDbClient, SkipSegment, SkipSegmentKind};
+pub use stream_scorer::{score_stream, StreamScore};

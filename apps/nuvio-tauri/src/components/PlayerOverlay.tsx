@@ -12,13 +12,41 @@ import type {
 import type {
   AddonSubtitleGroup,
   PlayerLaunchTarget,
+  SkipSegment,
+  SkipSegmentKind,
   SubtitleItem,
+  TorrentStats,
   UpsertWatchProgress,
 } from "../types/stremio";
 
 const SAMPLE_HLS_URL = "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8";
 const HUD_IDLE_HIDE_MS = 3500;
+const SKIP_AUTO_HIDE_MS = 10000;
 const PROGRESS_SAVE_INTERVAL_MS = 15000;
+
+function formatSpeed(bps: number): string {
+  if (!Number.isFinite(bps) || bps <= 0) return "0 KB/s";
+  const mb = bps / (1024 * 1024);
+  if (mb >= 1) return `${mb.toFixed(1)} MB/s`;
+  return `${Math.round(bps / 1024)} KB/s`;
+}
+
+function skipLabel(kind: SkipSegmentKind): string {
+  switch (kind) {
+    case "intro":
+      return "Skip Intro";
+    case "recap":
+      return "Skip Recap";
+    case "outro":
+      return "Skip Outro";
+    case "post_credits":
+      return "Skip Post-Credits";
+  }
+}
+
+function skipKey(seg: SkipSegment): string {
+  return `${seg.kind}:${seg.start_sec}:${seg.end_sec}`;
+}
 
 const INITIAL_SNAPSHOT: PlayerSnapshot = {
   position_sec: 0,
@@ -107,6 +135,10 @@ export function PlayerOverlay({ target, onClose }: PlayerOverlayProps) {
   const [scrubSec, setScrubSec] = useState<number | null>(null);
   const [addonSubtitles, setAddonSubtitles] = useState<AddonSubOption[]>([]);
   const [selectedAddonSubUrl, setSelectedAddonSubUrl] = useState<string>("");
+  const [p2pStats, setP2pStats] = useState<TorrentStats | null>(null);
+  const [skipSegments, setSkipSegments] = useState<SkipSegment[]>([]);
+  const [dismissedSkipKeys, setDismissedSkipKeys] = useState<Record<string, boolean>>({});
+  const [skipAutoHidden, setSkipAutoHidden] = useState<boolean>(false);
 
   const idleTimerRef = useRef<number | null>(null);
   const resumeSoughtRef = useRef<boolean>(false);
@@ -239,11 +271,50 @@ export function PlayerOverlay({ target, onClose }: PlayerOverlayProps) {
         .catch(() => {});
     }
 
+    if (target.imdbId) {
+      invoke<SkipSegment[]>("introdb_segments", {
+        imdbId: target.imdbId,
+        season: target.seasonNumber,
+        episode: target.episodeNumber,
+        isMovie: target.contentType.toLowerCase() === "movie",
+      })
+        .then((segs) => {
+          if (mounted) setSkipSegments(segs);
+        })
+        .catch(() => {});
+    } else {
+      setSkipSegments([]);
+    }
+
     return () => {
       mounted = false;
       unlisten?.();
     };
   }, [sendCommand, target]);
+
+  // Poll P2P stats while playing a torrent session
+  useEffect(() => {
+    const sessionId = target.p2pSessionId;
+    if (!sessionId) {
+      setP2pStats(null);
+      return;
+    }
+
+    let cancelled = false;
+    const poll = () => {
+      invoke<TorrentStats | null>("engine_session_stats", { sessionId })
+        .then((stats) => {
+          if (!cancelled) setP2pStats(stats);
+        })
+        .catch(() => {});
+    };
+    poll();
+    const timer = window.setInterval(poll, 1000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [target.p2pSessionId]);
 
   // Seek to saved resume position once duration is known
   useEffect(() => {
@@ -281,6 +352,13 @@ export function PlayerOverlay({ target, onClose }: PlayerOverlayProps) {
     } catch {
       // Ignore
     }
+    if (target.p2pSessionId) {
+      try {
+        await invoke("engine_stop_session", { sessionId: target.p2pSessionId });
+      } catch {
+        // Ignore
+      }
+    }
     try {
       const win = getCurrentWindow();
       if (await win.isFullscreen()) {
@@ -290,7 +368,7 @@ export function PlayerOverlay({ target, onClose }: PlayerOverlayProps) {
       // Ignore outside Tauri
     }
     onClose();
-  }, [onClose, persistProgress]);
+  }, [onClose, persistProgress, target.p2pSessionId]);
 
   const handleTogglePause = useCallback(async () => {
     const next = await sendCommand({ type: "toggle_pause" });
@@ -310,6 +388,39 @@ export function PlayerOverlay({ target, onClose }: PlayerOverlayProps) {
     }
   }, []);
 
+  const activeSkipSegment = skipSegments.find(
+    (seg) =>
+      snapshot.position_sec >= seg.start_sec &&
+      snapshot.position_sec < seg.end_sec &&
+      !dismissedSkipKeys[skipKey(seg)]
+  );
+  const activeSkipKey = activeSkipSegment ? skipKey(activeSkipSegment) : null;
+
+  useEffect(() => {
+    if (hudVisible) {
+      setSkipAutoHidden(false);
+      return;
+    }
+    if (!activeSkipKey) {
+      setSkipAutoHidden(false);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setSkipAutoHidden(true);
+    }, SKIP_AUTO_HIDE_MS);
+    return () => window.clearTimeout(timer);
+  }, [activeSkipKey, hudVisible]);
+
+  const handleSkipSegment = useCallback(() => {
+    if (!activeSkipSegment) return;
+    const k = skipKey(activeSkipSegment);
+    setDismissedSkipKeys((prev) => ({ ...prev, [k]: true }));
+    void sendCommand({
+      type: "seek_absolute",
+      position_sec: activeSkipSegment.end_sec,
+    });
+  }, [activeSkipSegment, sendCommand]);
+
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       const el = event.target as HTMLElement | null;
@@ -322,6 +433,9 @@ export function PlayerOverlay({ target, onClose }: PlayerOverlayProps) {
       if (event.code === "Escape") {
         event.preventDefault();
         void handleClose();
+      } else if (event.code === "Enter" && activeSkipSegment && !skipAutoHidden) {
+        event.preventDefault();
+        handleSkipSegment();
       } else if (event.code === "Space") {
         event.preventDefault();
         resetIdleTimer();
@@ -347,7 +461,16 @@ export function PlayerOverlay({ target, onClose }: PlayerOverlayProps) {
 
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [handleClose, handleToggleFullscreen, handleTogglePause, resetIdleTimer, sendCommand]);
+  }, [
+    activeSkipSegment,
+    handleClose,
+    handleSkipSegment,
+    handleToggleFullscreen,
+    handleTogglePause,
+    resetIdleTimer,
+    sendCommand,
+    skipAutoHidden,
+  ]);
 
   const effectivePosition = scrubSec ?? snapshot.position_sec;
   const maxDuration = snapshot.duration_sec > 0 ? snapshot.duration_sec : 1;
@@ -380,6 +503,13 @@ export function PlayerOverlay({ target, onClose }: PlayerOverlayProps) {
             <p className="truncate text-xs text-neutral-300">{target.subtitle}</p>
           )}
         </div>
+
+        {p2pStats && (
+          <div className="rounded-lg border border-sky-400/30 bg-black/60 px-3 py-1.5 font-mono text-[11px] text-sky-200">
+            {p2pStats.peers} peers · {formatSpeed(p2pStats.download_speed_bps)} ·{" "}
+            {Math.round(p2pStats.progress_percent)}%
+          </div>
+        )}
 
         {target.showTestBar && (
           <div className="flex flex-wrap items-center gap-2">
@@ -451,6 +581,31 @@ export function PlayerOverlay({ target, onClose }: PlayerOverlayProps) {
           </div>
         )}
       </div>
+
+      {/* P2P Buffering Pill when HUD is hidden and duration is still resolving */}
+      {!hudVisible && p2pStats && snapshot.duration_sec <= 0 && (
+        <div className="pointer-events-none fixed top-5 right-5 z-20 rounded-lg border border-sky-400/30 bg-black/75 px-3 py-1.5 font-mono text-xs text-sky-200 backdrop-blur-sm">
+          Buffering P2P: {p2pStats.peers} peers · {formatSpeed(p2pStats.download_speed_bps)}
+        </div>
+      )}
+
+      {/* IntroDB #skipPrompt Button */}
+      {activeSkipSegment && !skipAutoHidden && (
+        <div
+          className={`fixed right-6 z-30 transition-all duration-200 ${
+            hudVisible ? "bottom-28" : "bottom-8"
+          }`}
+        >
+          <button
+            id="skipPrompt"
+            type="button"
+            onClick={handleSkipSegment}
+            className="rounded-xl border border-white/25 bg-black/80 px-4 py-2 text-xs font-semibold text-white shadow-xl backdrop-blur-md transition hover:border-sky-400 hover:bg-sky-500 hover:text-neutral-950"
+          >
+            {skipLabel(activeSkipSegment.kind)} →
+          </button>
+        </div>
+      )}
 
       {/* Bottom Transparent HUD Controls */}
       <footer

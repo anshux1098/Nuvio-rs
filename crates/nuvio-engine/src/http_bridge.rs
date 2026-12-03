@@ -1,40 +1,306 @@
-//! Local HTTP bridge exposing range-capable stream endpoints to the media player.
+//! Local HTTP bridge exposing range-capable stream and stats endpoints on `127.0.0.1:0`.
 
+use std::collections::HashMap;
+use std::io::SeekFrom;
 use std::net::SocketAddr;
+use std::sync::Arc;
 
-use axum::{routing::get, Router};
+use async_trait::async_trait;
+use axum::body::Body;
+use axum::extract::{Path, State};
+use axum::http::header::{ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, RANGE};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::{Json, Router};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt};
 use tokio::net::TcpListener;
+use tokio::sync::RwLock;
+use tokio_util::io::ReaderStream;
 
 use crate::error::EngineResult;
+use crate::p2p::{infer_video_content_type, TorrentEngine, TorrentStats};
 
-/// Running local HTTP bridge server handle.
-#[derive(Debug)]
+const STREAM_CHUNK_SIZE: usize = 65_536;
+
+/// Combined `AsyncRead + AsyncSeek` trait alias for seekable stream readers.
+pub trait AsyncReadSeek: AsyncRead + AsyncSeek + Send + Unpin {}
+impl<T: AsyncRead + AsyncSeek + Send + Unpin> AsyncReadSeek for T {}
+
+/// Generic source served by `LocalHttpBridge` (implemented by `TorrentEngine` or test fixtures).
+#[async_trait]
+pub trait RangeStreamSource: Send + Sync {
+    fn content_type(&self) -> &'static str;
+    fn len(&self) -> u64;
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    async fn open_reader(&self) -> EngineResult<Box<dyn AsyncReadSeek>>;
+    async fn stats(&self) -> Option<TorrentStats> {
+        None
+    }
+}
+
+#[derive(Clone, Default)]
+struct BridgeState {
+    torrent_engine: Option<Arc<TorrentEngine>>,
+    custom_sources: Arc<RwLock<HashMap<String, Arc<dyn RangeStreamSource>>>>,
+}
+
+/// Running local loopback HTTP bridge server handle.
 pub struct LocalHttpBridge {
     addr: SocketAddr,
+    custom_sources: Arc<RwLock<HashMap<String, Arc<dyn RangeStreamSource>>>>,
+    server_task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl std::fmt::Debug for LocalHttpBridge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LocalHttpBridge")
+            .field("addr", &self.addr)
+            .finish()
+    }
+}
+
+impl Drop for LocalHttpBridge {
+    fn drop(&mut self) {
+        if let Some(task) = self.server_task.take() {
+            task.abort();
+        }
+    }
 }
 
 impl LocalHttpBridge {
-    /// Binds a local loopback HTTP bridge on an ephemeral port.
+    /// Binds a local loopback TCP listener on `127.0.0.1:0` without spawning the server yet.
     pub async fn bind_loopback() -> EngineResult<(Self, TcpListener)> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
-        Ok((Self { addr }, listener))
+        Ok((
+            Self {
+                addr,
+                custom_sources: Arc::new(RwLock::new(HashMap::new())),
+                server_task: None,
+            },
+            listener,
+        ))
     }
 
-    /// Builds the Axum router for health checks and stream endpoints.
+    /// Starts the local loopback HTTP bridge backed by an optional `TorrentEngine`.
+    pub async fn start(torrent_engine: Option<Arc<TorrentEngine>>) -> EngineResult<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let custom_sources = Arc::new(RwLock::new(HashMap::new()));
+        let state = BridgeState {
+            torrent_engine,
+            custom_sources: Arc::clone(&custom_sources),
+        };
+        let app = Self::router_with_state(state);
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        Ok(Self {
+            addr,
+            custom_sources,
+            server_task: Some(server_task),
+        })
+    }
+
+    /// Registers a custom `RangeStreamSource` under `session_id`.
+    pub async fn register_source(&self, session_id: String, source: Arc<dyn RangeStreamSource>) {
+        self.custom_sources.write().await.insert(session_id, source);
+    }
+
+    /// Builds a standalone Axum router with no attached torrent engine.
     pub fn router() -> Router {
-        Router::new().route("/health", get(|| async { "ok" }))
+        Self::router_with_state(BridgeState::default())
     }
 
-    /// Returns the bound local socket address.
+    fn router_with_state(state: BridgeState) -> Router {
+        Router::new()
+            .route("/health", get(|| async { "ok" }))
+            .route("/stream/{session_id}", get(handle_stream))
+            .route("/stats/{session_id}", get(handle_stats))
+            .with_state(state)
+    }
+
+    /// Returns the bound loopback socket address (`127.0.0.1:<port>`).
     pub fn addr(&self) -> SocketAddr {
         self.addr
     }
+
+    /// Returns the full local stream URL for `session_id`.
+    pub fn stream_url(&self, session_id: &str) -> String {
+        format!("http://{}/stream/{session_id}", self.addr)
+    }
+}
+
+/// Parses an HTTP `Range: bytes=...` header into inclusive `(start, end)` bounds.
+fn parse_byte_range(header_value: &str, total_len: u64) -> Option<(u64, u64)> {
+    if total_len == 0 {
+        return None;
+    }
+    let spec = header_value.trim().strip_prefix("bytes=")?;
+    if spec.contains(',') {
+        return None;
+    }
+    let (start_str, end_str) = spec.split_once('-')?;
+    let start_str = start_str.trim();
+    let end_str = end_str.trim();
+
+    if start_str.is_empty() {
+        let suffix_len = end_str.parse::<u64>().ok()?;
+        if suffix_len == 0 {
+            return None;
+        }
+        let start = total_len.saturating_sub(suffix_len);
+        return Some((start, total_len - 1));
+    }
+
+    let start = start_str.parse::<u64>().ok()?;
+    if start >= total_len {
+        return None;
+    }
+
+    let end = if end_str.is_empty() {
+        total_len - 1
+    } else {
+        let requested_end = end_str.parse::<u64>().ok()?;
+        if requested_end < start {
+            return None;
+        }
+        requested_end.min(total_len - 1)
+    };
+
+    Some((start, end))
+}
+
+async fn open_session_reader(
+    state: &BridgeState,
+    session_id: &str,
+) -> Result<(Box<dyn AsyncReadSeek>, u64, &'static str), StatusCode> {
+    if let Some(custom) = state.custom_sources.read().await.get(session_id).cloned() {
+        let reader = custom
+            .open_reader()
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        return Ok((reader, custom.len(), custom.content_type()));
+    }
+
+    let Some(ref engine) = state.torrent_engine else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+
+    let (reader, total_len, file_name) = engine
+        .open_stream(session_id)
+        .await
+        .map_err(|_| StatusCode::NOT_FOUND)?;
+    let content_type = infer_video_content_type(&file_name);
+    Ok((reader, total_len, content_type))
+}
+
+async fn handle_stream(
+    State(state): State<BridgeState>,
+    Path(session_id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let (mut reader, total_len, content_type) = match open_session_reader(&state, &session_id).await
+    {
+        Ok(res) => res,
+        Err(status) => return status.into_response(),
+    };
+
+    let mut resp_headers = HeaderMap::new();
+    resp_headers.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    resp_headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+
+    if let Some(range_header) = headers.get(RANGE).and_then(|v| v.to_str().ok()) {
+        let Some((start, end)) = parse_byte_range(range_header, total_len) else {
+            let mut err_headers = HeaderMap::new();
+            err_headers.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+            if let Ok(val) = HeaderValue::from_str(&format!("bytes */{total_len}")) {
+                err_headers.insert(CONTENT_RANGE, val);
+            }
+            return (StatusCode::RANGE_NOT_SATISFIABLE, err_headers).into_response();
+        };
+
+        if reader.seek(SeekFrom::Start(start)).await.is_err() {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+
+        let len = end - start + 1;
+        if let Ok(val) = HeaderValue::from_str(&len.to_string()) {
+            resp_headers.insert(CONTENT_LENGTH, val);
+        }
+        if let Ok(val) = HeaderValue::from_str(&format!("bytes {start}-{end}/{total_len}")) {
+            resp_headers.insert(CONTENT_RANGE, val);
+        }
+
+        let body_stream = ReaderStream::with_capacity(reader.take(len), STREAM_CHUNK_SIZE);
+        return (
+            StatusCode::PARTIAL_CONTENT,
+            resp_headers,
+            Body::from_stream(body_stream),
+        )
+            .into_response();
+    }
+
+    if let Ok(val) = HeaderValue::from_str(&total_len.to_string()) {
+        resp_headers.insert(CONTENT_LENGTH, val);
+    }
+    let body_stream = ReaderStream::with_capacity(reader, STREAM_CHUNK_SIZE);
+    (StatusCode::OK, resp_headers, Body::from_stream(body_stream)).into_response()
+}
+
+async fn handle_stats(
+    State(state): State<BridgeState>,
+    Path(session_id): Path<String>,
+) -> Response {
+    if let Some(custom) = state.custom_sources.read().await.get(&session_id).cloned() {
+        if let Some(stats) = custom.stats().await {
+            return (StatusCode::OK, Json(stats)).into_response();
+        }
+    }
+    if let Some(ref engine) = state.torrent_engine {
+        if let Some(stats) = engine.stats(&session_id).await {
+            return (StatusCode::OK, Json(stats)).into_response();
+        }
+    }
+    StatusCode::NOT_FOUND.into_response()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::LocalHttpBridge;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    use async_trait::async_trait;
+    use reqwest::header::{ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, RANGE};
+    use reqwest::StatusCode;
+
+    use super::{AsyncReadSeek, LocalHttpBridge, RangeStreamSource};
+    use crate::error::EngineResult;
+
+    struct TempFileSource {
+        path: PathBuf,
+        len: u64,
+    }
+
+    #[async_trait]
+    impl RangeStreamSource for TempFileSource {
+        fn content_type(&self) -> &'static str {
+            "video/mp4"
+        }
+
+        fn len(&self) -> u64 {
+            self.len
+        }
+
+        async fn open_reader(&self) -> EngineResult<Box<dyn AsyncReadSeek>> {
+            let file = tokio::fs::File::open(&self.path).await?;
+            Ok(Box::new(file))
+        }
+    }
 
     #[tokio::test]
     async fn binds_loopback_ephemeral_port() {
@@ -43,5 +309,72 @@ mod tests {
             .expect("bind loopback");
         assert!(bridge.addr().ip().is_loopback());
         assert_ne!(bridge.addr().port(), 0);
+    }
+
+    #[tokio::test]
+    async fn serves_full_partial_and_invalid_ranges_over_loopback() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("nuvio-bridge-test-{}", std::process::id()));
+        tokio::fs::create_dir_all(&temp_dir).await.unwrap();
+        let file_path = temp_dir.join("sample.mp4");
+        let payload = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+        tokio::fs::write(&file_path, payload).await.unwrap();
+
+        let bridge = LocalHttpBridge::start(None).await.expect("start bridge");
+        bridge
+            .register_source(
+                "test-session".into(),
+                Arc::new(TempFileSource {
+                    path: file_path.clone(),
+                    len: payload.len() as u64,
+                }),
+            )
+            .await;
+
+        let url = bridge.stream_url("test-session");
+        let client = reqwest::Client::new();
+
+        // 1. Full 200 OK
+        let full_resp = client.get(&url).send().await.unwrap();
+        assert_eq!(full_resp.status(), StatusCode::OK);
+        assert_eq!(
+            full_resp.headers().get(ACCEPT_RANGES).unwrap().to_str().unwrap(),
+            "bytes"
+        );
+        assert_eq!(
+            full_resp.headers().get(CONTENT_LENGTH).unwrap().to_str().unwrap(),
+            payload.len().to_string()
+        );
+        assert_eq!(full_resp.bytes().await.unwrap().as_ref(), payload);
+
+        // 2. Partial 206 Range bytes=10-15
+        let part_resp = client
+            .get(&url)
+            .header(RANGE, "bytes=10-15")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(part_resp.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            part_resp.headers().get(CONTENT_RANGE).unwrap().to_str().unwrap(),
+            format!("bytes 10-15/{}", payload.len())
+        );
+        assert_eq!(
+            part_resp.headers().get(CONTENT_LENGTH).unwrap().to_str().unwrap(),
+            "6"
+        );
+        assert_eq!(part_resp.bytes().await.unwrap().as_ref(), b"ABCDEF");
+
+        // 3. Invalid Range 416
+        let bad_resp = client
+            .get(&url)
+            .header(RANGE, "bytes=99999-")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_resp.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+
+        drop(bridge);
+        let _ = tokio::fs::remove_dir_all(&temp_dir).await;
     }
 }

@@ -7,8 +7,15 @@ license.workspace = true
 [dependencies]
 async-trait.workspace = true
 axum.workspace = true
+bytes = "1"
+librqbit = { version = "8.1.1", default-features = false, features = ["default-tls"] }
 nuvio-core = { path = "../nuvio-core" }
 serde.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tokio-util = { version = "0.7", features = ["io"] }
 tracing.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+reqwest.workspace = true

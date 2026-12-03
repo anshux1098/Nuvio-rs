@@ -89,6 +89,15 @@ export interface StreamBehaviorHints {
   filename: string | null;
 }
 
+export interface StreamScore {
+  badges: string[];
+  score: number;
+  resolution: string | null;
+  is_direct: boolean;
+  is_cached: boolean;
+  is_p2p: boolean;
+}
+
 export interface StreamItem {
   name: string | null;
   title: string | null;
@@ -101,8 +110,35 @@ export interface StreamItem {
   sources: string[];
   type: string | null;
   nzbUrl: string | null;
+  fileMustInclude?: string | null;
   behaviorHints: StreamBehaviorHints | null;
   clientResolve: unknown | null;
+  score?: StreamScore;
+}
+
+export interface P2pStartResponse {
+  session_id: string;
+  stream_url: string;
+  file_name: string;
+  file_len: number;
+}
+
+export interface TorrentStats {
+  download_speed_bps: number;
+  upload_speed_bps: number;
+  peers: number;
+  progress_percent: number;
+  buffered_bytes: number;
+  total_bytes: number;
+  file_name: string;
+}
+
+export type SkipSegmentKind = "intro" | "recap" | "outro" | "post_credits";
+
+export interface SkipSegment {
+  kind: SkipSegmentKind;
+  start_sec: number;
+  end_sec: number;
 }
 
 export interface MetaCastMember {
@@ -266,6 +302,8 @@ export interface PlayerLaunchTarget {
   contentId: string;
   contentType: string;
   videoId: string;
+  imdbId?: string | null;
+  p2pSessionId?: string | null;
   poster: string | null;
   seasonNumber: number | null;
   episodeNumber: number | null;

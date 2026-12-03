@@ -7,6 +7,7 @@ import type {
   LibraryToggleResult,
   MetaDetail,
   MetaResponse,
+  P2pStartResponse,
   PlayerLaunchTarget,
   StreamItem,
   VideoItem,
@@ -77,6 +78,7 @@ export function DetailView({
   const [loadingStreams, setLoadingStreams] = useState(false);
   const [streamError, setStreamError] = useState<string | null>(null);
   const [streamNotice, setStreamNotice] = useState<string | null>(null);
+  const [p2pStartingTitle, setP2pStartingTitle] = useState<string | null>(null);
 
   const isSaved = useMemo(
     () =>
@@ -210,21 +212,13 @@ export function DetailView({
     onLibraryChanged();
   };
 
-  const handleSelectStream = (stream: StreamItem) => {
+  const handleSelectStream = async (stream: StreamItem) => {
     if (!meta || !activeVideoId) return;
     const classified = classifyStream(stream);
-    if (classified.kind === "p2p") {
-      setStreamNotice("P2P engine coming in Phase 4.");
-      return;
-    }
-    if (!classified.playableUrl) {
-      setStreamNotice(
-        `${classified.badge} streams are not directly playable in Phase 3.`
-      );
-      return;
-    }
 
-    setStreamNotice(null);
+    const imdbId =
+      meta.imdbId ?? (meta.id.startsWith("tt") ? meta.id : null);
+
     const savedProgress = continueWatching.find(
       (entry) =>
         entry.video_id === activeVideoId ||
@@ -233,6 +227,57 @@ export function DetailView({
           entry.episode_number === (selectedEpisode?.episode ?? null))
     );
 
+    if (classified.kind === "p2p") {
+      setStreamNotice(null);
+      setStreamError(null);
+      setP2pStartingTitle(stream.name ?? stream.title ?? meta.name);
+      try {
+        const magnetUri =
+          stream.url && stream.url.toLowerCase().startsWith("magnet:")
+            ? stream.url
+            : null;
+        const p2p = await invoke<P2pStartResponse>("engine_start_p2p", {
+          infoHash: stream.infoHash,
+          fileIdx: stream.fileIdx,
+          magnetUri,
+          sources: stream.sources ?? [],
+          fileMustInclude: stream.fileMustInclude ?? null,
+        });
+        setP2pStartingTitle(null);
+        onPlayTarget({
+          url: p2p.stream_url,
+          title: meta.name,
+          subtitle: selectedEpisode
+            ? `S${selectedEpisode.season ?? 0}E${selectedEpisode.episode ?? 0} · ${selectedEpisode.title}`
+            : p2p.file_name,
+          contentId: meta.id,
+          contentType: meta.type,
+          videoId: activeVideoId,
+          imdbId,
+          p2pSessionId: p2p.session_id,
+          poster: selectedEpisode?.thumbnail ?? meta.background ?? meta.poster,
+          seasonNumber: selectedEpisode?.season ?? null,
+          episodeNumber: selectedEpisode?.episode ?? null,
+          episodeTitle: selectedEpisode?.title ?? null,
+          resumePositionMs: savedProgress ? savedProgress.position_ms : 0,
+        });
+      } catch (err) {
+        setP2pStartingTitle(null);
+        setStreamError(
+          typeof err === "string" ? err : "Failed to start P2P torrent stream"
+        );
+      }
+      return;
+    }
+
+    if (!classified.playableUrl) {
+      setStreamNotice(
+        `${classified.badge} streams are not directly playable in Phase 4A.`
+      );
+      return;
+    }
+
+    setStreamNotice(null);
     onPlayTarget({
       url: classified.playableUrl,
       title: meta.name,
@@ -242,6 +287,8 @@ export function DetailView({
       contentId: meta.id,
       contentType: meta.type,
       videoId: activeVideoId,
+      imdbId,
+      p2pSessionId: null,
       poster: selectedEpisode?.thumbnail ?? meta.background ?? meta.poster,
       seasonNumber: selectedEpisode?.season ?? null,
       episodeNumber: selectedEpisode?.episode ?? null,
@@ -480,6 +527,20 @@ export function DetailView({
             )}
           </div>
 
+          {p2pStartingTitle && (
+            <div className="flex items-center gap-3 rounded-xl border border-sky-500/40 bg-sky-950/40 px-4 py-3 text-xs text-sky-100">
+              <div className="h-4 w-4 animate-spin rounded-full border-2 border-sky-400 border-t-transparent" />
+              <div className="min-w-0 flex-1">
+                <p className="font-semibold text-sky-200">
+                  Starting P2P stream & resolving torrent metadata...
+                </p>
+                <p className="truncate text-[11px] text-sky-300/80">
+                  {p2pStartingTitle}
+                </p>
+              </div>
+            </div>
+          )}
+
           {streamNotice && (
             <div className="rounded-lg border border-amber-500/40 bg-amber-950/40 px-4 py-2.5 text-xs text-amber-200">
               {streamNotice}
@@ -512,39 +573,55 @@ export function DetailView({
                   <p className="text-xs font-semibold uppercase tracking-wider text-neutral-400">
                     {group.addon_name}
                   </p>
-                  {group.streams.map((stream, idx) => {
-                    const info = classifyStream(stream);
-                    return (
-                      <button
-                        key={idx}
-                        type="button"
-                        onClick={() => handleSelectStream(stream)}
-                        className="flex w-full items-start justify-between gap-3 rounded-xl border border-white/10 bg-white/[0.04] p-3 text-left transition hover:border-sky-400/60 hover:bg-white/[0.07]"
-                      >
-                        <div className="min-w-0 flex-1">
-                          <p className="truncate text-sm font-medium text-white">
-                            {stream.name ?? stream.title ?? `Stream #${idx + 1}`}
-                          </p>
-                          {(stream.description ?? stream.title) && (
-                            <p className="mt-0.5 whitespace-pre-line text-xs text-neutral-400">
-                              {stream.description ?? stream.title}
-                            </p>
-                          )}
-                        </div>
-                        <span
-                          className={`shrink-0 rounded-md px-2 py-0.5 text-[10px] font-semibold uppercase ${
-                            info.kind === "http"
-                              ? "bg-emerald-500/20 text-emerald-300"
-                              : info.kind === "p2p"
-                                ? "bg-amber-500/20 text-amber-300"
-                                : "bg-white/10 text-neutral-300"
-                          }`}
+                  {[...group.streams]
+                    .sort((a, b) => (b.score?.score ?? 0) - (a.score?.score ?? 0))
+                    .map((stream, idx) => {
+                      const info = classifyStream(stream);
+                      const badges = stream.score?.badges ?? [];
+                      return (
+                        <button
+                          key={idx}
+                          type="button"
+                          disabled={p2pStartingTitle !== null}
+                          onClick={() => void handleSelectStream(stream)}
+                          className="flex w-full items-start justify-between gap-3 rounded-xl border border-white/10 bg-white/[0.04] p-3 text-left transition hover:border-sky-400/60 hover:bg-white/[0.07] disabled:opacity-50"
                         >
-                          {info.badge}
-                        </span>
-                      </button>
-                    );
-                  })}
+                          <div className="min-w-0 flex-1">
+                            <p className="truncate text-sm font-medium text-white">
+                              {stream.name ?? stream.title ?? `Stream #${idx + 1}`}
+                            </p>
+                            {(stream.description ?? stream.title) && (
+                              <p className="mt-0.5 whitespace-pre-line text-xs text-neutral-400">
+                                {stream.description ?? stream.title}
+                              </p>
+                            )}
+                            {badges.length > 0 && (
+                              <div className="mt-2 flex flex-wrap gap-1">
+                                {badges.map((badge) => (
+                                  <span
+                                    key={badge}
+                                    className="rounded border border-white/10 bg-white/5 px-1.5 py-0.5 text-[10px] font-medium text-neutral-200"
+                                  >
+                                    {badge}
+                                  </span>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                          <span
+                            className={`shrink-0 rounded-md px-2 py-0.5 text-[10px] font-semibold uppercase ${
+                              info.kind === "http"
+                                ? "bg-emerald-500/20 text-emerald-300"
+                                : info.kind === "p2p"
+                                  ? "bg-sky-500/20 text-sky-300"
+                                  : "bg-white/10 text-neutral-300"
+                            }`}
+                          >
+                            {info.badge}
+                          </span>
+                        </button>
+                      );
+                    })}
                 </div>
               ))}
             </div>

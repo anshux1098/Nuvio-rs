@@ -108,6 +108,7 @@ export function App() {
           contentId: entry.content_id,
           contentType: entry.content_type,
           videoId: entry.video_id,
+          imdbId: entry.content_id.startsWith("tt") ? entry.content_id : null,
           poster: entry.poster,
           seasonNumber: entry.season_number,
           episodeNumber: entry.episode_number,
