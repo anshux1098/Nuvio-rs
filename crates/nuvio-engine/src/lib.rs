@@ -10,7 +10,9 @@ pub mod resolver;
 pub use error::{EngineError, EngineResult};
 pub use http_bridge::{AsyncReadSeek, LocalHttpBridge, RangeStreamSource};
 pub use p2p::{
-    build_magnet_uri, infer_video_content_type, is_video_filename, select_video_file_index,
-    P2pStartRequest, TorrentEngine, TorrentSessionHandle, TorrentStats,
+    build_magnet_uri, build_magnet_uri_and_trackers, infer_video_content_type, is_video_filename,
+    normalize_info_hash, parse_stremio_trackers, select_video_file_index, P2pStartRequest,
+    TorrentEngine, TorrentSessionHandle, TorrentStats, DEFAULT_METADATA_TIMEOUT,
+    PUBLIC_FALLBACK_TRACKERS,
 };
 pub use resolver::ResolvedStream;

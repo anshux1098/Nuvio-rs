@@ -7,15 +7,27 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use librqbit::api::TorrentIdOrHash;
-use librqbit::{AddTorrent, AddTorrentOptions, ManagedTorrent, Session, SessionOptions};
+use librqbit::dht::PersistentDhtConfig;
+use librqbit::{
+    AddTorrent, AddTorrentOptions, ManagedTorrent, PeerConnectionOptions, Session, SessionOptions,
+};
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
 
 use crate::error::{EngineError, EngineResult};
 use crate::http_bridge::AsyncReadSeek;
 
-const METADATA_INIT_TIMEOUT: Duration = Duration::from_secs(45);
+pub const DEFAULT_METADATA_TIMEOUT: Duration = Duration::from_secs(45);
 const VIDEO_EXTENSIONS: &[&str] = &[".mkv", ".mp4", ".webm", ".avi", ".mov"];
+
+/// Reliable public fallback trackers (UDP + HTTP/HTTPS) merged with addon-supplied trackers.
+pub const PUBLIC_FALLBACK_TRACKERS: &[&str] = &[
+    "udp://tracker.opentrackr.org:1337/announce",
+    "udp://open.stealth.si:80/announce",
+    "udp://tracker.torrent.eu.org:451/announce",
+    "https://tracker.tamersunion.org:443/announce",
+    "http://tracker.opentrackr.org:1337/announce",
+];
 
 /// Live statistics snapshot for an active P2P torrent stream session.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -50,16 +62,85 @@ pub struct TorrentSessionHandle {
     pub file_len: u64,
 }
 
-/// Builds a magnet URI from `info_hash` / `magnet_uri` and Stremio `sources` trackers.
-pub fn build_magnet_uri(req: &P2pStartRequest) -> EngineResult<String> {
-    let trackers: Vec<String> = req
-        .sources
-        .iter()
-        .map(String::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| s.strip_prefix("tracker:").unwrap_or(s).to_string())
-        .collect();
+fn strip_prefix_ascii_case<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
+    if input.len() >= prefix.len() && input[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        Some(&input[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+fn is_supported_tracker_url(raw: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(raw) else {
+        return false;
+    };
+    matches!(
+        parsed.scheme().to_ascii_lowercase().as_str(),
+        "udp" | "http" | "https" | "ws" | "wss"
+    )
+}
+
+/// Normalizes a BitTorrent info hash by removing whitespace and lowercasing hex hashes.
+pub fn normalize_info_hash(raw: &str) -> EngineResult<String> {
+    let cleaned: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
+    if cleaned.is_empty() {
+        return Err(EngineError::Resolution("infoHash cannot be empty".into()));
+    }
+    if cleaned.chars().all(|c| c.is_ascii_hexdigit()) {
+        Ok(cleaned.to_ascii_lowercase())
+    } else {
+        Ok(cleaned)
+    }
+}
+
+/// Normalizes Stremio `sources` (`tracker:...`, `dht:...`, raw URLs), extracts any `tr=`
+/// trackers from `magnet_uri`, deduplicates them, and appends public fallback trackers.
+pub fn parse_stremio_trackers(sources: &[String], magnet_uri: Option<&str>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut trackers = Vec::new();
+
+    let mut push_if_valid = |candidate: &str| {
+        let trimmed = candidate.trim();
+        if trimmed.is_empty() || strip_prefix_ascii_case(trimmed, "dht:").is_some() {
+            return;
+        }
+        let cleaned = strip_prefix_ascii_case(trimmed, "tracker:")
+            .unwrap_or(trimmed)
+            .trim();
+        if !is_supported_tracker_url(cleaned) {
+            return;
+        }
+        if seen.insert(cleaned.to_string()) {
+            trackers.push(cleaned.to_string());
+        }
+    };
+
+    if let Some(raw_magnet) = magnet_uri.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(parsed) = url::Url::parse(raw_magnet) {
+            for (k, v) in parsed.query_pairs() {
+                if k == "tr" {
+                    push_if_valid(v.as_ref());
+                }
+            }
+        }
+    }
+
+    for entry in sources {
+        push_if_valid(entry);
+    }
+
+    for fallback in PUBLIC_FALLBACK_TRACKERS {
+        push_if_valid(fallback);
+    }
+
+    trackers
+}
+
+/// Builds a magnet URI and normalized tracker list from `info_hash` / `magnet_uri` and `sources`.
+pub fn build_magnet_uri_and_trackers(
+    req: &P2pStartRequest,
+) -> EngineResult<(String, Vec<String>)> {
+    let trackers = parse_stremio_trackers(&req.sources, req.magnet_uri.as_deref());
 
     if let Some(raw_magnet) = req
         .magnet_uri
@@ -67,36 +148,43 @@ pub fn build_magnet_uri(req: &P2pStartRequest) -> EngineResult<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        if !raw_magnet.to_lowercase().starts_with("magnet:") {
+        if !raw_magnet.to_ascii_lowercase().starts_with("magnet:") {
             return Err(EngineError::Resolution(format!(
                 "invalid magnet URI: {raw_magnet}"
             )));
         }
         let mut out = raw_magnet.to_string();
-        for tr in trackers {
+        for tr in &trackers {
             let encoded: String = url::form_urlencoded::byte_serialize(tr.as_bytes()).collect();
-            if !out.contains(&encoded) && !out.contains(&tr) {
+            if !out.contains(&encoded) && !out.contains(tr.as_str()) {
                 out.push_str("&tr=");
                 out.push_str(&encoded);
             }
         }
-        return Ok(out);
+        return Ok((out, trackers));
     }
 
-    let hash = req
+    let raw_hash = req
         .info_hash
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| EngineError::Resolution("missing infoHash and magnetUri".into()))?;
+    let hash = normalize_info_hash(raw_hash)?;
 
     let mut out = format!("magnet:?xt=urn:btih:{hash}");
-    for tr in trackers {
+    for tr in &trackers {
         let encoded: String = url::form_urlencoded::byte_serialize(tr.as_bytes()).collect();
         out.push_str("&tr=");
         out.push_str(&encoded);
     }
-    Ok(out)
+    Ok((out, trackers))
+}
+
+/// Builds a magnet URI from `info_hash` / `magnet_uri` and Stremio `sources` trackers.
+pub fn build_magnet_uri(req: &P2pStartRequest) -> EngineResult<String> {
+    let (uri, _) = build_magnet_uri_and_trackers(req)?;
+    Ok(uri)
 }
 
 /// Checks whether a filename has a supported video extension.
@@ -178,6 +266,8 @@ pub fn select_video_file_index(
 pub struct TorrentEngine {
     session: Arc<Session>,
     cache_dir: PathBuf,
+    dht_enabled: bool,
+    metadata_timeout: Duration,
     active: RwLock<HashMap<String, TorrentSessionHandle>>,
     next_seq: AtomicU64,
 }
@@ -186,22 +276,48 @@ impl std::fmt::Debug for TorrentEngine {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TorrentEngine")
             .field("cache_dir", &self.cache_dir)
+            .field("dht_enabled", &self.dht_enabled)
+            .field("metadata_timeout", &self.metadata_timeout)
             .finish()
     }
 }
 
 impl TorrentEngine {
-    /// Initializes a `librqbit` session storing temporary torrent files in `cache_dir`.
+    /// Initializes a `librqbit` session storing temporary torrent files in `cache_dir`
+    /// and persisting DHT routing state in `<cache_dir>/dht.json`.
     pub async fn new(cache_dir: impl AsRef<Path>) -> EngineResult<Self> {
+        Self::with_metadata_timeout(cache_dir, DEFAULT_METADATA_TIMEOUT).await
+    }
+
+    /// Initializes a `librqbit` session with a configurable metadata resolution timeout.
+    pub async fn with_metadata_timeout(
+        cache_dir: impl AsRef<Path>,
+        metadata_timeout: Duration,
+    ) -> EngineResult<Self> {
         let dir = cache_dir.as_ref().to_path_buf();
         tokio::fs::create_dir_all(&dir).await?;
 
+        let default_trackers: HashSet<url::Url> = PUBLIC_FALLBACK_TRACKERS
+            .iter()
+            .filter_map(|raw| url::Url::parse(raw).ok())
+            .collect();
+
         let opts = SessionOptions {
             disable_dht: false,
-            disable_dht_persistence: true,
+            disable_dht_persistence: false,
+            dht_config: Some(PersistentDhtConfig {
+                config_filename: Some(dir.join("dht.json")),
+                ..Default::default()
+            }),
             fastresume: false,
             persistence: None,
             enable_upnp_port_forwarding: false,
+            peer_opts: Some(PeerConnectionOptions {
+                connect_timeout: Some(Duration::from_secs(10)),
+                read_write_timeout: Some(Duration::from_secs(15)),
+                keep_alive_interval: Some(Duration::from_secs(30)),
+            }),
+            trackers: default_trackers,
             ..Default::default()
         };
 
@@ -212,6 +328,8 @@ impl TorrentEngine {
         Ok(Self {
             session,
             cache_dir: dir,
+            dht_enabled: true,
+            metadata_timeout,
             active: RwLock::new(HashMap::new()),
             next_seq: AtomicU64::new(1),
         })
@@ -221,17 +339,27 @@ impl TorrentEngine {
     pub async fn start_stream(&self, req: P2pStartRequest) -> EngineResult<TorrentSessionHandle> {
         self.stop_all().await?;
 
-        let magnet = build_magnet_uri(&req)?;
+        let (magnet, trackers) = build_magnet_uri_and_trackers(&req)?;
+        let tracker_count = trackers.len();
         let add_opts = AddTorrentOptions {
             overwrite: true,
+            trackers: Some(trackers),
             ..Default::default()
         };
 
-        let response = self
-            .session
-            .add_torrent(AddTorrent::from_url(&magnet), Some(add_opts))
-            .await
-            .map_err(|e| EngineError::P2p(format!("failed to add torrent: {e:#}")))?;
+        let response = tokio::time::timeout(
+            self.metadata_timeout,
+            self.session.add_torrent(AddTorrent::from_url(&magnet), Some(add_opts)),
+        )
+        .await
+        .map_err(|err| {
+            EngineError::P2p(format!(
+                "timed out waiting for torrent metadata after {}s (trackers={tracker_count}, dht_enabled={}, peers_seen=0): {err}",
+                self.metadata_timeout.as_secs(),
+                self.dht_enabled,
+            ))
+        })?
+        .map_err(|e| EngineError::P2p(format!("failed to add torrent: {e:#}")))?;
 
         let torrent_id = match &response {
             librqbit::AddTorrentResponse::Added(id, _)
@@ -245,13 +373,27 @@ impl TorrentEngine {
             .into_handle()
             .ok_or_else(|| EngineError::P2p("torrent handle unavailable".into()))?;
 
-        if let Err(err) = tokio::time::timeout(METADATA_INIT_TIMEOUT, handle.wait_until_initialized()).await {
+        if let Err(err) =
+            tokio::time::timeout(self.metadata_timeout, handle.wait_until_initialized()).await
+        {
+            let stats = handle.stats();
+            let (live_peers, seen_peers, connecting_peers, dead_peers) = match stats.live {
+                Some(ref live) => (
+                    live.snapshot.peer_stats.live,
+                    live.snapshot.peer_stats.seen,
+                    live.snapshot.peer_stats.connecting,
+                    live.snapshot.peer_stats.dead,
+                ),
+                None => (0, 0, 0, 0),
+            };
             let _ = self
                 .session
                 .delete(TorrentIdOrHash::Id(torrent_id), true)
                 .await;
             return Err(EngineError::P2p(format!(
-                "timed out waiting for torrent metadata: {err}"
+                "timed out waiting for torrent initialization after {}s (trackers={tracker_count}, dht_enabled={}, peers_live={live_peers}, peers_seen={seen_peers}, peers_connecting={connecting_peers}, peers_dead={dead_peers}): {err}",
+                self.metadata_timeout.as_secs(),
+                self.dht_enabled,
             )));
         }
 
@@ -413,12 +555,15 @@ impl TorrentEngine {
 
 #[cfg(test)]
 mod tests {
-    use super::{build_magnet_uri, select_video_file_index, P2pStartRequest};
+    use super::{
+        build_magnet_uri, build_magnet_uri_and_trackers, normalize_info_hash,
+        parse_stremio_trackers, select_video_file_index, P2pStartRequest, PUBLIC_FALLBACK_TRACKERS,
+    };
 
     #[test]
     fn builds_magnet_from_info_hash_and_tracker_sources() {
         let req = P2pStartRequest {
-            info_hash: Some("abcdef0123456789abcdef0123456789abcdef01".into()),
+            info_hash: Some("ABCDEF0123456789ABCDEF0123456789ABCDEF01 ".into()),
             sources: vec![
                 "tracker:udp://tracker.opentrackr.org:1337/announce".into(),
                 "https://tracker.example.com/announce".into(),
@@ -429,6 +574,51 @@ mod tests {
         assert!(uri.starts_with("magnet:?xt=urn:btih:abcdef0123456789abcdef0123456789abcdef01"));
         assert!(uri.contains("&tr=udp%3A%2F%2Ftracker.opentrackr.org%3A1337%2Fannounce"));
         assert!(uri.contains("&tr=https%3A%2F%2Ftracker.example.com%2Fannounce"));
+    }
+
+    #[test]
+    fn normalizes_stremio_sources_strips_prefixes_ignores_dht_and_merges_fallbacks() {
+        let sources = vec![
+            "tracker:udp://a:1337/announce".to_string(),
+            "TRACKER:https://upper.example/announce".to_string(),
+            "dht:abc123".to_string(),
+            "DHT:deadbeef".to_string(),
+            "http://b/announce".to_string(),
+            "http://b/announce".to_string(),
+        ];
+
+        let trackers = parse_stremio_trackers(&sources, None);
+        assert_eq!(trackers[0], "udp://a:1337/announce");
+        assert_eq!(trackers[1], "https://upper.example/announce");
+        assert_eq!(trackers[2], "http://b/announce");
+        assert!(!trackers.iter().any(|t| t.to_ascii_lowercase().starts_with("dht:")));
+        assert!(!trackers.iter().any(|t| t.to_ascii_lowercase().starts_with("tracker:")));
+
+        for fallback in PUBLIC_FALLBACK_TRACKERS {
+            assert!(
+                trackers.iter().any(|t| t == fallback),
+                "missing fallback tracker {fallback}"
+            );
+        }
+
+        let (uri, merged) = build_magnet_uri_and_trackers(&P2pStartRequest {
+            info_hash: Some("  0123456789ABCDEF0123456789abcdef01234567  ".into()),
+            magnet_uri: Some(
+                "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&tr=http%3A%2F%2Fmagnet-only%2Fannounce"
+                    .into(),
+            ),
+            sources,
+            ..Default::default()
+        })
+        .expect("magnet and trackers");
+
+        assert!(merged.contains(&"http://magnet-only/announce".to_string()));
+        assert!(uri.contains("&tr=udp%3A%2F%2Fa%3A1337%2Fannounce"));
+        assert!(!uri.contains("dht%3Aabc123"));
+        assert_eq!(
+            normalize_info_hash(" AA BB CC ").expect("hash"),
+            "aabbcc"
+        );
     }
 
     #[test]

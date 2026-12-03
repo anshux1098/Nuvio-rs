@@ -42,6 +42,7 @@ pub fn run() {
             let torrent_cache_dir = app_cache_dir.join("torrents");
             let state =
                 tauri::async_runtime::block_on(AppState::initialize(&db_path, &torrent_cache_dir))?;
+            state.spawn_p2p_warmup();
             app.manage(state);
             Ok(())
         })

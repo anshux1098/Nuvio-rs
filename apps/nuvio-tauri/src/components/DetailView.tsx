@@ -247,7 +247,8 @@ export function DetailView({
           fileIdx: stream.fileIdx,
           magnetUri,
           sources: stream.sources ?? [],
-          fileMustInclude: stream.fileMustInclude ?? null,
+          fileMustInclude:
+            stream.fileMustInclude ?? stream.behaviorHints?.filename ?? null,
         });
         setP2pStartingTitle(null);
         onPlayTarget({

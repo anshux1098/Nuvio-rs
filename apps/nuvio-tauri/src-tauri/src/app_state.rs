@@ -39,7 +39,7 @@ pub struct AppState {
     pub manifest_cache: RwLock<HashMap<String, Manifest>>,
     pub bootstrap_lock: Mutex<()>,
     torrent_cache_dir: PathBuf,
-    p2p_runtime: Mutex<Option<P2pRuntime>>,
+    p2p_runtime: Arc<Mutex<Option<P2pRuntime>>>,
 }
 
 impl AppState {
@@ -60,30 +60,26 @@ impl AppState {
             manifest_cache: RwLock::new(HashMap::new()),
             bootstrap_lock: Mutex::new(()),
             torrent_cache_dir: torrent_cache_dir.as_ref().to_path_buf(),
-            p2p_runtime: Mutex::new(None),
+            p2p_runtime: Arc::new(Mutex::new(None)),
         })
     }
 
-    async fn ensure_p2p_runtime(&self) -> Result<(Arc<TorrentEngine>, Arc<LocalHttpBridge>), String> {
-        let mut guard = self.p2p_runtime.lock().await;
-        if let Some(ref rt) = *guard {
-            return Ok((Arc::clone(&rt.engine), Arc::clone(&rt.bridge)));
-        }
-        let engine = Arc::new(
-            TorrentEngine::new(&self.torrent_cache_dir)
-                .await
-                .map_err(|e| e.to_string())?,
-        );
-        let bridge = Arc::new(
-            LocalHttpBridge::start(Some(Arc::clone(&engine)))
-                .await
-                .map_err(|e| e.to_string())?,
-        );
-        *guard = Some(P2pRuntime {
-            engine: Arc::clone(&engine),
-            bridge: Arc::clone(&bridge),
+    /// Warms up `TorrentEngine` and DHT bootstrap in a background Tokio task without blocking UI launch.
+    pub fn spawn_p2p_warmup(&self) {
+        let runtime = Arc::clone(&self.p2p_runtime);
+        let cache_dir = self.torrent_cache_dir.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            if let Err(err) = init_or_get_p2p_runtime(&runtime, &cache_dir).await {
+                eprintln!("[nuvio-tauri] background P2P DHT warmup failed: {err}");
+            } else {
+                eprintln!("[nuvio-tauri] background P2P DHT warmup complete");
+            }
         });
-        Ok((engine, bridge))
+    }
+
+    async fn ensure_p2p_runtime(&self) -> Result<(Arc<TorrentEngine>, Arc<LocalHttpBridge>), String> {
+        init_or_get_p2p_runtime(&self.p2p_runtime, &self.torrent_cache_dir).await
     }
 
     async fn get_or_fetch_manifest(&self, manifest_url: &str) -> Result<Manifest, String> {
@@ -110,6 +106,31 @@ impl AppState {
             .map(|p| p.profile_index)
             .map_err(|e| e.to_string())
     }
+}
+
+async fn init_or_get_p2p_runtime(
+    runtime: &Mutex<Option<P2pRuntime>>,
+    torrent_cache_dir: &Path,
+) -> Result<(Arc<TorrentEngine>, Arc<LocalHttpBridge>), String> {
+    let mut guard = runtime.lock().await;
+    if let Some(ref rt) = *guard {
+        return Ok((Arc::clone(&rt.engine), Arc::clone(&rt.bridge)));
+    }
+    let engine = Arc::new(
+        TorrentEngine::new(torrent_cache_dir)
+            .await
+            .map_err(|e| e.to_string())?,
+    );
+    let bridge = Arc::new(
+        LocalHttpBridge::start(Some(Arc::clone(&engine)))
+            .await
+            .map_err(|e| e.to_string())?,
+    );
+    *guard = Some(P2pRuntime {
+        engine: Arc::clone(&engine),
+        bridge: Arc::clone(&bridge),
+    });
+    Ok((engine, bridge))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
