@@ -5,10 +5,40 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+/// Multi-GPU video and memory profile presets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GraphicsProfile {
+    #[default]
+    LowMemory,
+    Balanced,
+    HighQuality,
+}
+
+/// Hardware decoding mode selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HwdecMode {
+    #[default]
+    AutoSafe,
+    Software,
+}
+
+impl HwdecMode {
+    pub const fn as_mpv_hwdec(self) -> &'static str {
+        match self {
+            Self::AutoSafe => "auto-safe",
+            Self::Software => "no",
+        }
+    }
+}
+
 /// Serializable libmpv startup options applied before `mpv_initialize`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MpvLaunchConfig {
+    pub graphics_profile: GraphicsProfile,
+    pub hwdec_mode: HwdecMode,
     pub low_memory_mode: bool,
     pub osc: String,
     pub keep_open: String,
@@ -38,6 +68,8 @@ pub struct MpvLaunchConfig {
 impl Default for MpvLaunchConfig {
     fn default() -> Self {
         Self {
+            graphics_profile: GraphicsProfile::LowMemory,
+            hwdec_mode: HwdecMode::AutoSafe,
             low_memory_mode: true,
             osc: "no".to_string(),
             keep_open: "yes".to_string(),
@@ -67,16 +99,72 @@ impl Default for MpvLaunchConfig {
 }
 
 impl MpvLaunchConfig {
+    /// Builds an `MpvLaunchConfig` from a multi-GPU profile preset and hwdec mode.
+    pub fn from_profile(profile: GraphicsProfile, hwdec_mode: HwdecMode) -> Self {
+        let mut cfg = match profile {
+            GraphicsProfile::LowMemory => Self::default(),
+            GraphicsProfile::Balanced => Self {
+                graphics_profile: GraphicsProfile::Balanced,
+                low_memory_mode: true,
+                vo: "gpu".to_string(),
+                gpu_api: "d3d11".to_string(),
+                hwdec_extra_frames: 4,
+                scale: "spline36".to_string(),
+                dscale: "mitchell".to_string(),
+                cscale: "bilinear".to_string(),
+                linear_downscaling: "yes".to_string(),
+                hdr_compute_peak: "auto".to_string(),
+                fbo_format: "auto".to_string(),
+                dither_depth: "auto".to_string(),
+                icc_profile_auto: "no".to_string(),
+                demuxer_max_bytes: "64MiB".to_string(),
+                demuxer_max_back_bytes: "16MiB".to_string(),
+                demuxer_readahead_secs: 20,
+                cache_secs: 20,
+                ..Self::default()
+            },
+            GraphicsProfile::HighQuality => Self {
+                graphics_profile: GraphicsProfile::HighQuality,
+                low_memory_mode: false,
+                vo: "gpu-next,gpu".to_string(),
+                gpu_api: "d3d11".to_string(),
+                hwdec_extra_frames: 4,
+                scale: "spline36".to_string(),
+                dscale: "mitchell".to_string(),
+                cscale: "spline36".to_string(),
+                linear_downscaling: "yes".to_string(),
+                hdr_compute_peak: "auto".to_string(),
+                fbo_format: "auto".to_string(),
+                dither_depth: "auto".to_string(),
+                icc_profile_auto: "yes".to_string(),
+                demuxer_max_bytes: "150MiB".to_string(),
+                demuxer_max_back_bytes: "50MiB".to_string(),
+                demuxer_readahead_secs: 30,
+                cache_secs: 30,
+                ..Self::default()
+            },
+        };
+        cfg.hwdec_mode = hwdec_mode;
+        cfg.hwdec = hwdec_mode.as_mpv_hwdec().to_string();
+        cfg
+    }
+
     /// Returns the higher-memory `gpu-next` configuration (`low_memory_mode = false`).
     pub fn high_quality() -> Self {
-        Self {
-            low_memory_mode: false,
-            vo: "gpu-next,gpu".to_string(),
-            hwdec: "auto-safe".to_string(),
-            demuxer_max_bytes: "150MiB".to_string(),
-            demuxer_max_back_bytes: "50MiB".to_string(),
-            ..Self::default()
-        }
+        Self::from_profile(GraphicsProfile::HighQuality, HwdecMode::AutoSafe)
+    }
+
+    /// Returns a safe software-decoded `vo=gpu` fallback configuration.
+    pub fn with_software_fallback(&self) -> Self {
+        let fallback_profile = match self.graphics_profile {
+            GraphicsProfile::HighQuality => GraphicsProfile::Balanced,
+            other => other,
+        };
+        let mut cfg = Self::from_profile(fallback_profile, HwdecMode::Software);
+        cfg.vo = "gpu".to_string();
+        cfg.hwdec = "no".to_string();
+        cfg.hwdec_mode = HwdecMode::Software;
+        cfg
     }
 
     /// Converts configuration fields to mpv kebab-case initial option pairs.
@@ -92,10 +180,63 @@ impl MpvLaunchConfig {
             json!(self.demuxer_seekable_cache),
         );
 
-        if self.low_memory_mode {
+        let effective_hwdec = if self.hwdec_mode == HwdecMode::Software || self.hwdec == "no" {
+            "no"
+        } else {
+            self.hwdec.as_str()
+        };
+
+        let is_high_quality =
+            !self.low_memory_mode || self.graphics_profile == GraphicsProfile::HighQuality;
+
+        if is_high_quality {
+            let vo = if self.vo == "gpu" {
+                "gpu-next,gpu"
+            } else {
+                self.vo.as_str()
+            };
+            let demuxer_max_bytes = if self.demuxer_max_bytes == "32MiB" {
+                "150MiB"
+            } else {
+                self.demuxer_max_bytes.as_str()
+            };
+            let demuxer_max_back_bytes = if self.demuxer_max_back_bytes == "8MiB" {
+                "50MiB"
+            } else {
+                self.demuxer_max_back_bytes.as_str()
+            };
+            opts.insert("vo".to_string(), json!(vo));
+            opts.insert("hwdec".to_string(), json!(effective_hwdec));
+            opts.insert("demuxer-max-bytes".to_string(), json!(demuxer_max_bytes));
+            opts.insert(
+                "demuxer-max-back-bytes".to_string(),
+                json!(demuxer_max_back_bytes),
+            );
+        } else if self.graphics_profile == GraphicsProfile::Balanced {
+            let max_bytes = if self.demuxer_max_bytes == "32MiB" {
+                "64MiB"
+            } else {
+                self.demuxer_max_bytes.as_str()
+            };
+            let max_back = if self.demuxer_max_back_bytes == "8MiB" {
+                "16MiB"
+            } else {
+                self.demuxer_max_back_bytes.as_str()
+            };
             opts.insert("vo".to_string(), json!(self.vo));
             opts.insert("gpu-api".to_string(), json!(self.gpu_api));
-            opts.insert("hwdec".to_string(), json!(self.hwdec));
+            opts.insert("hwdec".to_string(), json!(effective_hwdec));
+            opts.insert("demuxer-max-bytes".to_string(), json!(max_bytes));
+            opts.insert("demuxer-max-back-bytes".to_string(), json!(max_back));
+            opts.insert(
+                "demuxer-readahead-secs".to_string(),
+                json!(self.demuxer_readahead_secs.max(20)),
+            );
+            opts.insert("cache-secs".to_string(), json!(self.cache_secs.max(20)));
+        } else {
+            opts.insert("vo".to_string(), json!(self.vo));
+            opts.insert("gpu-api".to_string(), json!(self.gpu_api));
+            opts.insert("hwdec".to_string(), json!(effective_hwdec));
             opts.insert(
                 "hwdec-extra-frames".to_string(),
                 json!(self.hwdec_extra_frames),
@@ -122,29 +263,6 @@ impl MpvLaunchConfig {
                 json!(self.demuxer_readahead_secs),
             );
             opts.insert("cache-secs".to_string(), json!(self.cache_secs));
-        } else {
-            let vo = if self.vo == "gpu" {
-                "gpu-next,gpu"
-            } else {
-                self.vo.as_str()
-            };
-            let demuxer_max_bytes = if self.demuxer_max_bytes == "32MiB" {
-                "150MiB"
-            } else {
-                self.demuxer_max_bytes.as_str()
-            };
-            let demuxer_max_back_bytes = if self.demuxer_max_back_bytes == "8MiB" {
-                "50MiB"
-            } else {
-                self.demuxer_max_back_bytes.as_str()
-            };
-            opts.insert("vo".to_string(), json!(vo));
-            opts.insert("hwdec".to_string(), json!(self.hwdec));
-            opts.insert("demuxer-max-bytes".to_string(), json!(demuxer_max_bytes));
-            opts.insert(
-                "demuxer-max-back-bytes".to_string(),
-                json!(demuxer_max_back_bytes),
-            );
         }
         opts
     }
@@ -281,5 +399,61 @@ mod tests {
         assert_eq!(partial.hwdec, "no");
         assert_eq!(partial.vo, "gpu");
         assert_eq!(partial.volume_max, 200);
+    }
+
+    #[test]
+    fn generates_low_memory_balanced_high_quality_and_software_profiles() {
+        use super::{GraphicsProfile, HwdecMode};
+
+        let low = MpvLaunchConfig::from_profile(GraphicsProfile::LowMemory, HwdecMode::AutoSafe);
+        let low_opts = low.to_mpv_options();
+        assert_eq!(low_opts.get("vo").and_then(|v| v.as_str()), Some("gpu"));
+        assert_eq!(low_opts.get("hwdec").and_then(|v| v.as_str()), Some("auto-safe"));
+        assert_eq!(
+            low_opts.get("demuxer-max-bytes").and_then(|v| v.as_str()),
+            Some("32MiB")
+        );
+        assert_eq!(
+            low_opts.get("fbo-format").and_then(|v| v.as_str()),
+            Some("rgb10_a2")
+        );
+        assert_eq!(
+            low_opts.get("dither-depth").and_then(|v| v.as_str()),
+            Some("no")
+        );
+
+        let bal = MpvLaunchConfig::from_profile(GraphicsProfile::Balanced, HwdecMode::AutoSafe);
+        let bal_opts = bal.to_mpv_options();
+        assert_eq!(bal_opts.get("vo").and_then(|v| v.as_str()), Some("gpu"));
+        assert_eq!(bal_opts.get("gpu-api").and_then(|v| v.as_str()), Some("d3d11"));
+        assert_eq!(
+            bal_opts.get("demuxer-max-bytes").and_then(|v| v.as_str()),
+            Some("64MiB")
+        );
+        assert_eq!(
+            bal_opts.get("demuxer-max-back-bytes").and_then(|v| v.as_str()),
+            Some("16MiB")
+        );
+        assert!(!bal_opts.contains_key("fbo-format"));
+        assert!(!bal_opts.contains_key("dither-depth"));
+        assert!(!bal_opts.contains_key("hdr-compute-peak"));
+
+        let hq = MpvLaunchConfig::from_profile(GraphicsProfile::HighQuality, HwdecMode::Software);
+        let hq_opts = hq.to_mpv_options();
+        assert_eq!(
+            hq_opts.get("vo").and_then(|v| v.as_str()),
+            Some("gpu-next,gpu")
+        );
+        assert_eq!(hq_opts.get("hwdec").and_then(|v| v.as_str()), Some("no"));
+        assert_eq!(
+            hq_opts.get("demuxer-max-bytes").and_then(|v| v.as_str()),
+            Some("150MiB")
+        );
+
+        let fallback = MpvLaunchConfig::from_profile(GraphicsProfile::HighQuality, HwdecMode::AutoSafe)
+            .with_software_fallback();
+        let fb_opts = fallback.to_mpv_options();
+        assert_eq!(fb_opts.get("vo").and_then(|v| v.as_str()), Some("gpu"));
+        assert_eq!(fb_opts.get("hwdec").and_then(|v| v.as_str()), Some("no"));
     }
 }

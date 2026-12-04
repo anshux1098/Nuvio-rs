@@ -1,0 +1,82 @@
+name: Release Windows Installers
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            target: x86_64-pc-windows-msvc
+            runner: windows-latest
+          - arch: arm64
+            target: aarch64-pc-windows-msvc
+            runner: windows-11-arm
+
+    runs-on: ${{ matrix.runner }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+          cache-dependency-path: apps/nuvio-tauri/package-lock.json
+
+      - name: Install Rust toolchain (${{ matrix.target }})
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+          components: clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Verify zero ring / aws-lc-sys dependencies
+        shell: pwsh
+        run: |
+          $ringOut = cargo tree --target ${{ matrix.target }} -i ring 2>&1
+          if ($LASTEXITCODE -eq 0 -and ($ringOut | Select-String -Pattern "ring v")) {
+            throw "Forbidden dependency 'ring' detected:`n$ringOut"
+          }
+          $awsOut = cargo tree --target ${{ matrix.target }} -i aws-lc-sys 2>&1
+          if ($LASTEXITCODE -eq 0 -and ($awsOut | Select-String -Pattern "aws-lc-sys v")) {
+            throw "Forbidden dependency 'aws-lc-sys' detected:`n$awsOut"
+          }
+          Write-Host "Verified zero ring / aws-lc-sys dependencies for ${{ matrix.target }}."
+
+      - name: Fetch libmpv runtime DLLs (${{ matrix.arch }})
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: .\scripts\fetch-mpv.ps1 -Arch ${{ matrix.arch }}
+
+      - name: Install frontend dependencies
+        run: npm --prefix apps/nuvio-tauri ci
+
+      - name: Build NSIS installer (${{ matrix.target }})
+        run: npm --prefix apps/nuvio-tauri run tauri build -- --bundles nsis --target ${{ matrix.target }}
+
+      - name: Upload installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nuvio-windows-${{ matrix.arch }}-nsis
+          path: apps/nuvio-tauri/src-tauri/target/${{ matrix.target }}/release/bundle/nsis/*.exe
+
+      - name: Publish NSIS installer to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: apps/nuvio-tauri/src-tauri/target/${{ matrix.target }}/release/bundle/nsis/*.exe

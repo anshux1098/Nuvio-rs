@@ -1,5 +1,6 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { AddonsView } from "./components/AddonsView";
 import { DetailView } from "./components/DetailView";
 import { HomeView } from "./components/HomeView";
@@ -27,6 +28,8 @@ const DEFAULT_PLAYER_SETTINGS: PlayerSettings = {
   p2p_enabled: true,
   hidden_home_catalogs: [],
   custom_home_catalog_order: [],
+  graphics_profile: "low_memory",
+  hwdec_mode: "auto_safe",
 };
 
 interface DetailRoute {
@@ -45,6 +48,7 @@ export function App() {
   const [activeTab, setActiveTab] = useState<NavTab>("home");
   const [detailRoute, setDetailRoute] = useState<DetailRoute | null>(null);
   const [playerTarget, setPlayerTarget] = useState<PlayerLaunchTarget | null>(null);
+  const [pendingDeepLinkUrl, setPendingDeepLinkUrl] = useState<string | null>(null);
   const [scrolled, setScrolled] = useState(false);
 
   const scrollContainerRef = useRef<HTMLElement | null>(null);
@@ -71,6 +75,46 @@ export function App() {
   useEffect(() => {
     void refreshBootstrap();
   }, [refreshBootstrap]);
+
+  // Capture pending/live `stremio://` deep links and route to Addons confirmation prompt
+  useEffect(() => {
+    let active = true;
+    let unlisten: (() => void) | undefined;
+
+    const handleDeepLinkUrl = (url: string) => {
+      if (!active || !url.trim()) return;
+      setPendingDeepLinkUrl(url.trim());
+      setDetailRoute(null);
+      setActiveTab("addons");
+    };
+
+    invoke<string[]>("deep_link_take_pending")
+      .then((urls) => {
+        if (active && Array.isArray(urls) && urls.length > 0) {
+          handleDeepLinkUrl(urls[0]);
+        }
+      })
+      .catch(() => {});
+
+    listen<string>("nuvio://deep-link", (event) => {
+      if (typeof event.payload === "string") {
+        handleDeepLinkUrl(event.payload);
+      }
+    })
+      .then((fn) => {
+        if (!active) {
+          fn();
+          return;
+        }
+        unlisten = fn;
+      })
+      .catch(() => {});
+
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, []);
 
   // Reset scroll state on route/tab switch
   useEffect(() => {
@@ -379,6 +423,8 @@ export function App() {
             addons={bootstrap.addons}
             usesPrimaryAddons={bootstrap.active_profile.uses_primary_addons}
             settings={bootstrap.settings}
+            pendingDeepLinkUrl={pendingDeepLinkUrl}
+            onClearPendingDeepLink={() => setPendingDeepLinkUrl(null)}
             onAddonsChanged={() => void refreshBootstrap()}
             onSettingsChanged={(next) =>
               setBootstrap((prev) => (prev ? { ...prev, settings: next } : prev))

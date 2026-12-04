@@ -307,6 +307,9 @@ export interface AddonSubtitleGroup {
 
 export type SubtitleMode = "internal" | "addon" | "disabled";
 
+export type GraphicsProfile = "low_memory" | "balanced" | "high_quality";
+export type HwdecMode = "auto_safe" | "software";
+
 export interface PlayerSettings {
   default_aspect_mode: AspectMode;
   preferred_audio_lang: string | null;
@@ -317,6 +320,30 @@ export interface PlayerSettings {
   p2p_enabled: boolean;
   hidden_home_catalogs: string[];
   custom_home_catalog_order: string[];
+  graphics_profile: GraphicsProfile;
+  hwdec_mode: HwdecMode;
+}
+
+export interface DiagnosticsSummary {
+  app_version: string;
+  target_arch: string;
+  target_os: string;
+  graphics_profile: GraphicsProfile;
+  hwdec_mode: HwdecMode;
+  log_dir: string;
+  cache_dir: string;
+  cache_size_bytes: number;
+}
+
+export interface UpdateCheckResult {
+  current_version: string;
+  latest_version: string;
+  update_available: boolean;
+  release_url: string;
+  download_url: string | null;
+  asset_name: string | null;
+  notes: string | null;
+  source: string;
 }
 
 export interface TrackPreference {

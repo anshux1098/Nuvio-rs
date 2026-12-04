@@ -4,12 +4,16 @@ import type { AssOverrideMode, AspectMode, SubtitleStyle } from "../types/player
 import { DEFAULT_SUBTITLE_STYLE } from "../types/player";
 import type {
   BootstrapPayload,
+  DiagnosticsSummary,
+  GraphicsProfile,
+  HwdecMode,
   PlayerSettings,
   ProfileRecord,
   TorrentCacheStats,
   TraktDeviceCode,
   TraktDevicePollResponse,
   TraktStatusResponse,
+  UpdateCheckResult,
 } from "../types/stremio";
 
 type SettingsSection =
@@ -123,6 +127,13 @@ export function SettingsView({
   const [backupErr, setBackupErr] = useState<string | null>(null);
   const backupFileInputRef = useRef<HTMLInputElement | null>(null);
 
+  // Diagnostics & Updater
+  const [diagSummary, setDiagSummary] = useState<DiagnosticsSummary | null>(null);
+  const [diagStatusMsg, setDiagStatusMsg] = useState<string | null>(null);
+  const [checkingUpdates, setCheckingUpdates] = useState(false);
+  const [updateResult, setUpdateResult] = useState<UpdateCheckResult | null>(null);
+  const [updateErr, setUpdateErr] = useState<string | null>(null);
+
   // Trakt state
   const [traktStatus, setTraktStatus] = useState<TraktStatusResponse | null>(null);
   const [clientId, setClientId] = useState("");
@@ -158,15 +169,25 @@ export function SettingsView({
     }
   }, []);
 
+  const loadDiagnostics = useCallback(async () => {
+    try {
+      const summary = await invoke<DiagnosticsSummary>("diagnostics_summary");
+      setDiagSummary(summary);
+    } catch {
+      // Ignore if backend unavailable
+    }
+  }, []);
+
   useEffect(() => {
     void loadTraktStatus();
     void loadCacheStats();
+    void loadDiagnostics();
     return () => {
       if (pollTimerRef.current !== null) {
         window.clearTimeout(pollTimerRef.current);
       }
     };
-  }, [loadCacheStats, loadTraktStatus]);
+  }, [loadCacheStats, loadDiagnostics, loadTraktStatus]);
 
   useEffect(() => {
     if (!deviceCode) return;
@@ -387,6 +408,48 @@ export function SettingsView({
     }
   };
 
+  const handleCopyDiagnostics = async () => {
+    setDiagStatusMsg(null);
+    try {
+      const summary = diagSummary ?? (await invoke<DiagnosticsSummary>("diagnostics_summary"));
+      setDiagSummary(summary);
+      const text = [
+        `Nuvio Desktop v${summary.app_version}`,
+        `Platform: ${summary.target_os}/${summary.target_arch}`,
+        `Graphics Profile: ${summary.graphics_profile}`,
+        `Hardware Decoding: ${summary.hwdec_mode}`,
+        `Log Dir: ${summary.log_dir}`,
+        `Cache Dir: ${summary.cache_dir} (${formatBytes(summary.cache_size_bytes)})`,
+      ].join("\n");
+      await navigator.clipboard.writeText(text);
+      setDiagStatusMsg("Diagnostics copied to clipboard.");
+    } catch (err) {
+      setDiagStatusMsg(typeof err === "string" ? err : "Failed to copy diagnostics");
+    }
+  };
+
+  const handleOpenLogsFolder = async () => {
+    setDiagStatusMsg(null);
+    try {
+      await invoke("diagnostics_open_logs_folder");
+    } catch (err) {
+      setDiagStatusMsg(typeof err === "string" ? err : "Failed to open logs folder");
+    }
+  };
+
+  const handleCheckUpdates = async () => {
+    setCheckingUpdates(true);
+    setUpdateErr(null);
+    try {
+      const res = await invoke<UpdateCheckResult>("app_check_update");
+      setUpdateResult(res);
+    } catch (err) {
+      setUpdateErr(typeof err === "string" ? err : "Failed to check for updates");
+    } finally {
+      setCheckingUpdates(false);
+    }
+  };
+
   const previewStyle = useMemo(() => {
     const s = draft.subtitle_style;
     const outlinePx = Math.max(0, Math.min(8, s.outline_width));
@@ -525,6 +588,49 @@ export function SettingsView({
                       placeholder="e.g. eng, spa"
                       className="w-full rounded-xl border border-white/[0.1] bg-[#08090C] px-3 py-2 text-xs text-white placeholder-white/35 outline-none focus:border-[#0A84FF]"
                     />
+                  </label>
+                </div>
+
+                <div className="grid grid-cols-1 gap-4 px-6 py-5 md:grid-cols-2">
+                  <label className="space-y-1.5 text-xs">
+                    <span className="block font-medium text-white/75">
+                      Graphics &amp; Memory Profile
+                    </span>
+                    <select
+                      value={draft.graphics_profile}
+                      onChange={(e) => {
+                        setDraft((prev) => ({
+                          ...prev,
+                          graphics_profile: e.target.value as GraphicsProfile,
+                        }));
+                        setSaveMessage(null);
+                      }}
+                      className="w-full rounded-xl border border-white/[0.1] bg-[#08090C] px-3 py-2 text-xs text-white outline-none focus:border-[#0A84FF]"
+                    >
+                      <option value="low_memory">Low Memory (Unified / ARM64 Default)</option>
+                      <option value="balanced">Balanced (Discrete / Intel / AMD GPU)</option>
+                      <option value="high_quality">High Quality (OLED / HDR Desktop)</option>
+                    </select>
+                  </label>
+
+                  <label className="space-y-1.5 text-xs">
+                    <span className="block font-medium text-white/75">
+                      Hardware Acceleration
+                    </span>
+                    <select
+                      value={draft.hwdec_mode}
+                      onChange={(e) => {
+                        setDraft((prev) => ({
+                          ...prev,
+                          hwdec_mode: e.target.value as HwdecMode,
+                        }));
+                        setSaveMessage(null);
+                      }}
+                      className="w-full rounded-xl border border-white/[0.1] bg-[#08090C] px-3 py-2 text-xs text-white outline-none focus:border-[#0A84FF]"
+                    >
+                      <option value="auto_safe">Auto-Safe (D3D11VA / DXVA2)</option>
+                      <option value="software">Software Decode (CPU Fallback)</option>
+                    </select>
                   </label>
                 </div>
 
@@ -1090,9 +1196,9 @@ export function SettingsView({
           {section === "diagnostics" && (
             <section className="overflow-hidden rounded-2xl bg-white/[0.04] ring-1 ring-white/[0.08] divide-y divide-white/[0.06]">
               <div className="px-6 py-4">
-                <h2 className="text-sm font-semibold text-white">Diagnostics & Test Tools</h2>
+                <h2 className="text-sm font-semibold text-white">Diagnostics &amp; Test Tools</h2>
                 <p className="text-xs text-white/50">
-                  Verify native libmpv hardware decoding and transparent HUD rendering with a direct HLS test stream.
+                  Verify native libmpv hardware decoding, inspect rotating logs, and check for desktop releases.
                 </p>
               </div>
 
@@ -1110,6 +1216,90 @@ export function SettingsView({
                 >
                   Launch Test Player
                 </button>
+              </div>
+
+              <div className="space-y-3 px-6 py-5">
+                <div className="flex flex-wrap items-center justify-between gap-4">
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <p className="text-xs font-semibold text-white">Runtime Logs &amp; System Summary</p>
+                    {diagSummary ? (
+                      <div className="space-y-0.5 font-mono text-[11px] text-white/55">
+                        <p>
+                          v{diagSummary.app_version} · {diagSummary.target_os}/{diagSummary.target_arch} · profile={diagSummary.graphics_profile} · hwdec={diagSummary.hwdec_mode}
+                        </p>
+                        <p className="truncate">Logs: {diagSummary.log_dir}</p>
+                      </div>
+                    ) : (
+                      <p className="text-xs text-white/45">Loading diagnostics...</p>
+                    )}
+                  </div>
+                  <div className="flex shrink-0 items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyDiagnostics()}
+                      className="rounded-full bg-white/[0.1] px-4 py-2 text-xs font-semibold text-white transition hover:bg-white/[0.18]"
+                    >
+                      Copy Diagnostics
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleOpenLogsFolder()}
+                      className="rounded-full bg-white/[0.1] px-4 py-2 text-xs font-semibold text-white transition hover:bg-white/[0.18]"
+                    >
+                      Open Logs Folder
+                    </button>
+                  </div>
+                </div>
+                {diagStatusMsg && <p className="text-xs text-emerald-300">{diagStatusMsg}</p>}
+              </div>
+
+              <div className="space-y-3 px-6 py-5">
+                <div className="flex flex-wrap items-center justify-between gap-4">
+                  <div>
+                    <p className="text-xs font-semibold text-white">Application Updates</p>
+                    <p className="mt-0.5 text-xs text-white/50">
+                      Current version: <span className="font-mono text-white/75">v{diagSummary?.app_version ?? "0.1.0"}</span>
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={checkingUpdates}
+                    onClick={() => void handleCheckUpdates()}
+                    className="rounded-full bg-white/[0.1] px-4 py-2 text-xs font-semibold text-white transition hover:bg-white/[0.18] disabled:opacity-50"
+                  >
+                    {checkingUpdates ? "Checking..." : "Check for Updates"}
+                  </button>
+                </div>
+                {updateResult && (
+                  <div className="rounded-xl bg-[#08090C] px-4 py-3 text-xs ring-1 ring-white/[0.08]">
+                    {updateResult.update_available ? (
+                      <div className="flex flex-wrap items-center justify-between gap-3">
+                        <span className="font-medium text-emerald-300">
+                          Update available: v{updateResult.latest_version}
+                        </span>
+                        {(updateResult.download_url ?? updateResult.release_url).startsWith("https://") && (
+                          <a
+                            href={updateResult.download_url ?? updateResult.release_url}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="apple-pill-cta rounded-full px-4 py-1.5 text-xs font-semibold"
+                          >
+                            {updateResult.asset_name ? `Download ${updateResult.asset_name}` : "Open Release"}
+                          </a>
+                        )}
+                      </div>
+                    ) : (
+                      <span className="text-white/70">
+                        You are on the latest release (v{updateResult.latest_version}).
+                      </span>
+                    )}
+                  </div>
+                )}
+                {updateErr && (
+                  <p className="rounded-xl border border-amber-500/30 bg-amber-950/25 px-3 py-2 text-xs text-amber-200">
+                    {updateErr}
+                  </p>
+                )}
               </div>
             </section>
           )}

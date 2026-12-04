@@ -6,6 +6,8 @@ interface AddonsViewProps {
   addons: AddonWithManifest[];
   usesPrimaryAddons: boolean;
   settings: PlayerSettings;
+  pendingDeepLinkUrl?: string | null;
+  onClearPendingDeepLink?: () => void;
   onAddonsChanged: () => void;
   onSettingsChanged: (next: PlayerSettings) => void;
 }
@@ -21,6 +23,8 @@ export function AddonsView({
   addons,
   usesPrimaryAddons,
   settings,
+  pendingDeepLinkUrl = null,
+  onClearPendingDeepLink,
   onAddonsChanged,
   onSettingsChanged,
 }: AddonsViewProps) {
@@ -157,6 +161,48 @@ export function AddonsView({
       {usesPrimaryAddons && (
         <div className="rounded-2xl border border-amber-400/25 bg-amber-950/25 px-5 py-3.5 text-xs text-amber-200">
           This profile inherits its addon list from Profile 1. Switch to Profile 1 to edit inherited addons.
+        </div>
+      )}
+
+      {pendingDeepLinkUrl && (
+        <div className="apple-glass flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-[#0A84FF]/40 px-5 py-4">
+          <div className="min-w-0 flex-1">
+            <p className="text-xs font-semibold text-white">
+              Install Addon from stremio:// Link?
+            </p>
+            <p className="mt-0.5 truncate font-mono text-[11px] text-[#8CC8FF]">
+              {pendingDeepLinkUrl}
+            </p>
+          </div>
+          <div className="flex shrink-0 items-center gap-2">
+            <button
+              type="button"
+              disabled={installing}
+              onClick={async () => {
+                setInstalling(true);
+                setError(null);
+                try {
+                  await invoke("addon_install", { url: pendingDeepLinkUrl });
+                  onClearPendingDeepLink?.();
+                  onAddonsChanged();
+                } catch (err) {
+                  setError(typeof err === "string" ? err : "Failed to install deep-link addon");
+                } finally {
+                  setInstalling(false);
+                }
+              }}
+              className="apple-pill-cta rounded-full px-4 py-1.5 text-xs font-semibold disabled:opacity-50"
+            >
+              {installing ? "Installing..." : "Confirm Install"}
+            </button>
+            <button
+              type="button"
+              onClick={() => onClearPendingDeepLink?.()}
+              className="rounded-full bg-white/[0.08] px-3.5 py-1.5 text-xs text-white/70 hover:bg-white/[0.16] hover:text-white"
+            >
+              Dismiss
+            </button>
+          </div>
         </div>
       )}
 

@@ -15,7 +15,7 @@ pub use commands::{
     clamp_speed, clamp_subtitle_delay, clamp_volume, PlayerCommand, MAX_SPEED,
     MAX_SUBTITLE_DELAY_SEC, MAX_VOLUME, MIN_SPEED, MIN_SUBTITLE_DELAY_SEC, MIN_VOLUME,
 };
-pub use config::MpvLaunchConfig;
+pub use config::{GraphicsProfile, HwdecMode, MpvLaunchConfig};
 pub use controller::{AspectMode, PlayerController};
 pub use error::{PlayerError, PlayerResult};
 pub use events::PlaybackEvent;

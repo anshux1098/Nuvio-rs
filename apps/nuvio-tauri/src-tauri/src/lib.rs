@@ -1,23 +1,32 @@
 //! Thin Tauri v2 IPC adapter forwarding frontend commands to `nuvio-*` workspace crates.
 
 mod app_state;
+mod logging;
 mod player_adapter;
+mod smtc;
+mod updater;
 
 use app_state::{
-    addon_install, addon_remove, addon_reorder, addon_toggle, backup_export, backup_import,
-    bootstrap_app, catalog_fetch, engine_cache_stats, engine_clear_cache, engine_session_stats,
-    engine_start_p2p, engine_stop_session, introdb_segments, library_list, library_toggle,
-    meta_fetch, profile_create, profile_switch, search_addons, settings_get, settings_save,
-    streams_fetch, subtitles_fetch, track_pref_get, track_pref_save, trakt_device_poll,
-    trakt_device_start, trakt_disconnect, trakt_scrobble, trakt_status, watch_progress_list,
-    watch_progress_mark_watched, watch_progress_remove, watch_progress_upsert, AppState,
+    addon_install, addon_remove, addon_reorder, addon_toggle, app_check_update, backup_export,
+    backup_import, bootstrap_app, catalog_fetch, deep_link_take_pending,
+    diagnostics_open_logs_folder, diagnostics_summary, engine_cache_stats, engine_clear_cache,
+    engine_session_stats, engine_start_p2p, engine_stop_session, introdb_segments, library_list,
+    library_toggle, meta_fetch, normalize_deep_link_addon_url, profile_create, profile_switch,
+    search_addons, settings_get, settings_save, streams_fetch, subtitles_fetch, track_pref_get,
+    track_pref_save, trakt_device_poll, trakt_device_start, trakt_disconnect, trakt_scrobble,
+    trakt_status, watch_progress_list, watch_progress_mark_watched, watch_progress_remove,
+    watch_progress_upsert, AppState,
 };
 use nuvio_core::addon::AddonClient;
 use player_adapter::{
-    destroy_player_if_initialized, player_command, player_destroy, player_init, player_snapshot,
-    PlayerSessionState,
+    destroy_player_if_initialized, player_command, player_destroy, player_init,
+    player_set_media_metadata, player_snapshot, PlayerSessionState,
 };
-use tauri::Manager;
+use smtc::SmtcController;
+use tauri::{Emitter, Manager};
+use tauri_plugin_deep_link::DeepLinkExt;
+
+pub const DEEP_LINK_EVENT: &str = "nuvio://deep-link";
 
 #[tauri::command]
 async fn health_check() -> Result<String, String> {
@@ -25,10 +34,42 @@ async fn health_check() -> Result<String, String> {
     Ok("Nuvio ready".to_string())
 }
 
+fn dispatch_deep_link_urls<R: tauri::Runtime, I, S>(app: &tauri::AppHandle<R>, raw_args: I)
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let normalized: Vec<String> = raw_args
+        .into_iter()
+        .filter_map(|arg| normalize_deep_link_addon_url(arg.as_ref()))
+        .collect();
+    if normalized.is_empty() {
+        return;
+    }
+
+    let app_handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        if let Some(state) = app_handle.try_state::<AppState>() {
+            for url in &normalized {
+                state.push_deep_link(url.clone()).await;
+                let _ = app_handle.emit_to("main", DEEP_LINK_EVENT, url);
+            }
+        }
+    });
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    eprintln!("[nuvio-tauri] starting Tauri application");
     let app = tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.unminimize();
+                let _ = window.set_focus();
+            }
+            dispatch_deep_link_urls(app, args);
+        }))
+        .plugin(tauri_plugin_deep_link::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_libmpv::init())
         .manage(PlayerSessionState::default())
         .setup(|app| {
@@ -40,12 +81,38 @@ pub fn run() {
                 .path()
                 .app_cache_dir()
                 .map_err(|e| format!("failed to resolve app_cache_dir: {e}"))?;
+            let log_dir = app_data_dir.join("logs");
+
+            logging::install_panic_hook(log_dir.clone());
+            let log_guard = logging::init_logging(&log_dir).ok();
+            tracing::info!(version = env!("CARGO_PKG_VERSION"), "[nuvio-tauri] starting Nuvio");
+
             let db_path = app_data_dir.join("nuvio.db");
             let torrent_cache_dir = app_cache_dir.join("torrents");
-            let state =
-                tauri::async_runtime::block_on(AppState::initialize(&db_path, &torrent_cache_dir))?;
+            let state = tauri::async_runtime::block_on(AppState::initialize(
+                &db_path,
+                &torrent_cache_dir,
+                &log_dir,
+                log_guard,
+            ))?;
             state.spawn_p2p_warmup();
             app.manage(state);
+
+            let smtc = SmtcController::initialize(app.handle());
+            app.manage(smtc);
+
+            if let Ok(Some(urls)) = app.deep_link().get_current() {
+                dispatch_deep_link_urls(app.handle(), urls.into_iter().map(|u| u.to_string()));
+            }
+            let _ = app.deep_link().register_all();
+            let app_for_links = app.handle().clone();
+            app.deep_link().on_open_url(move |event| {
+                dispatch_deep_link_urls(
+                    &app_for_links,
+                    event.urls().into_iter().map(|u| u.to_string()),
+                );
+            });
+
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -79,6 +146,10 @@ pub fn run() {
             watch_progress_mark_watched,
             backup_export,
             backup_import,
+            deep_link_take_pending,
+            diagnostics_summary,
+            diagnostics_open_logs_folder,
+            app_check_update,
             engine_start_p2p,
             engine_stop_session,
             engine_session_stats,
@@ -97,6 +168,7 @@ pub fn run() {
             player_init,
             player_command,
             player_snapshot,
+            player_set_media_metadata,
             player_destroy,
         ])
         .build(tauri::generate_context!())

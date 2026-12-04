@@ -4,7 +4,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use nuvio_player::{
-    clamp_speed, clamp_subtitle_delay, clamp_volume, parse_mpv_track_list, AspectMode,
+    clamp_speed, clamp_subtitle_delay, clamp_volume, parse_mpv_track_list, AspectMode, HwdecMode,
     MpvLaunchConfig, PlayerCommand, PlayerSnapshot,
 };
 use serde::{Deserialize, Serialize};
@@ -13,6 +13,8 @@ use tauri::{AppHandle, Emitter, Manager, Runtime, State};
 use tauri_plugin_libmpv::{MpvConfig, MpvExt};
 use tokio_util::sync::CancellationToken;
 use url::Url;
+
+use crate::smtc::SmtcController;
 
 const MAIN_WINDOW_LABEL: &str = "main";
 pub const PLAYER_SNAPSHOT_EVENT: &str = "player://snapshot";
@@ -142,7 +144,7 @@ impl PlayerSessionState {
         }
         next
     }
-    fn is_initialized(&self) -> bool {
+    pub(crate) fn is_initialized(&self) -> bool {
         self.inner
             .lock()
             .map(|guard| guard.initialized)
@@ -177,6 +179,9 @@ impl PlayerSessionState {
             .unwrap_or(true);
         if changed {
             let _ = app.emit_to(MAIN_WINDOW_LABEL, PLAYER_SNAPSHOT_EVENT, snapshot);
+            if let Some(smtc) = app.try_state::<SmtcController>() {
+                smtc.set_playback(snapshot.paused, snapshot.position_sec, false);
+            }
         }
         changed
     }
@@ -312,21 +317,60 @@ async fn ensure_initialized<R: Runtime>(
         dll_search_paths: resolve_dll_search_paths(),
     })?;
 
-    eprintln!("[nuvio-player] initializing libmpv with config={:?}", launch_config);
+    tracing::info!(
+        graphics_profile = ?launch_config.graphics_profile,
+        hwdec_mode = ?launch_config.hwdec_mode,
+        vo = %launch_config.vo,
+        hwdec = %launch_config.hwdec,
+        "[nuvio-player] initializing libmpv"
+    );
+
     let app_for_init = app.clone();
     match run_mpv_blocking(move || app_for_init.mpv().init(mpv_config, MAIN_WINDOW_LABEL)).await {
         Ok(_) => {
-            eprintln!("[nuvio-player] libmpv initialized successfully");
+            tracing::info!("[nuvio-player] libmpv initialized successfully");
             state.set_initialized(true);
             state.set_last_error(None);
             start_snapshot_emitter(app.clone());
             Ok(())
         }
-        Err(err) => {
-            eprintln!("[nuvio-player] libmpv init failed: {} - {}", err.code, err.detail);
+        Err(first_err) => {
+            let hwdec_enabled =
+                launch_config.hwdec_mode != HwdecMode::Software && launch_config.hwdec != "no";
+            if hwdec_enabled {
+                tracing::warn!(
+                    code = %first_err.code,
+                    detail = %first_err.detail,
+                    "[nuvio-player] libmpv init failed with hwdec enabled; retrying once with vo=gpu and hwdec=no"
+                );
+                let fallback_cfg = launch_config.with_software_fallback();
+                if let Ok(fallback_mpv_cfg) = build_mpv_config(&fallback_cfg) {
+                    let app_retry = app.clone();
+                    if run_mpv_blocking(move || {
+                        app_retry.mpv().init(fallback_mpv_cfg, MAIN_WINDOW_LABEL)
+                    })
+                    .await
+                    .is_ok()
+                    {
+                        tracing::info!(
+                            "[nuvio-player] libmpv initialized via vo=gpu + hwdec=no fallback"
+                        );
+                        state.set_initialized(true);
+                        state.set_last_error(None);
+                        start_snapshot_emitter(app.clone());
+                        return Ok(());
+                    }
+                }
+            }
+
+            tracing::warn!(
+                code = %first_err.code,
+                detail = %first_err.detail,
+                "[nuvio-player] libmpv init failed"
+            );
             state.set_initialized(false);
-            state.set_last_error(Some(err.message.clone()));
-            Err(err)
+            state.set_last_error(Some(first_err.message.clone()));
+            Err(first_err)
         }
     }
 }
@@ -436,11 +480,11 @@ async fn log_playback_telemetry<R: Runtime>(app: &AppHandle<R>) {
     let total_mib = total_bytes as f64 / MIB;
     let fw_mib = fw_bytes as f64 / MIB;
     match process_memory_mib() {
-        Some((ws_mib, priv_mib)) => eprintln!(
+        Some((ws_mib, priv_mib)) => tracing::info!(
             "[nuvio-telemetry] vo={} hwdec={} res={}x{} cache_total={:.2}MiB cache_fw={:.2}MiB cache_dur={:.1}s ws={:.2}MiB private={:.2}MiB",
             vo, hwdec, width, height, total_mib, fw_mib, cache_dur, ws_mib, priv_mib
         ),
-        None => eprintln!(
+        None => tracing::info!(
             "[nuvio-telemetry] vo={} hwdec={} res={}x{} cache_total={:.2}MiB cache_fw={:.2}MiB cache_dur={:.1}s",
             vo, hwdec, width, height, total_mib, fw_mib, cache_dur
         ),
@@ -660,7 +704,7 @@ pub async fn player_command<R: Runtime>(
                         }
                     })
                     .unwrap_or_else(|_| "<invalid-url>".to_string());
-                eprintln!("[nuvio-player] LoadUrl target={sanitized_target}");
+                tracing::info!("[nuvio-player] LoadUrl target={sanitized_target}");
                 let (keepaspect, panscan) = current_aspect.mpv_properties();
                 mpv.set_property("keepaspect", &json!(keepaspect), MAIN_WINDOW_LABEL)?;
                 mpv.set_property("panscan", &json!(panscan), MAIN_WINDOW_LABEL)?;
@@ -670,7 +714,7 @@ pub async fn player_command<R: Runtime>(
                     &vec![json!(url), json!("replace")],
                     MAIN_WINDOW_LABEL,
                 ) {
-                    eprintln!("[nuvio-player] mpv loadfile failed for {sanitized_target}: {err:?}");
+                    tracing::warn!("[nuvio-player] mpv loadfile failed for {sanitized_target}: {err:?}");
                     return Err(err);
                 }
                 mpv.set_property("pause", &json!(false), MAIN_WINDOW_LABEL)?;
@@ -789,6 +833,23 @@ pub async fn destroy_player_if_initialized<R: Runtime>(
     let app_clone = app.clone();
     run_mpv_blocking(move || app_clone.mpv().destroy(MAIN_WINDOW_LABEL)).await?;
     state.set_initialized(false);
+    if let Some(smtc) = app.try_state::<SmtcController>() {
+        smtc.clear();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn player_set_media_metadata<R: Runtime>(
+    app: AppHandle<R>,
+    title: String,
+    subtitle: Option<String>,
+    cover_url: Option<String>,
+    duration_sec: Option<f64>,
+) -> Result<(), PlayerErrorPayload> {
+    if let Some(smtc) = app.try_state::<SmtcController>() {
+        smtc.set_metadata(title, subtitle, cover_url, duration_sec.unwrap_or(0.0));
+    }
     Ok(())
 }
 

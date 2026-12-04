@@ -37,5 +37,18 @@
       "resources/mpv/libmpv-wrapper.dll": "libmpv-wrapper.dll",
       "resources/mpv/libmpv-2.dll": "libmpv-2.dll"
     }
+  },
+  "plugins": {
+    "deep-link": {
+      "desktop": {
+        "schemes": ["stremio"]
+      }
+    },
+    "updater": {
+      "endpoints": [
+        "https://github.com/nuvio-app/nuvio-rs/releases/latest/download/latest.json"
+      ],
+      "pubkey": ""
+    }
   }
 }

@@ -1,20 +1,76 @@
 <#
 .SYNOPSIS
-Downloads and verifies Windows ARM64 (0xAA64) libmpv-wrapper.dll and libmpv-2.dll
+Downloads and verifies Windows ARM64 (0xAA64) or x64 (0x8664) libmpv-wrapper.dll and libmpv-2.dll
 for Nuvio Desktop packaging and local development.
+
+.PARAMETER Arch
+Target Windows architecture: "arm64" (default on ARM64 hosts) or "x64".
+
+.PARAMETER WrapperTag
+Pinned GitHub release tag for nini22P/libmpv-wrapper (ignored when -Latest is specified).
+
+.PARAMETER MpvTag
+Pinned GitHub release tag for shinchiro/mpv-winbuild-cmake (ignored when -Latest is specified).
+
+.PARAMETER Latest
+Query the latest releases instead of the pinned tags.
+
+.PARAMETER WrapperSha256
+Optional expected SHA-256 checksum for the libmpv-wrapper archive.
+
+.PARAMETER MpvSha256
+Optional expected SHA-256 checksum for the mpv archive.
 
 .PARAMETER CopyToDebug
 When specified, also copies both verified DLLs into target\debug\ for `cargo run` / `tauri dev`.
 #>
 [CmdletBinding()]
 param(
+    [ValidateSet("arm64", "x64")]
+    [string]$Arch = $(if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") { "arm64" } else { "x64" }),
+    [string]$WrapperTag = "v0.1.1",
+    [string]$MpvTag = "20261204",
+    [switch]$Latest,
+    [string]$WrapperSha256 = "",
+    [string]$MpvSha256 = "",
     [switch]$CopyToDebug
 )
 
 $ErrorActionPreference = "Stop"
+$ProgressPreference = "SilentlyContinue"
 
-function Test-Arm64PeBinary {
-    param([Parameter(Mandatory = $true)][string]$Path)
+$PinnedChecksums = @{
+    "v0.1.1:arm64:wrapper"  = "3e8e504dddaadf4464589bafae74175d21ea401adb60ca2e516bb6003e6aa19d"
+    "v0.1.1:x64:wrapper"    = "d2ff8b2edcd34d2968e544adaa915e5e5c48eb1a0995945005269c2af119a492"
+    "20261204:arm64:mpv"    = "fea8871269b75bb800f195173c20c1058d123719ed09e9e3634596c2835a9715"
+    "20261204:x64:mpv"      = "eab23d8f7ccdc68e09c12372338a23fee8e279e6f74ddccc5b449cf2919ad201"
+}
+
+function Get-ArchSpec {
+    param([Parameter(Mandatory = $true)][string]$TargetArch)
+
+    if ($TargetArch -eq "arm64") {
+        return @{
+            Arch            = "arm64"
+            ExpectedMachine = [uint16]0xAA64
+            WrapperRegex    = "windows.*aarch64.*\.zip$"
+            MpvRegex        = "^mpv-dev-aarch64-.*\.7z$"
+        }
+    }
+
+    return @{
+        Arch            = "x64"
+        ExpectedMachine = [uint16]0x8664
+        WrapperRegex    = "windows.*x86_64.*\.zip$"
+        MpvRegex        = "^mpv-dev-x86_64-(?!v3).*\.7z$"
+    }
+}
+
+function Test-PeBinaryArchitecture {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][uint16]$ExpectedMachine
+    )
 
     if (-not (Test-Path -LiteralPath $Path)) {
         throw "DLL not found for PE verification: $Path"
@@ -35,8 +91,8 @@ function Test-Arm64PeBinary {
             throw "Invalid PE signature in $Path"
         }
         $machine = $br.ReadUInt16()
-        if ($machine -ne 0xAA64) {
-            throw "Expected Windows ARM64 PE machine 0xAA64 in $Path, got 0x$($machine.ToString('X4'))"
+        if ($machine -ne $ExpectedMachine) {
+            throw "Expected PE machine 0x$($ExpectedMachine.ToString('X4')) in $Path, got 0x$($machine.ToString('X4'))"
         }
         return $machine
     } finally {
@@ -44,6 +100,27 @@ function Test-Arm64PeBinary {
     }
 }
 
+function Assert-Sha256Match {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [string]$ExpectedSha256
+    )
+
+    if ([string]::IsNullOrWhiteSpace($ExpectedSha256)) {
+        return
+    }
+    $cleanExpected = $ExpectedSha256.Trim().ToLowerInvariant()
+    if ($cleanExpected.StartsWith("sha256:")) {
+        $cleanExpected = $cleanExpected.Substring(7)
+    }
+    $actual = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($actual -ne $cleanExpected) {
+        throw "SHA-256 mismatch for ${Path}: expected $cleanExpected, got $actual"
+    }
+    Write-Host "Verified SHA-256 ($cleanExpected): $(Split-Path -Leaf $Path)"
+}
+
+$Spec = Get-ArchSpec -TargetArch $Arch
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 $ResourcesMpvDir = Join-Path $RepoRoot "apps\nuvio-tauri\src-tauri\resources\mpv"
 $DebugDir = Join-Path $RepoRoot "target\debug"
@@ -58,17 +135,31 @@ $Headers = @{
 }
 
 try {
-    Write-Host "Querying latest nini22P/libmpv-wrapper release..."
-    $wrapperRelease = Invoke-RestMethod -Uri "https://api.github.com/repos/nini22P/libmpv-wrapper/releases/latest" -Headers $Headers
-    $wrapperAsset = $wrapperRelease.assets | Where-Object { $_.name -match "windows.*aarch64.*\.zip$" } | Select-Object -First 1
+    $wrapperApiUrl = if ($Latest) {
+        "https://api.github.com/repos/nini22P/libmpv-wrapper/releases/latest"
+    } else {
+        "https://api.github.com/repos/nini22P/libmpv-wrapper/releases/tags/$WrapperTag"
+    }
+    Write-Host "Fetching nini22P/libmpv-wrapper ($($Spec.Arch)) from $wrapperApiUrl..."
+    $wrapperRelease = Invoke-RestMethod -Uri $wrapperApiUrl -Headers $Headers
+    $wrapperAsset = $wrapperRelease.assets | Where-Object { $_.name -match $Spec.WrapperRegex } | Select-Object -First 1
     if (-not $wrapperAsset) {
-        throw "Could not find windows-aarch64 zip asset in nini22P/libmpv-wrapper latest release"
+        throw "Could not find wrapper zip matching '$($Spec.WrapperRegex)' in release $($wrapperRelease.tag_name)"
+    }
+
+    $expectedWrapperHash = $WrapperSha256
+    if ([string]::IsNullOrWhiteSpace($expectedWrapperHash) -and -not $Latest) {
+        $expectedWrapperHash = $PinnedChecksums["$($WrapperTag):$($Spec.Arch):wrapper"]
+    }
+    if ([string]::IsNullOrWhiteSpace($expectedWrapperHash) -and $wrapperAsset.digest) {
+        $expectedWrapperHash = $wrapperAsset.digest
     }
 
     $wrapperZip = Join-Path $TempDir $wrapperAsset.name
     $wrapperExtractDir = Join-Path $TempDir "wrapper"
     Write-Host "Downloading $($wrapperAsset.name)..."
     Invoke-WebRequest -Uri $wrapperAsset.browser_download_url -OutFile $wrapperZip -Headers $Headers
+    Assert-Sha256Match -Path $wrapperZip -ExpectedSha256 $expectedWrapperHash
     Expand-Archive -Path $wrapperZip -DestinationPath $wrapperExtractDir -Force
 
     $wrapperDll = Get-ChildItem -Path $wrapperExtractDir -Recurse -Filter "libmpv-wrapper.dll" | Select-Object -First 1
@@ -76,11 +167,24 @@ try {
         throw "libmpv-wrapper.dll not found inside $($wrapperAsset.name)"
     }
 
-    Write-Host "Querying latest shinchiro/mpv-winbuild-cmake release..."
-    $mpvRelease = Invoke-RestMethod -Uri "https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/releases/latest" -Headers $Headers
-    $mpvAsset = $mpvRelease.assets | Where-Object { $_.name -match "^mpv-dev-aarch64-.*\.7z$" } | Select-Object -First 1
+    $mpvApiUrl = if ($Latest) {
+        "https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/releases/latest"
+    } else {
+        "https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/releases/tags/$MpvTag"
+    }
+    Write-Host "Fetching shinchiro/mpv-winbuild-cmake ($($Spec.Arch)) from $mpvApiUrl..."
+    $mpvRelease = Invoke-RestMethod -Uri $mpvApiUrl -Headers $Headers
+    $mpvAsset = $mpvRelease.assets | Where-Object { $_.name -match $Spec.MpvRegex } | Select-Object -First 1
     if (-not $mpvAsset) {
-        throw "Could not find mpv-dev-aarch64-*.7z asset in shinchiro/mpv-winbuild-cmake latest release"
+        throw "Could not find mpv archive matching '$($Spec.MpvRegex)' in release $($mpvRelease.tag_name)"
+    }
+
+    $expectedMpvHash = $MpvSha256
+    if ([string]::IsNullOrWhiteSpace($expectedMpvHash) -and -not $Latest) {
+        $expectedMpvHash = $PinnedChecksums["$($MpvTag):$($Spec.Arch):mpv"]
+    }
+    if ([string]::IsNullOrWhiteSpace($expectedMpvHash) -and $mpvAsset.digest) {
+        $expectedMpvHash = $mpvAsset.digest
     }
 
     $mpvArchive = Join-Path $TempDir $mpvAsset.name
@@ -88,6 +192,7 @@ try {
     New-Item -ItemType Directory -Force -Path $mpvExtractDir | Out-Null
     Write-Host "Downloading $($mpvAsset.name)..."
     Invoke-WebRequest -Uri $mpvAsset.browser_download_url -OutFile $mpvArchive -Headers $Headers
+    Assert-Sha256Match -Path $mpvArchive -ExpectedSha256 $expectedMpvHash
 
     $sevenZip = Get-Command 7z -ErrorAction SilentlyContinue
     if ($sevenZip) {
@@ -117,11 +222,11 @@ try {
     Copy-Item -LiteralPath $wrapperDll.FullName -Destination $destWrapper -Force
     Copy-Item -LiteralPath $mpvDll.FullName -Destination $destMpv -Force
 
-    $wrapperMachine = Test-Arm64PeBinary -Path $destWrapper
-    $mpvMachine = Test-Arm64PeBinary -Path $destMpv
+    $wrapperMachine = Test-PeBinaryArchitecture -Path $destWrapper -ExpectedMachine $Spec.ExpectedMachine
+    $mpvMachine = Test-PeBinaryArchitecture -Path $destMpv -ExpectedMachine $Spec.ExpectedMachine
 
-    Write-Host ("Verified ARM64 PE (0x{0:X4}): {1}" -f $wrapperMachine, $destWrapper)
-    Write-Host ("Verified ARM64 PE (0x{0:X4}): {1}" -f $mpvMachine, $destMpv)
+    Write-Host ("Verified $($Spec.Arch.ToUpperInvariant()) PE (0x{0:X4}): {1}" -f $wrapperMachine, $destWrapper)
+    Write-Host ("Verified $($Spec.Arch.ToUpperInvariant()) PE (0x{0:X4}): {1}" -f $mpvMachine, $destMpv)
 
     if ($CopyToDebug) {
         New-Item -ItemType Directory -Force -Path $DebugDir | Out-Null

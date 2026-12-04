@@ -20,11 +20,29 @@ use nuvio_storage::{
     WatchProgressRepository, PRIMARY_PROFILE_INDEX,
 };
 use serde::{Deserialize, Serialize};
-use tauri::State;
+use tauri::{AppHandle, Manager, Runtime, State};
 use tokio::sync::{Mutex, RwLock};
 use tokio::task::JoinSet;
+use tracing_appender::non_blocking::WorkerGuard;
+
+use crate::logging::{open_directory, DiagnosticsSummary};
+use crate::updater::{check_github_release_update, UpdateCheckResult};
 
 pub const DEFAULT_CINEMETA_URL: &str = "https://v3-cinemeta.strem.io/manifest.json";
+
+/// Extracts and normalizes a `stremio://` deep-link addon manifest URL.
+pub fn normalize_deep_link_addon_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let rest = lower.strip_prefix("stremio://")?;
+    let host_part = rest.split(['/', '?', '#']).next().unwrap_or("").trim();
+    if host_part.is_empty() {
+        return None;
+    }
+    normalize_manifest_url(trimmed)
+        .ok()
+        .map(|u| u.to_string())
+}
 
 struct P2pRuntime {
     engine: Arc<TorrentEngine>,
@@ -40,15 +58,20 @@ pub struct AppState {
     pub db: StorageDatabase,
     pub manifest_cache: RwLock<HashMap<String, Manifest>>,
     pub bootstrap_lock: Mutex<()>,
+    pub pending_deep_links: Mutex<Vec<String>>,
+    log_dir: PathBuf,
+    _log_guard: Option<WorkerGuard>,
     torrent_cache_dir: PathBuf,
     p2p_runtime: Arc<Mutex<Option<P2pRuntime>>>,
 }
 
 impl AppState {
-    /// Opens SQLite at `db_path` (running migrations) and configures lazy P2P cache directory.
+    /// Opens SQLite at `db_path` (running migrations) and configures P2P cache and log directory.
     pub async fn initialize(
         db_path: impl AsRef<Path>,
         torrent_cache_dir: impl AsRef<Path>,
+        log_dir: impl AsRef<Path>,
+        log_guard: Option<WorkerGuard>,
     ) -> Result<Self, String> {
         let db = StorageDatabase::open(db_path)
             .await
@@ -62,9 +85,19 @@ impl AppState {
             db,
             manifest_cache: RwLock::new(HashMap::new()),
             bootstrap_lock: Mutex::new(()),
+            pending_deep_links: Mutex::new(Vec::new()),
+            log_dir: log_dir.as_ref().to_path_buf(),
+            _log_guard: log_guard,
             torrent_cache_dir: torrent_cache_dir.as_ref().to_path_buf(),
             p2p_runtime: Arc::new(Mutex::new(None)),
         })
+    }
+
+    pub async fn push_deep_link(&self, url: String) {
+        let mut pending = self.pending_deep_links.lock().await;
+        if !pending.contains(&url) {
+            pending.push(url);
+        }
     }
 
     /// Warms up `TorrentEngine` and DHT bootstrap in a background Tokio task without blocking UI launch.
@@ -74,9 +107,9 @@ impl AppState {
         tauri::async_runtime::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
             if let Err(err) = init_or_get_p2p_runtime(&runtime, &cache_dir).await {
-                eprintln!("[nuvio-tauri] background P2P DHT warmup failed: {err}");
+                tracing::warn!("[nuvio-tauri] background P2P DHT warmup failed: {err}");
             } else {
-                eprintln!("[nuvio-tauri] background P2P DHT warmup complete");
+                tracing::info!("[nuvio-tauri] background P2P DHT warmup complete");
             }
         });
     }
@@ -1125,9 +1158,83 @@ pub async fn trakt_scrobble(
     Ok(outcome.sent)
 }
 
+#[tauri::command]
+pub async fn deep_link_take_pending(state: State<'_, AppState>) -> Result<Vec<String>, String> {
+    let mut guard = state.pending_deep_links.lock().await;
+    Ok(std::mem::take(&mut *guard))
+}
+
+#[tauri::command]
+pub async fn diagnostics_summary(state: State<'_, AppState>) -> Result<DiagnosticsSummary, String> {
+    let active_idx = state.active_profile_index().await?;
+    let settings = SettingsRepository::new(state.db.clone())
+        .get_typed_player_settings(active_idx)
+        .await
+        .map_err(|e| e.to_string())?;
+    let cache_size_bytes = {
+        let guard = state.p2p_runtime.lock().await;
+        if let Some(ref rt) = *guard {
+            rt.engine.cache_size_bytes().await.unwrap_or(0)
+        } else {
+            0
+        }
+    };
+
+    Ok(DiagnosticsSummary {
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
+        target_arch: std::env::consts::ARCH.to_string(),
+        target_os: std::env::consts::OS.to_string(),
+        graphics_profile: settings.graphics_profile,
+        hwdec_mode: settings.hwdec_mode,
+        log_dir: state.log_dir.to_string_lossy().into_owned(),
+        cache_dir: state.torrent_cache_dir.to_string_lossy().into_owned(),
+        cache_size_bytes,
+    })
+}
+
+#[tauri::command]
+pub async fn diagnostics_open_logs_folder(state: State<'_, AppState>) -> Result<(), String> {
+    open_directory(&state.log_dir)
+}
+
+#[tauri::command]
+pub async fn app_check_update<R: Runtime>(app: AppHandle<R>) -> Result<UpdateCheckResult, String> {
+    let current_version = app.package_info().version.to_string();
+    let updater_has_pubkey = app
+        .config()
+        .plugins
+        .0
+        .get("updater")
+        .and_then(|v| v.get("pubkey"))
+        .and_then(|v| v.as_str())
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+
+    if updater_has_pubkey {
+        use tauri_plugin_updater::UpdaterExt;
+        if let Ok(updater) = app.updater() {
+            if let Ok(Some(update)) = updater.check().await {
+                return Ok(UpdateCheckResult {
+                    current_version,
+                    latest_version: update.version,
+                    update_available: true,
+                    release_url: update.download_url.to_string(),
+                    download_url: Some(update.download_url.to_string()),
+                    asset_name: None,
+                    notes: update.body,
+                    source: "tauri_updater".to_string(),
+                });
+            }
+        }
+    }
+
+    let _ = app.state::<AppState>();
+    check_github_release_update(&current_version, std::env::consts::ARCH).await
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{AddonWithManifest, DEFAULT_CINEMETA_URL};
+    use super::{normalize_deep_link_addon_url, AddonWithManifest, DEFAULT_CINEMETA_URL};
     use nuvio_core::Manifest;
     use nuvio_storage::InstalledAddon;
     use serde_json::json;
@@ -1192,5 +1299,23 @@ mod tests {
         assert_eq!(home_catalogs[0]["isHomeCatalog"], true);
         assert_eq!(home_catalogs[1]["catalogId"], "curated");
         assert_eq!(home_catalogs[1]["mediaType"], "series");
+    }
+
+    #[test]
+    fn normalizes_stremio_deep_link_addon_urls_and_rejects_others() {
+        assert_eq!(
+            normalize_deep_link_addon_url("stremio://v3-cinemeta.strem.io"),
+            Some("https://v3-cinemeta.strem.io/manifest.json".to_string())
+        );
+        assert_eq!(
+            normalize_deep_link_addon_url("  STREMIO://torrentio.strem.fun/lite/manifest.json  "),
+            Some("https://torrentio.strem.fun/lite/manifest.json".to_string())
+        );
+        assert_eq!(
+            normalize_deep_link_addon_url("https://v3-cinemeta.strem.io/manifest.json"),
+            None
+        );
+        assert_eq!(normalize_deep_link_addon_url("javascript:alert(1)"), None);
+        assert_eq!(normalize_deep_link_addon_url("stremio://"), None);
     }
 }

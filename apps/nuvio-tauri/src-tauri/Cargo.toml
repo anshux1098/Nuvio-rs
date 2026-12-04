@@ -16,10 +16,19 @@ nuvio-core = { path = "../../../crates/nuvio-core" }
 nuvio-engine = { path = "../../../crates/nuvio-engine" }
 nuvio-player = { path = "../../../crates/nuvio-player" }
 nuvio-storage = { path = "../../../crates/nuvio-storage" }
+raw-window-handle = "0.6"
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+souvlaki = { version = "0.8", default-features = false }
 tauri = { version = "2", features = [] }
+tauri-plugin-deep-link = "2"
 tauri-plugin-libmpv = "0.3"
+tauri-plugin-single-instance = { version = "2", features = ["deep-link"] }
+tauri-plugin-updater = { version = "2", default-features = false, features = ["native-tls", "zip"] }
 tokio.workspace = true
 tokio-util = "0.7"
+tracing.workspace = true
+tracing-appender = "0.2"
+tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
 url.workspace = true

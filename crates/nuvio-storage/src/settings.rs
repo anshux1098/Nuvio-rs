@@ -2,7 +2,9 @@
 
 use std::collections::BTreeMap;
 
-use nuvio_player::{clamp_subtitle_delay, AspectMode, SubtitleStyle};
+use nuvio_player::{
+    clamp_subtitle_delay, AspectMode, GraphicsProfile, HwdecMode, SubtitleStyle,
+};
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -232,7 +234,7 @@ fn unprotect_trakt_account(account: &TraktAccountState) -> StorageResult<(TraktA
     ))
 }
 
-/// Typed per-profile playback, subtitle, auto-skip, catalog visibility, and P2P settings.
+/// Typed per-profile playback, subtitle, auto-skip, catalog visibility, GPU, and P2P settings.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PlayerSettings {
@@ -245,6 +247,8 @@ pub struct PlayerSettings {
     pub p2p_enabled: bool,
     pub hidden_home_catalogs: Vec<String>,
     pub custom_home_catalog_order: Vec<String>,
+    pub graphics_profile: GraphicsProfile,
+    pub hwdec_mode: HwdecMode,
 }
 
 impl Default for PlayerSettings {
@@ -259,6 +263,8 @@ impl Default for PlayerSettings {
             p2p_enabled: true,
             hidden_home_catalogs: Vec::new(),
             custom_home_catalog_order: Vec::new(),
+            graphics_profile: GraphicsProfile::LowMemory,
+            hwdec_mode: HwdecMode::AutoSafe,
         }
     }
 }
@@ -683,7 +689,7 @@ impl SettingsRepository {
             .await
     }
 
-    async fn save_namespaced_json<T>(
+    pub(crate) async fn save_namespaced_json<T>(
         &self,
         profile_index: i32,
         namespace: &'static str,

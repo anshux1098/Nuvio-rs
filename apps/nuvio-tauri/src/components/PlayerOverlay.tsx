@@ -473,8 +473,21 @@ export function PlayerOverlay({
 
     (async () => {
       try {
-        await invoke<PlayerInitStatus>("player_init", { config: null });
+        await invoke<PlayerInitStatus>("player_init", {
+          config: {
+            graphics_profile: settings.graphics_profile,
+            hwdec_mode: settings.hwdec_mode,
+            low_memory_mode: settings.graphics_profile !== "high_quality",
+            hwdec: settings.hwdec_mode === "software" ? "no" : "auto-safe",
+          },
+        });
         if (!mounted) return;
+        void invoke("player_set_media_metadata", {
+          title: targetTitle,
+          subtitle: targetEpisodeTitle ?? target.subtitle ?? null,
+          coverUrl: targetPoster ?? targetBackdrop ?? null,
+          durationSec: null,
+        }).catch(() => {});
         if (targetUrl) {
           await sendCommand({ type: "load_url", url: targetUrl });
         }
@@ -522,11 +535,37 @@ export function PlayerOverlay({
     };
   }, [
     sendCommand,
+    settings.graphics_profile,
+    settings.hwdec_mode,
+    target.subtitle,
+    targetBackdrop,
     targetContentId,
     targetContentType,
+    targetEpisodeTitle,
     targetP2pSessionId,
+    targetPoster,
+    targetTitle,
     targetUrl,
     targetVideoId,
+  ]);
+
+  // Update SMTC duration metadata once duration resolves
+  useEffect(() => {
+    if (!hasDuration) return;
+    void invoke("player_set_media_metadata", {
+      title: targetTitle,
+      subtitle: targetEpisodeTitle ?? target.subtitle ?? null,
+      coverUrl: targetPoster ?? targetBackdrop ?? null,
+      durationSec: snapshot.duration_sec,
+    }).catch(() => {});
+  }, [
+    hasDuration,
+    snapshot.duration_sec,
+    target.subtitle,
+    targetBackdrop,
+    targetEpisodeTitle,
+    targetPoster,
+    targetTitle,
   ]);
 
   // Fetch IntroDB skip segments independently so setting hydration never restarts player_init
@@ -982,6 +1021,41 @@ export function PlayerOverlay({
     }, 1000);
     return () => window.clearTimeout(timer);
   }, [handlePlayNextEpisode, nextEpCountdown, nextEpStarting, shouldPromptNextEpisode]);
+
+  // Listen for Windows SMTC Next / Stop hardware controls
+  useEffect(() => {
+    let active = true;
+    let unlistenNext: (() => void) | undefined;
+    let unlistenStop: (() => void) | undefined;
+
+    listen("player://media-next", () => {
+      if (active) {
+        void handlePlayNextEpisode();
+      }
+    })
+      .then((fn) => {
+        if (!active) fn();
+        else unlistenNext = fn;
+      })
+      .catch(() => {});
+
+    listen("player://media-stop", () => {
+      if (active) {
+        void handleClose();
+      }
+    })
+      .then((fn) => {
+        if (!active) fn();
+        else unlistenStop = fn;
+      })
+      .catch(() => {});
+
+    return () => {
+      active = false;
+      unlistenNext?.();
+      unlistenStop?.();
+    };
+  }, [handleClose, handlePlayNextEpisode]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {

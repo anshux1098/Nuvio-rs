@@ -5,7 +5,7 @@ use crate::{
     TrackPreference, TrackPreferencePayload, TraktAccountState, UpsertWatchProgress,
     WatchProgressRepository,
 };
-use nuvio_player::{AspectMode, AssOverrideMode, SubtitleStyle};
+use nuvio_player::{AspectMode, AssOverrideMode, GraphicsProfile, HwdecMode, SubtitleStyle};
 
 #[tokio::test]
 async fn seeds_primary_profile_and_enforces_max_six_profiles() {
@@ -388,12 +388,27 @@ async fn typed_player_settings_track_pref_and_trakt_roundtrip_in_memory() {
         p2p_enabled: false,
         hidden_home_catalogs: vec!["com.linvo.cinemeta:movie:year".into()],
         custom_home_catalog_order: vec!["com.linvo.cinemeta:movie:top".into()],
+        graphics_profile: GraphicsProfile::Balanced,
+        hwdec_mode: HwdecMode::Software,
     };
     repo.save_typed_player_settings(1, &typed_settings)
         .await
         .unwrap();
     let loaded_settings = repo.get_typed_player_settings(1).await.unwrap();
     assert_eq!(loaded_settings, typed_settings);
+
+    // Verify legacy JSON without Phase 6D GPU fields migrates seamlessly to defaults.
+    repo.save_namespaced_json(
+        1,
+        "player_settings_typed",
+        &serde_json::json!({ "skip_intro_enabled": false }),
+    )
+    .await
+    .unwrap();
+    let default_migrated = repo.get_typed_player_settings(1).await.unwrap();
+    assert!(!default_migrated.skip_intro_enabled);
+    assert_eq!(default_migrated.graphics_profile, GraphicsProfile::LowMemory);
+    assert_eq!(default_migrated.hwdec_mode, HwdecMode::AutoSafe);
 
     let track_pref = TrackPreference {
         content_id: "tt0944947:1:1".into(),
