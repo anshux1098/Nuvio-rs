@@ -10,7 +10,8 @@ permissions:
   contents: write
 
 jobs:
-  build-windows:
+  build:
+    name: Build Windows (${{ matrix.arch }})
     strategy:
       fail-fast: false
       matrix:
@@ -18,9 +19,11 @@ jobs:
           - arch: x64
             target: x86_64-pc-windows-msvc
             runner: windows-latest
+            expected_pe: "0x8664"
           - arch: arm64
             target: aarch64-pc-windows-msvc
-            runner: windows-11-arm
+            runner: windows-11-vs2026-arm
+            expected_pe: "0xAA64"
 
     runs-on: ${{ matrix.runner }}
 
@@ -28,10 +31,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Node.js
+      - name: Setup Node.js 22
         uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "22"
           cache: "npm"
           cache-dependency-path: apps/nuvio-tauri/package-lock.json
 
@@ -44,39 +47,109 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
 
-      - name: Verify zero ring / aws-lc-sys dependencies
-        shell: pwsh
-        run: |
-          $ringOut = cargo tree --target ${{ matrix.target }} -i ring 2>&1
-          if ($LASTEXITCODE -eq 0 -and ($ringOut | Select-String -Pattern "ring v")) {
-            throw "Forbidden dependency 'ring' detected:`n$ringOut"
-          }
-          $awsOut = cargo tree --target ${{ matrix.target }} -i aws-lc-sys 2>&1
-          if ($LASTEXITCODE -eq 0 -and ($awsOut | Select-String -Pattern "aws-lc-sys v")) {
-            throw "Forbidden dependency 'aws-lc-sys' detected:`n$awsOut"
-          }
-          Write-Host "Verified zero ring / aws-lc-sys dependencies for ${{ matrix.target }}."
-
-      - name: Fetch libmpv runtime DLLs (${{ matrix.arch }})
+      - name: Fetch and verify libmpv runtime DLLs (${{ matrix.arch }})
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: .\scripts\fetch-mpv.ps1 -Arch ${{ matrix.arch }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          powershell -ExecutionPolicy Bypass -File .\scripts\fetch-mpv.ps1 -Arch ${{ matrix.arch }}
+          if ($LASTEXITCODE -ne 0) {
+            throw "fetch-mpv.ps1 failed with exit code $LASTEXITCODE"
+          }
+
+          $expected = [uint16]${{ matrix.expected_pe }}
+          foreach ($dll in @("libmpv-wrapper.dll", "libmpv-2.dll")) {
+            $dllPath = Join-Path "apps\nuvio-tauri\src-tauri\resources\mpv" $dll
+            if (-not (Test-Path -LiteralPath $dllPath)) {
+              throw "Missing runtime DLL: $dllPath"
+            }
+            $fs = [System.IO.File]::OpenRead((Resolve-Path -LiteralPath $dllPath).Path)
+            try {
+              $br = New-Object System.IO.BinaryReader($fs)
+              if ($br.ReadUInt16() -ne 0x5A4D) {
+                throw "Invalid DOS header in $dllPath"
+              }
+              $fs.Seek(0x3C, [System.IO.SeekOrigin]::Begin) | Out-Null
+              $peOffset = $br.ReadInt32()
+              $fs.Seek($peOffset, [System.IO.SeekOrigin]::Begin) | Out-Null
+              if ($br.ReadUInt32() -ne 0x00004550) {
+                throw "Invalid PE signature in $dllPath"
+              }
+              $machine = $br.ReadUInt16()
+              if ($machine -ne $expected) {
+                throw ("PE architecture mismatch for {0}: expected 0x{1:X4}, got 0x{2:X4}" -f $dllPath, $expected, $machine)
+              }
+              Write-Host ("Confirmed PE 0x{0:X4}: {1}" -f $machine, $dllPath)
+            } finally {
+              $fs.Dispose()
+            }
+          }
+
+      - name: Verify zero ring / aws-lc-sys dependencies (${{ matrix.target }})
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Continue"
+          foreach ($forbidden in @("ring", "aws-lc-sys")) {
+            $treeOut = & cargo tree --target ${{ matrix.target }} -i $forbidden 2>&1 | Out-String
+            if ($LASTEXITCODE -eq 0 -and ($treeOut -match "$forbidden v")) {
+              throw "Forbidden dependency '$forbidden' detected for ${{ matrix.target }}:`n$treeOut"
+            }
+            Write-Host "Verified zero '$forbidden' dependencies for ${{ matrix.target }}."
+          }
 
       - name: Install frontend dependencies
         run: npm --prefix apps/nuvio-tauri ci
 
       - name: Build NSIS installer (${{ matrix.target }})
-        run: npm --prefix apps/nuvio-tauri run tauri build -- --bundles nsis --target ${{ matrix.target }}
+        run: npm --prefix apps/nuvio-tauri run tauri build -- --target ${{ matrix.target }} --bundles nsis
+
+      - name: Verify generated NSIS installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $bundleDir = "target/${{ matrix.target }}/release/bundle/nsis"
+          $installers = @(Get-ChildItem -Path $bundleDir -Filter "Nuvio_*_${{ matrix.arch }}-setup.exe" -ErrorAction Stop)
+          if ($installers.Count -eq 0) {
+            throw "Expected Nuvio_*_${{ matrix.arch }}-setup.exe in $bundleDir, found none."
+          }
+          foreach ($exe in $installers) {
+            Write-Host ("Verified installer: {0} ({1:N0} bytes)" -f $exe.FullName, $exe.Length)
+          }
 
       - name: Upload installer artifact
         uses: actions/upload-artifact@v4
         with:
           name: nuvio-windows-${{ matrix.arch }}-nsis
-          path: apps/nuvio-tauri/src-tauri/target/${{ matrix.target }}/release/bundle/nsis/*.exe
+          path: target/${{ matrix.target }}/release/bundle/nsis/Nuvio_*_${{ matrix.arch }}-setup.exe
+          if-no-files-found: error
 
-      - name: Publish NSIS installer to GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download x64 & arm64 NSIS installers
+        uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-artifacts
+          ls -lh Nuvio_*_x64-setup.exe Nuvio_*_arm64-setup.exe
+          sha256sum Nuvio_*-setup.exe > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          files: apps/nuvio-tauri/src-tauri/target/${{ matrix.target }}/release/bundle/nsis/*.exe
+          generate_release_notes: true
+          files: |
+            release-artifacts/Nuvio_*-setup.exe
+            release-artifacts/SHA256SUMS.txt

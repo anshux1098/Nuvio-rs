@@ -129,9 +129,16 @@ $TempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("nuvio-fetch-mpv-" + [Gu
 New-Item -ItemType Directory -Force -Path $ResourcesMpvDir | Out-Null
 New-Item -ItemType Directory -Force -Path $TempDir | Out-Null
 
-$Headers = @{
+$ApiHeaders = @{
     "User-Agent" = "nuvio-rs-fetch-mpv"
     "Accept"     = "application/vnd.github+json"
+}
+$GitHubToken = if (-not [string]::IsNullOrWhiteSpace($env:GH_TOKEN)) { $env:GH_TOKEN } else { $env:GITHUB_TOKEN }
+if (-not [string]::IsNullOrWhiteSpace($GitHubToken)) {
+    $ApiHeaders["Authorization"] = "Bearer $GitHubToken"
+}
+$DownloadHeaders = @{
+    "User-Agent" = "nuvio-rs-fetch-mpv"
 }
 
 try {
@@ -141,7 +148,7 @@ try {
         "https://api.github.com/repos/nini22P/libmpv-wrapper/releases/tags/$WrapperTag"
     }
     Write-Host "Fetching nini22P/libmpv-wrapper ($($Spec.Arch)) from $wrapperApiUrl..."
-    $wrapperRelease = Invoke-RestMethod -Uri $wrapperApiUrl -Headers $Headers
+    $wrapperRelease = Invoke-RestMethod -Uri $wrapperApiUrl -Headers $ApiHeaders
     $wrapperAsset = $wrapperRelease.assets | Where-Object { $_.name -match $Spec.WrapperRegex } | Select-Object -First 1
     if (-not $wrapperAsset) {
         throw "Could not find wrapper zip matching '$($Spec.WrapperRegex)' in release $($wrapperRelease.tag_name)"
@@ -158,7 +165,7 @@ try {
     $wrapperZip = Join-Path $TempDir $wrapperAsset.name
     $wrapperExtractDir = Join-Path $TempDir "wrapper"
     Write-Host "Downloading $($wrapperAsset.name)..."
-    Invoke-WebRequest -Uri $wrapperAsset.browser_download_url -OutFile $wrapperZip -Headers $Headers
+    Invoke-WebRequest -Uri $wrapperAsset.browser_download_url -OutFile $wrapperZip -Headers $DownloadHeaders
     Assert-Sha256Match -Path $wrapperZip -ExpectedSha256 $expectedWrapperHash
     Expand-Archive -Path $wrapperZip -DestinationPath $wrapperExtractDir -Force
 
@@ -173,7 +180,7 @@ try {
         "https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/releases/tags/$MpvTag"
     }
     Write-Host "Fetching shinchiro/mpv-winbuild-cmake ($($Spec.Arch)) from $mpvApiUrl..."
-    $mpvRelease = Invoke-RestMethod -Uri $mpvApiUrl -Headers $Headers
+    $mpvRelease = Invoke-RestMethod -Uri $mpvApiUrl -Headers $ApiHeaders
     $mpvAsset = $mpvRelease.assets | Where-Object { $_.name -match $Spec.MpvRegex } | Select-Object -First 1
     if (-not $mpvAsset) {
         throw "Could not find mpv archive matching '$($Spec.MpvRegex)' in release $($mpvRelease.tag_name)"
@@ -191,7 +198,7 @@ try {
     $mpvExtractDir = Join-Path $TempDir "mpv"
     New-Item -ItemType Directory -Force -Path $mpvExtractDir | Out-Null
     Write-Host "Downloading $($mpvAsset.name)..."
-    Invoke-WebRequest -Uri $mpvAsset.browser_download_url -OutFile $mpvArchive -Headers $Headers
+    Invoke-WebRequest -Uri $mpvAsset.browser_download_url -OutFile $mpvArchive -Headers $DownloadHeaders
     Assert-Sha256Match -Path $mpvArchive -ExpectedSha256 $expectedMpvHash
 
     $sevenZip = Get-Command 7z -ErrorAction SilentlyContinue
