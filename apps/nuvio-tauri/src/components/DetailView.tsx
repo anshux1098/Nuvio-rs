@@ -17,6 +17,7 @@ import type {
 } from "../types/stremio";
 import { useParallaxTilt } from "../hooks/useParallaxTilt";
 import { useSpatialNav } from "../hooks/useSpatialNav";
+import { buildOrderedEpisodesQueue, resolveEpisodeIdentity } from "../utils/episodes";
 import { optimizeImageUrl } from "../utils/imageUrl";
 
 interface EpisodeCardProps {
@@ -346,39 +347,37 @@ export function DetailView({
     };
   }, [activeVideoId, meta, selectedEpisode]);
 
-  const seasons = useMemo(() => {
-    if (!meta) return [];
-    const distinct = Array.from(new Set(meta.videos.map((v) => v.season ?? 0)));
-    return distinct.sort((a, b) => (a === 0 ? 1 : b === 0 ? -1 : a - b));
+  const episodesBySeason = useMemo(() => {
+    const grouped = new Map<number, VideoItem[]>();
+    if (!meta) return grouped;
+    for (const v of meta.videos) {
+      const seasonNum = v.season ?? 0;
+      let list = grouped.get(seasonNum);
+      if (!list) {
+        list = [];
+        grouped.set(seasonNum, list);
+      }
+      list.push(v);
+    }
+    for (const list of grouped.values()) {
+      list.sort((a, b) => (a.episode ?? 0) - (b.episode ?? 0));
+    }
+    return grouped;
   }, [meta]);
 
+  const seasons = useMemo(() => {
+    return Array.from(episodesBySeason.keys()).sort((a, b) =>
+      a === 0 ? 1 : b === 0 ? -1 : a - b
+    );
+  }, [episodesBySeason]);
+
   const episodesForSeason = useMemo(() => {
-    if (!meta) return [];
-    return meta.videos
-      .filter((v) => (v.season ?? 0) === selectedSeason)
-      .sort((a, b) => (a.episode ?? 0) - (b.episode ?? 0));
-  }, [meta, selectedSeason]);
+    return episodesBySeason.get(selectedSeason) ?? [];
+  }, [episodesBySeason, selectedSeason]);
 
   const orderedEpisodesQueue = useMemo<NextEpisodeTargetInfo[]>(() => {
     if (!meta || meta.videos.length === 0) return [];
-    return [...meta.videos]
-      .sort((a, b) => {
-        const sa = a.season ?? 0;
-        const sb = b.season ?? 0;
-        if (sa !== sb) {
-          if (sa === 0) return 1;
-          if (sb === 0) return -1;
-          return sa - sb;
-        }
-        return (a.episode ?? 0) - (b.episode ?? 0);
-      })
-      .map((ep) => ({
-        videoId: ep.id,
-        title: ep.title,
-        seasonNumber: ep.season,
-        episodeNumber: ep.episode,
-        backdrop: ep.thumbnail ?? meta.background ?? null,
-      }));
+    return buildOrderedEpisodesQueue(meta.videos, meta.background ?? null);
   }, [meta]);
 
   const streamFilterCounts = useMemo(() => {
@@ -493,7 +492,14 @@ export function DetailView({
   const handleSelectStream = async (stream: StreamItem) => {
     if (!meta || !activeVideoId) return;
     const classified = classifyStream(stream);
-    const imdbId = meta.imdbId ?? (meta.id.startsWith("tt") ? meta.id : null);
+    const resolvedIdentity = resolveEpisodeIdentity({
+      imdbId: meta.imdbId,
+      contentId: meta.id,
+      videoId: activeVideoId,
+      seasonNumber: selectedEpisode?.season ?? null,
+      episodeNumber: selectedEpisode?.episode ?? null,
+    });
+    const imdbId = resolvedIdentity.imdbId;
     const backdropUrl = selectedEpisode?.thumbnail ?? meta.background ?? null;
 
     if (classified.kind === "p2p") {
@@ -531,8 +537,8 @@ export function DetailView({
           p2pSessionId: p2p.session_id,
           poster: meta.poster,
           backdrop: backdropUrl,
-          seasonNumber: selectedEpisode?.season ?? null,
-          episodeNumber: selectedEpisode?.episode ?? null,
+          seasonNumber: resolvedIdentity.season,
+          episodeNumber: resolvedIdentity.episode,
           episodeTitle: selectedEpisode?.title ?? null,
           resumePositionMs: activeProgress ? activeProgress.position_ms : 0,
           episodesQueue: orderedEpisodesQueue.length > 0 ? orderedEpisodesQueue : undefined,

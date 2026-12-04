@@ -8,7 +8,7 @@ use rusqlite::Connection;
 
 use crate::error::{StorageError, StorageResult};
 
-pub const CURRENT_SCHEMA_VERSION: i32 = 2;
+pub const CURRENT_SCHEMA_VERSION: i32 = 3;
 
 pub(crate) fn now_epoch_ms() -> i64 {
     SystemTime::now()
@@ -113,7 +113,31 @@ fn configure_and_migrate(conn: &mut Connection, enable_wal: bool) -> StorageResu
     if version < 2 {
         migrate_v2(conn)?;
     }
+    if version < 3 {
+        migrate_v3(conn)?;
+    }
 
+    Ok(())
+}
+
+fn migrate_v3(conn: &mut Connection) -> StorageResult<()> {
+    let tx = conn.transaction()?;
+    tx.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS content_track_prefs (
+            profile_id INTEGER NOT NULL,
+            content_id TEXT NOT NULL,
+            audio_lang TEXT,
+            sub_lang TEXT,
+            sub_disabled INTEGER NOT NULL DEFAULT 0,
+            updated_at_epoch_ms INTEGER NOT NULL,
+            PRIMARY KEY (profile_id, content_id),
+            FOREIGN KEY (profile_id) REFERENCES profiles(profile_index) ON DELETE CASCADE
+        );
+        ",
+    )?;
+    tx.pragma_update(None, "user_version", 3)?;
+    tx.commit()?;
     Ok(())
 }
 

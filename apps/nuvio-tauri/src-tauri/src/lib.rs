@@ -8,14 +8,14 @@ mod updater;
 
 use app_state::{
     addon_install, addon_remove, addon_reorder, addon_toggle, app_check_update, backup_export,
-    backup_import, bootstrap_app, catalog_fetch, deep_link_take_pending,
-    diagnostics_open_logs_folder, diagnostics_summary, engine_cache_stats, engine_clear_cache,
-    engine_session_stats, engine_start_p2p, engine_stop_session, introdb_segments, library_list,
-    library_toggle, meta_fetch, normalize_deep_link_addon_url, profile_create, profile_switch,
-    search_addons, settings_get, settings_save, streams_fetch, subtitles_fetch, track_pref_get,
-    track_pref_save, trakt_device_poll, trakt_device_start, trakt_disconnect, trakt_scrobble,
-    trakt_status, watch_progress_list, watch_progress_mark_watched, watch_progress_remove,
-    watch_progress_upsert, AppState,
+    backup_import, bootstrap_app, catalog_fetch, content_track_pref_get, content_track_pref_set,
+    deep_link_take_pending, diagnostics_open_logs_folder, diagnostics_summary, engine_cache_stats,
+    engine_clear_cache, engine_session_stats, engine_start_p2p, engine_stop_session,
+    introdb_segments, library_list, library_toggle, meta_fetch, normalize_deep_link_addon_url,
+    profile_create, profile_switch, search_addons, settings_get, settings_save, streams_fetch,
+    subtitles_fetch, track_pref_get, track_pref_save, trakt_device_poll, trakt_device_start,
+    trakt_disconnect, trakt_scrobble, trakt_status, watch_progress_list,
+    watch_progress_mark_watched, watch_progress_remove, watch_progress_upsert, AppState,
 };
 use nuvio_core::addon::AddonClient;
 use player_adapter::{
@@ -160,6 +160,8 @@ pub fn run() {
             settings_save,
             track_pref_get,
             track_pref_save,
+            content_track_pref_get,
+            content_track_pref_set,
             trakt_status,
             trakt_device_start,
             trakt_device_poll,

@@ -249,6 +249,7 @@ pub struct PlayerSettings {
     pub custom_home_catalog_order: Vec<String>,
     pub graphics_profile: GraphicsProfile,
     pub hwdec_mode: HwdecMode,
+    pub ambient_screensaver_enabled: bool,
 }
 
 impl Default for PlayerSettings {
@@ -265,8 +266,30 @@ impl Default for PlayerSettings {
             custom_home_catalog_order: Vec::new(),
             graphics_profile: GraphicsProfile::LowMemory,
             hwdec_mode: HwdecMode::AutoSafe,
+            ambient_screensaver_enabled: true,
         }
     }
+}
+
+/// Per-show audio & subtitle language preference persisted in `content_track_prefs`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContentTrackPref {
+    pub profile_id: i32,
+    pub content_id: String,
+    pub audio_lang: Option<String>,
+    pub sub_lang: Option<String>,
+    pub sub_disabled: bool,
+    pub updated_at_epoch_ms: i64,
+}
+
+/// Input payload for upserting a per-show audio/subtitle language preference.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpsertContentTrackPref {
+    pub content_id: String,
+    pub audio_lang: Option<String>,
+    pub sub_lang: Option<String>,
+    pub sub_disabled: bool,
 }
 
 /// Subtitle source mode remembered per content item.
@@ -505,6 +528,106 @@ impl SettingsRepository {
             connected: false,
         };
         self.save_trakt_account(profile_index, &cleared).await
+    }
+
+    pub async fn get_content_track_pref(
+        &self,
+        profile_index: i32,
+        content_id: &str,
+    ) -> StorageResult<Option<ContentTrackPref>> {
+        let cid = content_id.trim().to_string();
+        if cid.is_empty() {
+            return Ok(None);
+        }
+        self.db
+            .with_conn(move |conn| {
+                conn.query_row(
+                    "
+                    SELECT profile_id, content_id, audio_lang, sub_lang, sub_disabled, updated_at_epoch_ms
+                    FROM content_track_prefs
+                    WHERE profile_id = ?1 AND content_id = ?2
+                    ",
+                    params![profile_index, cid],
+                    |row| {
+                        let sub_disabled_int: i64 = row.get(4)?;
+                        Ok(ContentTrackPref {
+                            profile_id: row.get(0)?,
+                            content_id: row.get(1)?,
+                            audio_lang: row.get(2)?,
+                            sub_lang: row.get(3)?,
+                            sub_disabled: sub_disabled_int != 0,
+                            updated_at_epoch_ms: row.get(5)?,
+                        })
+                    },
+                )
+                .optional()
+                .map_err(Into::into)
+            })
+            .await
+    }
+
+    pub async fn set_content_track_pref(
+        &self,
+        profile_index: i32,
+        input: &UpsertContentTrackPref,
+    ) -> StorageResult<ContentTrackPref> {
+        let cid = input.content_id.trim().to_string();
+        if cid.is_empty() {
+            return Err(StorageError::InvalidInput(
+                "content_id must not be empty".to_string(),
+            ));
+        }
+        let audio_lang = input
+            .audio_lang
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let sub_lang = input
+            .sub_lang
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let sub_disabled = input.sub_disabled;
+        let now = now_epoch_ms();
+
+        let record = ContentTrackPref {
+            profile_id: profile_index,
+            content_id: cid.clone(),
+            audio_lang: audio_lang.clone(),
+            sub_lang: sub_lang.clone(),
+            sub_disabled,
+            updated_at_epoch_ms: now,
+        };
+
+        self.db
+            .with_conn(move |conn| {
+                conn.execute(
+                    "
+                    INSERT INTO content_track_prefs (
+                        profile_id, content_id, audio_lang, sub_lang, sub_disabled, updated_at_epoch_ms
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                    ON CONFLICT(profile_id, content_id) DO UPDATE SET
+                        audio_lang = excluded.audio_lang,
+                        sub_lang = excluded.sub_lang,
+                        sub_disabled = excluded.sub_disabled,
+                        updated_at_epoch_ms = excluded.updated_at_epoch_ms
+                    ",
+                    params![
+                        profile_index,
+                        cid,
+                        audio_lang,
+                        sub_lang,
+                        if sub_disabled { 1_i64 } else { 0_i64 },
+                        now,
+                    ],
+                )?;
+                Ok(())
+            })
+            .await?;
+
+        Ok(record)
     }
 
     pub async fn get_typed_track_preference(

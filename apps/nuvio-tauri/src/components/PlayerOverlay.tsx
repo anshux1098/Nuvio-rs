@@ -12,6 +12,10 @@ import type {
 import type {
   AddonStreamGroup,
   AddonSubtitleGroup,
+  ContentTrackPref,
+  MarkWatchedInput,
+  MetaResponse,
+  NextEpisodeTargetInfo,
   P2pStartResponse,
   PlayerLaunchTarget,
   PlayerSettings,
@@ -24,8 +28,14 @@ import type {
   TorrentStats,
   TrackPreference,
   TraktScrobbleAction,
+  UpsertContentTrackPref,
   UpsertWatchProgress,
 } from "../types/stremio";
+import {
+  buildOrderedEpisodesQueue,
+  findNextEpisode,
+  resolveEpisodeIdentity,
+} from "../utils/episodes";
 
 const SAMPLE_HLS_URL = "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8";
 const HUD_IDLE_HIDE_MS = 3500;
@@ -39,7 +49,37 @@ const ASPECT_OPTIONS: { mode: AspectMode; label: string; desc: string }[] = [
   { mode: "stretch", label: "Stretch", desc: "Stretch to fill window" },
 ];
 
-type ActivePopover = "audio" | "subtitles" | "speed" | "aspect" | null;
+type ActivePopover = "audio" | "subtitles" | "sources" | "sleep" | "speed" | "aspect" | null;
+type SleepTimerMode = "off" | "15" | "30" | "60" | "end_of_episode";
+
+const SLEEP_TIMER_OPTIONS: { mode: SleepTimerMode; label: string; desc: string }[] = [
+  { mode: "off", label: "Off", desc: "Disable sleep timer" },
+  { mode: "15", label: "15 min", desc: "Pause and return Home after 15 minutes" },
+  { mode: "30", label: "30 min", desc: "Pause and return Home after 30 minutes" },
+  { mode: "60", label: "60 min", desc: "Pause and return Home after 60 minutes" },
+  { mode: "end_of_episode", label: "End of Episode", desc: "Stop cleanly when current video ends" },
+];
+
+interface FlattenedSourceOption {
+  key: string;
+  addonName: string;
+  stream: StreamItem;
+  isDirect: boolean;
+  peersLabel: string | null;
+}
+
+function extractPeersLabel(stream: StreamItem): string | null {
+  const haystack = `${stream.title ?? ""} ${stream.description ?? ""}`;
+  const match = haystack.match(/(?:👤|👥|seeders?:?\s*|peers?:?\s*|\bS:?\s*)(\d+)/i);
+  return match ? `${match[1]} peers` : null;
+}
+
+function matchesTrackLangOrTitle(
+  track: { language: string | null; title: string | null },
+  preferred: string | null
+): boolean {
+  return matchesLanguage(track.language, preferred) || matchesLanguage(track.title, preferred);
+}
 
 function formatSpeed(bps: number): string {
   if (!Number.isFinite(bps) || bps <= 0) return "0 KB/s";
@@ -51,13 +91,13 @@ function formatSpeed(bps: number): string {
 function skipLabel(kind: SkipSegmentKind): string {
   switch (kind) {
     case "intro":
-      return "Skip Intro";
+      return "Skip Intro (Enter)";
     case "recap":
-      return "Skip Recap";
+      return "Skip Recap (Enter)";
     case "outro":
-      return "Skip Outro";
+      return "Skip Outro (Enter)";
     case "post_credits":
-      return "Skip Post-Credits";
+      return "Skip Post-Credits (Enter)";
   }
 }
 
@@ -210,6 +250,15 @@ export function PlayerOverlay({
   const [nextEpCountdown, setNextEpCountdown] = useState<number | null>(null);
   const [nextEpStarting, setNextEpStarting] = useState<boolean>(false);
   const [cancelledNextEpVideoId, setCancelledNextEpVideoId] = useState<string | null>(null);
+  const [fallbackEpisodesQueue, setFallbackEpisodesQueue] = useState<NextEpisodeTargetInfo[]>(
+    []
+  );
+  const [sourceGroups, setSourceGroups] = useState<AddonStreamGroup[] | null>(null);
+  const [sourcesLoading, setSourcesLoading] = useState<boolean>(false);
+  const [sourcesError, setSourcesError] = useState<string | null>(null);
+  const [switchingSourceKey, setSwitchingSourceKey] = useState<string | null>(null);
+  const [sleepMode, setSleepMode] = useState<SleepTimerMode>("off");
+  const [sleepRemainingSec, setSleepRemainingSec] = useState<number | null>(null);
 
   const idleTimerRef = useRef<number | null>(null);
   const toastTimerRef = useRef<number | null>(null);
@@ -217,6 +266,8 @@ export function PlayerOverlay({
   const initialPrefsAppliedRef = useRef<boolean>(false);
   const addonSubRestoredRef = useRef<boolean>(false);
   const savedTrackPrefRef = useRef<TrackPreference | null>(null);
+  const savedContentTrackPrefRef = useRef<ContentTrackPref | null>(null);
+  const sleepTriggeredRef = useRef<boolean>(false);
   const autoSkippedKeysRef = useRef<Set<string>>(new Set());
   const traktStartedRef = useRef<boolean>(false);
   const snapshotRef = useRef<PlayerSnapshot>(INITIAL_SNAPSHOT);
@@ -245,14 +296,60 @@ export function PlayerOverlay({
   const targetEpisodesQueue = target.episodesQueue;
   const targetPreferredHint = target.preferredStreamHint ?? null;
 
+  const resolvedEpisode = resolveEpisodeIdentity({
+    imdbId: targetImdbId,
+    contentId: targetContentId,
+    videoId: targetVideoId,
+    seasonNumber: targetSeason,
+    episodeNumber: targetEpisode,
+  });
+  const effectiveImdbId = resolvedEpisode.imdbId;
+  const effectiveSeason = resolvedEpisode.season;
+  const effectiveEpisode = resolvedEpisode.episode;
+
   useEffect(() => {
     setStreamUrl(targetUrl || SAMPLE_HLS_URL);
+    setSnapshot(INITIAL_SNAPSHOT);
+    snapshotRef.current = INITIAL_SNAPSHOT;
     setNextEpCountdown(null);
     setNextEpStarting(false);
     setCancelledNextEpVideoId(null);
     setDismissedSkipKeys({});
+    setSkipSegments([]);
     autoPlayTriggeredForRef.current = null;
   }, [targetUrl, targetVideoId]);
+
+  // Lazily fetch series episode list when launched without episodesQueue (e.g. from Home CW)
+  useEffect(() => {
+    if (
+      (targetEpisodesQueue && targetEpisodesQueue.length > 0) ||
+      targetContentType.toLowerCase() !== "series" ||
+      !targetContentId
+    ) {
+      return;
+    }
+    let active = true;
+    invoke<MetaResponse>("meta_fetch", {
+      mediaType: targetContentType,
+      id: targetContentId,
+    })
+      .then((res) => {
+        if (!active || !res?.meta?.videos?.length) return;
+        setFallbackEpisodesQueue(
+          buildOrderedEpisodesQueue(res.meta.videos, res.meta.background ?? targetBackdrop)
+        );
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [targetBackdrop, targetContentId, targetContentType, targetEpisodesQueue]);
+
+  useEffect(() => {
+    setSourceGroups(null);
+    setSourcesError(null);
+    setSwitchingSourceKey(null);
+  }, [targetVideoId]);
 
   useEffect(() => {
     activePopoverRef.current = activePopover;
@@ -348,6 +445,37 @@ export function PlayerOverlay({
     [targetContentId]
   );
 
+  const persistContentTrackPref = useCallback(
+    async (patch: {
+      audio_lang?: string | null;
+      sub_lang?: string | null;
+      sub_disabled?: boolean;
+    }) => {
+      if (!targetContentId) return;
+      const existing = savedContentTrackPrefRef.current;
+      const payload: UpsertContentTrackPref = {
+        content_id: targetContentId,
+        audio_lang:
+          patch.audio_lang !== undefined ? patch.audio_lang : (existing?.audio_lang ?? null),
+        sub_lang:
+          patch.sub_lang !== undefined ? patch.sub_lang : (existing?.sub_lang ?? null),
+        sub_disabled:
+          patch.sub_disabled !== undefined
+            ? patch.sub_disabled
+            : (existing?.sub_disabled ?? false),
+      };
+      try {
+        const saved = await invoke<ContentTrackPref>("content_track_pref_set", {
+          pref: payload,
+        });
+        savedContentTrackPrefRef.current = saved;
+      } catch {
+        // Best-effort per-show track memory
+      }
+    },
+    [targetContentId]
+  );
+
   const persistProgress = useCallback(
     async (snap: PlayerSnapshot, ended = false) => {
       if (!targetContentId || !activeUrlRef.current) return;
@@ -438,6 +566,7 @@ export function PlayerOverlay({
     initialPrefsAppliedRef.current = false;
     addonSubRestoredRef.current = false;
     savedTrackPrefRef.current = null;
+    savedContentTrackPrefRef.current = null;
     autoSkippedKeysRef.current = new Set();
     traktStartedRef.current = false;
     closedExplicitlyRef.current = false;
@@ -446,6 +575,13 @@ export function PlayerOverlay({
       invoke<TrackPreference | null>("track_pref_get", { contentId: targetContentId })
         .then((pref) => {
           if (mounted) savedTrackPrefRef.current = pref;
+        })
+        .catch(() => {});
+      invoke<ContentTrackPref | null>("content_track_pref_get", {
+        contentId: targetContentId,
+      })
+        .then((pref) => {
+          if (mounted) savedContentTrackPrefRef.current = pref;
         })
         .catch(() => {});
     }
@@ -568,32 +704,38 @@ export function PlayerOverlay({
     targetTitle,
   ]);
 
-  // Fetch IntroDB skip segments independently so setting hydration never restarts player_init
+  // Fetch IntroDB skip segments independently whenever videoId/episode changes
   useEffect(() => {
     let active = true;
-    if (targetImdbId && settings.skip_intro_enabled) {
+    setSkipSegments([]);
+    const isMovie = targetContentType.toLowerCase() === "movie";
+    const canFetch =
+      Boolean(effectiveImdbId) &&
+      settings.skip_intro_enabled &&
+      (isMovie || (effectiveSeason !== null && effectiveEpisode !== null));
+
+    if (canFetch && effectiveImdbId) {
       invoke<SkipSegment[]>("introdb_segments", {
-        imdbId: targetImdbId,
-        season: targetSeason,
-        episode: targetEpisode,
-        isMovie: targetContentType.toLowerCase() === "movie",
+        imdbId: effectiveImdbId,
+        season: effectiveSeason,
+        episode: effectiveEpisode,
+        isMovie,
       })
         .then((segs) => {
           if (active) setSkipSegments(segs);
         })
         .catch(() => {});
-    } else {
-      setSkipSegments([]);
     }
     return () => {
       active = false;
     };
   }, [
+    effectiveEpisode,
+    effectiveImdbId,
+    effectiveSeason,
     settings.skip_intro_enabled,
     targetContentType,
-    targetEpisode,
-    targetImdbId,
-    targetSeason,
+    targetVideoId,
   ]);
 
   // Poll P2P stats while playing a torrent session
@@ -633,6 +775,7 @@ export function PlayerOverlay({
 
     if (!initialPrefsAppliedRef.current) {
       initialPrefsAppliedRef.current = true;
+      const contentPref = savedContentTrackPrefRef.current;
       const pref = savedTrackPrefRef.current;
       const snap = snapshotRef.current;
 
@@ -648,15 +791,20 @@ export function PlayerOverlay({
         }
 
         const desiredAudio =
+          (contentPref?.audio_lang
+            ? snap.audio_tracks.find((t) =>
+                matchesTrackLangOrTitle(t, contentPref.audio_lang)
+              )
+            : undefined) ??
           (pref?.audio_track_id != null
             ? snap.audio_tracks.find((t) => t.id === pref.audio_track_id)
             : undefined) ??
           (pref?.audio_lang
-            ? snap.audio_tracks.find((t) => matchesLanguage(t.language, pref.audio_lang))
+            ? snap.audio_tracks.find((t) => matchesTrackLangOrTitle(t, pref.audio_lang))
             : undefined) ??
           (settings.preferred_audio_lang
             ? snap.audio_tracks.find((t) =>
-                matchesLanguage(t.language, settings.preferred_audio_lang)
+                matchesTrackLangOrTitle(t, settings.preferred_audio_lang)
               )
             : undefined);
 
@@ -664,9 +812,17 @@ export function PlayerOverlay({
           await sendCommand({ type: "select_audio_track", track_id: desiredAudio.id });
         }
 
-        if (pref?.subtitle_mode === "disabled") {
+        if (contentPref?.sub_disabled || pref?.subtitle_mode === "disabled") {
           setSelectedAddonSubUrl("");
           await sendCommand({ type: "select_subtitle_track", track_id: null });
+        } else if (contentPref?.sub_lang) {
+          const desiredSub = snap.subtitle_tracks.find((t) =>
+            matchesTrackLangOrTitle(t, contentPref.sub_lang)
+          );
+          if (desiredSub && desiredSub.id !== snap.active_sub_id) {
+            setSelectedAddonSubUrl("");
+            await sendCommand({ type: "select_subtitle_track", track_id: desiredSub.id });
+          }
         } else if (pref?.subtitle_mode !== "addon") {
           const desiredSub =
             (pref?.subtitle_track_id != null
@@ -674,12 +830,12 @@ export function PlayerOverlay({
               : undefined) ??
             (pref?.subtitle_lang
               ? snap.subtitle_tracks.find((t) =>
-                  matchesLanguage(t.language, pref.subtitle_lang)
+                  matchesTrackLangOrTitle(t, pref.subtitle_lang)
                 )
               : undefined) ??
             (settings.preferred_subtitle_lang
               ? snap.subtitle_tracks.find((t) =>
-                  matchesLanguage(t.language, settings.preferred_subtitle_lang)
+                  matchesTrackLangOrTitle(t, settings.preferred_subtitle_lang)
                 )
               : undefined);
           if (desiredSub && desiredSub.id !== snap.active_sub_id) {
@@ -794,15 +950,60 @@ export function PlayerOverlay({
     }
   }, []);
 
+  const episodesQueue =
+    targetEpisodesQueue && targetEpisodesQueue.length > 0
+      ? targetEpisodesQueue
+      : fallbackEpisodesQueue;
+  const nextEpisode = findNextEpisode(
+    episodesQueue,
+    targetVideoId,
+    effectiveSeason,
+    effectiveEpisode
+  );
+
+  const inOutroSegment = skipSegments.some(
+    (seg) => seg.kind === "outro" && snapshot.position_sec >= seg.start_sec
+  );
+  const progressPctForNext = computeProgressPercent(snapshot);
+  const shouldPromptNextEpisode =
+    Boolean(onReplaceTarget) &&
+    nextEpisode !== null &&
+    hasDuration &&
+    sleepMode !== "end_of_episode" &&
+    !sleepTriggeredRef.current &&
+    cancelledNextEpVideoId !== targetVideoId &&
+    (snapshot.eof_reached || progressPctForNext >= 93 || inOutroSegment);
+
   const activeSkipSegment = settings.skip_intro_enabled
-    ? skipSegments.find(
-        (seg) =>
+    ? skipSegments.find((seg) => {
+        const effectiveEnd =
+          snapshot.duration_sec > 0
+            ? Math.min(seg.end_sec, snapshot.duration_sec)
+            : seg.end_sec;
+        // Avoid showing a competing Skip Outro pill when Next Episode countdown is already shown
+        if (seg.kind === "outro" && shouldPromptNextEpisode) return false;
+        return (
           snapshot.position_sec >= seg.start_sec &&
-          snapshot.position_sec < seg.end_sec &&
+          snapshot.position_sec < effectiveEnd &&
           !dismissedSkipKeys[skipKey(seg)]
-      )
+        );
+      })
     : undefined;
   const activeSkipKey = activeSkipSegment ? skipKey(activeSkipSegment) : null;
+
+  const seekPastSegment = useCallback(
+    (seg: SkipSegment) => {
+      const targetPos =
+        snapshotRef.current.duration_sec > 0
+          ? Math.min(seg.end_sec, Math.max(0, snapshotRef.current.duration_sec - 0.5))
+          : seg.end_sec;
+      void sendCommand({
+        type: "seek_absolute",
+        position_sec: targetPos,
+      });
+    },
+    [sendCommand]
+  );
 
   useEffect(() => {
     if (!activeSkipSegment || !settings.skip_intro_enabled) return;
@@ -811,14 +1012,11 @@ export function PlayerOverlay({
     if (autoSkippedKeysRef.current.has(key)) return;
     autoSkippedKeysRef.current.add(key);
     setDismissedSkipKeys((prev) => ({ ...prev, [key]: true }));
-    void sendCommand({
-      type: "seek_absolute",
-      position_sec: activeSkipSegment.end_sec,
-    });
+    seekPastSegment(activeSkipSegment);
     showToast(`Auto-skipped ${activeSkipSegment.kind.replace("_", " ")}`);
   }, [
     activeSkipSegment,
-    sendCommand,
+    seekPastSegment,
     settings.auto_skip_types,
     settings.skip_intro_enabled,
     showToast,
@@ -843,11 +1041,8 @@ export function PlayerOverlay({
     if (!activeSkipSegment) return;
     const k = skipKey(activeSkipSegment);
     setDismissedSkipKeys((prev) => ({ ...prev, [k]: true }));
-    void sendCommand({
-      type: "seek_absolute",
-      position_sec: activeSkipSegment.end_sec,
-    });
-  }, [activeSkipSegment, sendCommand]);
+    seekPastSegment(activeSkipSegment);
+  }, [activeSkipSegment, seekPastSegment]);
 
   const handleAdjustSubtitleDelay = useCallback(
     async (delta: number) => {
@@ -882,30 +1077,161 @@ export function PlayerOverlay({
     [resetIdleTimer]
   );
 
-  const episodesQueue = targetEpisodesQueue ?? [];
-  const currentEpisodeIndex = episodesQueue.findIndex(
-    (ep) =>
-      ep.videoId === targetVideoId ||
-      (targetSeason != null &&
-        targetEpisode != null &&
-        ep.seasonNumber === targetSeason &&
-        ep.episodeNumber === targetEpisode)
-  );
-  const nextEpisode =
-    currentEpisodeIndex >= 0 && currentEpisodeIndex + 1 < episodesQueue.length
-      ? episodesQueue[currentEpisodeIndex + 1]
-      : null;
+  // Lazy-fetch available streams when opening the Sources (Q) popover
+  useEffect(() => {
+    if (activePopover !== "sources" || !targetVideoId || sourceGroups !== null) return;
+    let active = true;
+    setSourcesLoading(true);
+    setSourcesError(null);
+    invoke<AddonStreamGroup[]>("streams_fetch", {
+      mediaType: targetContentType,
+      videoId: targetVideoId,
+    })
+      .then((groups) => {
+        if (active) setSourceGroups(groups);
+      })
+      .catch((err) => {
+        if (active) {
+          setSourcesError(typeof err === "string" ? err : "Failed to fetch sources");
+        }
+      })
+      .finally(() => {
+        if (active) setSourcesLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [activePopover, sourceGroups, targetContentType, targetVideoId]);
 
-  const inOutroSegment = skipSegments.some(
-    (seg) => seg.kind === "outro" && snapshot.position_sec >= seg.start_sec
+  const handleSwitchSource = useCallback(
+    async (opt: FlattenedSourceOption) => {
+      if (!onReplaceTarget || switchingSourceKey) return;
+      const isHttp = isHttpPlayableStream(opt.stream);
+      if (isHttp && opt.stream.url?.trim() === targetUrl) {
+        setActivePopover(null);
+        return;
+      }
+
+      setSwitchingSourceKey(opt.key);
+      const resumePositionMs = Math.max(0, Math.floor(snapshotRef.current.position_sec) * 1000);
+
+      try {
+        let nextUrl = "";
+        let nextP2pSessionId: string | null = null;
+        if (isHttp) {
+          nextUrl = opt.stream.url!.trim();
+        } else {
+          const magnetUri =
+            opt.stream.url && opt.stream.url.toLowerCase().startsWith("magnet:")
+              ? opt.stream.url
+              : null;
+          const p2p = await invoke<P2pStartResponse>("engine_start_p2p", {
+            infoHash: opt.stream.infoHash,
+            fileIdx: opt.stream.fileIdx,
+            magnetUri,
+            sources: opt.stream.sources ?? [],
+            fileMustInclude:
+              opt.stream.fileMustInclude ?? opt.stream.behaviorHints?.filename ?? null,
+          });
+          nextUrl = p2p.stream_url;
+          nextP2pSessionId = p2p.session_id;
+        }
+
+        if (targetP2pSessionId) {
+          await invoke("engine_stop_session", { sessionId: targetP2pSessionId }).catch(() => {});
+        }
+
+        setActivePopover(null);
+        showToast("Switched stream source");
+        onReplaceTarget({
+          ...target,
+          url: nextUrl,
+          p2pSessionId: nextP2pSessionId,
+          resumePositionMs,
+          preferredStreamHint: {
+            preferP2p: !isHttp,
+            resolution: opt.stream.score?.resolution ?? targetPreferredHint?.resolution ?? null,
+          },
+        });
+      } catch (err) {
+        showToast(typeof err === "string" ? err : "Failed to switch source");
+      } finally {
+        setSwitchingSourceKey(null);
+      }
+    },
+    [
+      onReplaceTarget,
+      showToast,
+      switchingSourceKey,
+      target,
+      targetP2pSessionId,
+      targetPreferredHint?.resolution,
+      targetUrl,
+    ]
   );
-  const progressPctForNext = computeProgressPercent(snapshot);
-  const shouldPromptNextEpisode =
-    Boolean(onReplaceTarget) &&
-    nextEpisode !== null &&
-    hasDuration &&
-    cancelledNextEpVideoId !== targetVideoId &&
-    (snapshot.eof_reached || progressPctForNext >= 93 || inOutroSegment);
+
+  const handleSelectSleepMode = useCallback(
+    (mode: SleepTimerMode) => {
+      sleepTriggeredRef.current = false;
+      setSleepMode(mode);
+      if (mode === "15" || mode === "30" || mode === "60") {
+        setSleepRemainingSec(Number(mode) * 60);
+        showToast(`Sleep timer set for ${mode} min`);
+      } else if (mode === "end_of_episode") {
+        setSleepRemainingSec(null);
+        setNextEpCountdown(null);
+        showToast("Sleep timer: End of Episode");
+      } else {
+        setSleepRemainingSec(null);
+        showToast("Sleep timer off");
+      }
+      setActivePopover(null);
+    },
+    [showToast]
+  );
+
+  const handleSleepTrigger = useCallback(async () => {
+    if (sleepTriggeredRef.current) return;
+    sleepTriggeredRef.current = true;
+    setCancelledNextEpVideoId(targetVideoId);
+    setNextEpCountdown(null);
+    setSleepMode("off");
+    setSleepRemainingSec(null);
+    try {
+      if (!snapshotRef.current.paused) {
+        await sendCommand({ type: "toggle_pause" });
+      }
+    } catch {
+      // Best-effort pause before closing
+    }
+    await handleClose();
+  }, [handleClose, sendCommand, targetVideoId]);
+
+  useEffect(() => {
+    if (sleepMode !== "15" && sleepMode !== "30" && sleepMode !== "60") return;
+    const timer = window.setInterval(() => {
+      setSleepRemainingSec((prev) => {
+        if (prev === null) return null;
+        return Math.max(0, prev - 1);
+      });
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [sleepMode]);
+
+  useEffect(() => {
+    if (
+      (sleepMode === "15" || sleepMode === "30" || sleepMode === "60") &&
+      sleepRemainingSec === 0
+    ) {
+      void handleSleepTrigger();
+    }
+  }, [handleSleepTrigger, sleepMode, sleepRemainingSec]);
+
+  useEffect(() => {
+    if (sleepMode === "end_of_episode" && hasDuration && snapshot.eof_reached) {
+      void handleSleepTrigger();
+    }
+  }, [handleSleepTrigger, hasDuration, sleepMode, snapshot.eof_reached]);
 
   const handlePlayNextEpisode = useCallback(async () => {
     if (!nextEpisode || !onReplaceTarget) return;
@@ -914,7 +1240,27 @@ export function PlayerOverlay({
     setNextEpStarting(true);
 
     try {
-      await persistProgress(snapshotRef.current, true);
+      // Mark finished episode watched reliably even if EOF reset time-pos
+      if (targetContentId) {
+        const markPayload: MarkWatchedInput = {
+          content_id: targetContentId,
+          content_type: targetContentType,
+          video_id: targetVideoId,
+          title: targetTitle,
+          poster: targetPoster,
+          backdrop: targetBackdrop,
+          season_number: effectiveSeason,
+          episode_number: effectiveEpisode,
+          episode_title: targetEpisodeTitle,
+          duration_ms:
+            snapshotRef.current.duration_sec > 0
+              ? Math.round(snapshotRef.current.duration_sec * 1000)
+              : null,
+        };
+        await invoke("watch_progress_mark_watched", { entry: markPayload }).catch(() =>
+          persistProgress(snapshotRef.current, true)
+        );
+      }
       await sendTraktScrobble("stop", snapshotRef.current);
 
       const groups = await invoke<AddonStreamGroup[]>("streams_fetch", {
@@ -930,8 +1276,17 @@ export function PlayerOverlay({
         autoPlayTriggeredForRef.current = null;
         setNextEpStarting(false);
         setCancelledNextEpVideoId(targetVideoId);
-        showToast("No playable streams found for next episode");
+        showToast(
+          `No playable streams found for S${nextEpisode.seasonNumber ?? 0}E${nextEpisode.episodeNumber ?? 0}`
+        );
         return;
+      }
+
+      // Cleanly tear down prior P2P session before starting the next episode's stream
+      if (targetP2pSessionId) {
+        await invoke("engine_stop_session", { sessionId: targetP2pSessionId }).catch(
+          () => {}
+        );
       }
 
       let nextUrl = "";
@@ -956,24 +1311,27 @@ export function PlayerOverlay({
         nextP2pSessionId = p2p.session_id;
       }
 
-      if (targetP2pSessionId) {
-        await invoke("engine_stop_session", { sessionId: targetP2pSessionId }).catch(
-          () => {}
-        );
-      }
+      const nextIdentity = resolveEpisodeIdentity({
+        imdbId: effectiveImdbId,
+        contentId: targetContentId,
+        videoId: nextEpisode.videoId,
+        seasonNumber: nextEpisode.seasonNumber,
+        episodeNumber: nextEpisode.episodeNumber,
+      });
 
       onReplaceTarget({
         ...target,
         url: nextUrl,
-        subtitle: `S${nextEpisode.seasonNumber ?? 0}E${nextEpisode.episodeNumber ?? 0} · ${nextEpisode.title}`,
+        subtitle: `S${nextIdentity.season ?? 0}E${nextIdentity.episode ?? 0} · ${nextEpisode.title}`,
         videoId: nextEpisode.videoId,
+        imdbId: nextIdentity.imdbId,
         p2pSessionId: nextP2pSessionId,
         backdrop: nextEpisode.backdrop ?? target.backdrop ?? null,
-        seasonNumber: nextEpisode.seasonNumber,
-        episodeNumber: nextEpisode.episodeNumber,
+        seasonNumber: nextIdentity.season,
+        episodeNumber: nextIdentity.episode,
         episodeTitle: nextEpisode.title,
         resumePositionMs: 0,
-        episodesQueue: targetEpisodesQueue,
+        episodesQueue,
         preferredStreamHint: {
           preferP2p: !isHttp,
           resolution: chosen.score?.resolution ?? targetPreferredHint?.resolution ?? null,
@@ -986,6 +1344,10 @@ export function PlayerOverlay({
       showToast(typeof err === "string" ? err : "Failed to load next episode");
     }
   }, [
+    effectiveEpisode,
+    effectiveImdbId,
+    effectiveSeason,
+    episodesQueue,
     nextEpisode,
     onReplaceTarget,
     persistProgress,
@@ -993,10 +1355,14 @@ export function PlayerOverlay({
     settings.p2p_enabled,
     showToast,
     target,
+    targetBackdrop,
+    targetContentId,
     targetContentType,
-    targetEpisodesQueue,
+    targetEpisodeTitle,
     targetP2pSessionId,
+    targetPoster,
     targetPreferredHint,
+    targetTitle,
     targetVideoId,
   ]);
 
@@ -1074,6 +1440,17 @@ export function PlayerOverlay({
           void handleClose();
         }
       } else if (
+        event.shiftKey &&
+        (event.key === "n" || event.key === "N") &&
+        nextEpisode &&
+        onReplaceTarget &&
+        !nextEpStarting
+      ) {
+        event.preventDefault();
+        resetIdleTimer();
+        void handlePlayNextEpisode();
+      } else if (
+        !event.shiftKey &&
         (event.key === "n" || event.key === "N") &&
         shouldPromptNextEpisode &&
         !nextEpStarting
@@ -1109,6 +1486,11 @@ export function PlayerOverlay({
       } else if (event.key === "s" || event.key === "S") {
         event.preventDefault();
         togglePopover("subtitles");
+      } else if (event.key === "q" || event.key === "Q") {
+        if (onReplaceTarget && targetVideoId) {
+          event.preventDefault();
+          togglePopover("sources");
+        }
       } else if (event.key === "g" || event.key === "G") {
         event.preventDefault();
         resetIdleTimer();
@@ -1130,13 +1512,43 @@ export function PlayerOverlay({
     handleSkipSegment,
     handleToggleFullscreen,
     handleTogglePause,
+    nextEpisode,
     nextEpStarting,
+    onReplaceTarget,
     resetIdleTimer,
     sendCommand,
     shouldPromptNextEpisode,
     skipAutoHidden,
+    targetVideoId,
     togglePopover,
   ]);
+
+  const flattenedSources: FlattenedSourceOption[] = [];
+  if (sourceGroups) {
+    sourceGroups.forEach((group, gIdx) => {
+      group.streams.forEach((stream, sIdx) => {
+        const direct = isHttpPlayableStream(stream);
+        const p2p = !direct && isP2pPlayableStream(stream);
+        if (!direct && (!p2p || !settings.p2p_enabled)) return;
+        flattenedSources.push({
+          key: `${group.addon_id}:${gIdx}:${sIdx}`,
+          addonName: group.addon_name,
+          stream,
+          isDirect: direct,
+          peersLabel: p2p ? extractPeersLabel(stream) : null,
+        });
+      });
+    });
+  }
+  const directSources = flattenedSources.filter((s) => s.isDirect);
+  const p2pSources = flattenedSources.filter((s) => !s.isDirect);
+
+  const sleepBadgeLabel =
+    sleepMode === "end_of_episode"
+      ? "End"
+      : sleepRemainingSec !== null
+        ? formatTime(sleepRemainingSec)
+        : null;
 
   const effectivePosition = scrubSec ?? snapshot.position_sec;
   const maxDuration = snapshot.duration_sec > 0 ? snapshot.duration_sec : 1;
@@ -1298,7 +1710,7 @@ export function PlayerOverlay({
       )}
 
       {/* Auto-Play Next Episode Countdown Pill */}
-      {shouldPromptNextEpisode && nextEpisode && (
+      {(shouldPromptNextEpisode || nextEpStarting) && nextEpisode && (
         <div
           className={`apple-glass fixed right-8 z-30 w-80 max-w-[90vw] rounded-2xl p-4 shadow-2xl transition-all duration-200 ${
             hudVisible ? "bottom-32" : "bottom-8"
@@ -1306,7 +1718,7 @@ export function PlayerOverlay({
         >
           <p className="text-[10px] font-semibold uppercase tracking-wider text-white/55">
             {nextEpStarting
-              ? "Starting Next Episode..."
+              ? `Loading S${nextEpisode.seasonNumber ?? 0}E${nextEpisode.episodeNumber ?? 0}...`
               : `Next Episode in ${nextEpCountdown ?? NEXT_EPISODE_COUNTDOWN_SEC}s`}
           </p>
           <p className="mt-1 truncate text-sm font-semibold text-white">
@@ -1319,7 +1731,9 @@ export function PlayerOverlay({
               onClick={() => void handlePlayNextEpisode()}
               className="apple-pill-cta flex-1 rounded-full px-4 py-1.5 text-xs font-semibold disabled:opacity-50"
             >
-              {nextEpStarting ? "Loading..." : "Play Now (N)"}
+              {nextEpStarting
+                ? `Loading S${nextEpisode.seasonNumber ?? 0}E${nextEpisode.episodeNumber ?? 0}...`
+                : "Play Now (N)"}
             </button>
             <button
               type="button"
@@ -1338,7 +1752,11 @@ export function PlayerOverlay({
 
       {/* Floating Frosted-Glass Popover Drawers */}
       {hudVisible && activePopover && (
-        <div className="fixed right-8 bottom-32 z-30 w-80 max-w-[90vw]">
+        <div
+          className={`fixed right-8 bottom-32 z-30 max-w-[90vw] ${
+            activePopover === "sources" ? "w-[26rem]" : "w-80"
+          }`}
+        >
           {activePopover === "audio" && (
             <div className="apple-glass rounded-2xl p-3 shadow-2xl">
               <div className="mb-2 flex items-center justify-between px-2">
@@ -1363,6 +1781,7 @@ export function PlayerOverlay({
                             next,
                             selectedAddonSubUrl
                           );
+                          void persistContentTrackPref({ audio_lang: null });
                         }
                       }
                     );
@@ -1391,6 +1810,9 @@ export function PlayerOverlay({
                                 next,
                                 selectedAddonSubUrl
                               );
+                              void persistContentTrackPref({
+                                audio_lang: t.language ?? t.title ?? null,
+                              });
                             }
                           }
                         );
@@ -1473,6 +1895,10 @@ export function PlayerOverlay({
                             next,
                             ""
                           );
+                          void persistContentTrackPref({
+                            sub_lang: null,
+                            sub_disabled: true,
+                          });
                         }
                       }
                     );
@@ -1508,6 +1934,10 @@ export function PlayerOverlay({
                                 next,
                                 ""
                               );
+                              void persistContentTrackPref({
+                                sub_lang: t.language ?? t.title ?? null,
+                                sub_disabled: false,
+                              });
                             }
                           }
                         );
@@ -1559,6 +1989,10 @@ export function PlayerOverlay({
                                   next,
                                   entry.sub.url
                                 );
+                                void persistContentTrackPref({
+                                  sub_lang: entry.sub.lang || entry.sub.label || null,
+                                  sub_disabled: false,
+                                });
                               }
                             });
                             setActivePopover(null);
@@ -1577,6 +2011,196 @@ export function PlayerOverlay({
                     })}
                   </>
                 )}
+              </div>
+            </div>
+          )}
+
+          {activePopover === "sources" && (
+            <div className="apple-glass rounded-2xl p-3 shadow-2xl">
+              <div className="mb-2 flex items-center justify-between px-2">
+                <span className="text-xs font-semibold text-white">Switch Source (Q)</span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setSourceGroups(null)}
+                    disabled={sourcesLoading}
+                    className="rounded-full bg-white/10 px-2 py-0.5 text-[10px] text-white/75 transition hover:bg-white/20 hover:text-white disabled:opacity-40"
+                  >
+                    Refresh
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setActivePopover(null)}
+                    className="text-xs text-white/50 hover:text-white"
+                  >
+                    ✕
+                  </button>
+                </div>
+              </div>
+
+              {sourcesLoading && (
+                <div className="px-3 py-6 text-center text-xs text-white/60">
+                  Fetching available streams...
+                </div>
+              )}
+
+              {sourcesError && !sourcesLoading && (
+                <div className="rounded-xl bg-red-500/15 px-3 py-2 text-xs text-red-200">
+                  {sourcesError}
+                </div>
+              )}
+
+              {!sourcesLoading && !sourcesError && flattenedSources.length === 0 && (
+                <div className="px-3 py-6 text-center text-xs text-white/55">
+                  No alternative streams found for this video.
+                </div>
+              )}
+
+              {!sourcesLoading && flattenedSources.length > 0 && (
+                <div className="max-h-72 space-y-2 overflow-y-auto pr-1">
+                  {directSources.length > 0 && (
+                    <div>
+                      <p className="px-2 pb-1 text-[10px] font-semibold uppercase tracking-wider text-white/45">
+                        Direct / Cached ({directSources.length})
+                      </p>
+                      <div className="space-y-1">
+                        {directSources.map((opt) => {
+                          const isCurrent =
+                            Boolean(opt.stream.url) && opt.stream.url?.trim() === targetUrl;
+                          const isSwitching = switchingSourceKey === opt.key;
+                          const badges = opt.stream.score?.badges ?? [];
+                          return (
+                            <button
+                              key={opt.key}
+                              type="button"
+                              disabled={Boolean(switchingSourceKey)}
+                              onClick={() => void handleSwitchSource(opt)}
+                              className={`flex w-full flex-col gap-1 rounded-xl px-3 py-2 text-left transition disabled:opacity-50 ${
+                                isCurrent
+                                  ? "bg-white text-[#08090C]"
+                                  : "bg-white/[0.05] text-white/85 hover:bg-white/[0.14]"
+                              }`}
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="truncate text-xs font-semibold">
+                                  {opt.stream.name ?? opt.addonName}
+                                </span>
+                                <span className="shrink-0 text-[10px] font-medium opacity-70">
+                                  {isSwitching ? "Switching..." : isCurrent ? "Playing" : opt.addonName}
+                                </span>
+                              </div>
+                              {(opt.stream.title || opt.stream.description) && (
+                                <p className="line-clamp-2 text-[11px] opacity-75">
+                                  {opt.stream.title ?? opt.stream.description}
+                                </p>
+                              )}
+                              {badges.length > 0 && (
+                                <div className="flex flex-wrap gap-1 pt-0.5">
+                                  {badges.slice(0, 5).map((b) => (
+                                    <span
+                                      key={b}
+                                      className={`rounded-full px-1.5 py-0.5 text-[9px] font-semibold uppercase ${
+                                        isCurrent
+                                          ? "bg-black/10 text-[#08090C]"
+                                          : "bg-white/10 text-white/80"
+                                      }`}
+                                    >
+                                      {b}
+                                    </span>
+                                  ))}
+                                </div>
+                              )}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+
+                  {p2pSources.length > 0 && (
+                    <div>
+                      <p className="px-2 pt-1 pb-1 text-[10px] font-semibold uppercase tracking-wider text-[#8CC8FF]/80">
+                        P2P Torrent ({p2pSources.length})
+                      </p>
+                      <div className="space-y-1">
+                        {p2pSources.map((opt) => {
+                          const isSwitching = switchingSourceKey === opt.key;
+                          const badges = opt.stream.score?.badges ?? [];
+                          return (
+                            <button
+                              key={opt.key}
+                              type="button"
+                              disabled={Boolean(switchingSourceKey)}
+                              onClick={() => void handleSwitchSource(opt)}
+                              className="flex w-full flex-col gap-1 rounded-xl bg-white/[0.05] px-3 py-2 text-left text-white/85 transition hover:bg-white/[0.14] disabled:opacity-50"
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="truncate text-xs font-semibold">
+                                  {opt.stream.name ?? opt.addonName}
+                                </span>
+                                <span className="shrink-0 text-[10px] font-medium text-[#8CC8FF]">
+                                  {isSwitching ? "Starting P2P..." : opt.peersLabel ?? "P2P"}
+                                </span>
+                              </div>
+                              {(opt.stream.title || opt.stream.description) && (
+                                <p className="line-clamp-2 text-[11px] opacity-75">
+                                  {opt.stream.title ?? opt.stream.description}
+                                </p>
+                              )}
+                              {badges.length > 0 && (
+                                <div className="flex flex-wrap gap-1 pt-0.5">
+                                  {badges.slice(0, 5).map((b) => (
+                                    <span
+                                      key={b}
+                                      className="rounded-full bg-white/10 px-1.5 py-0.5 text-[9px] font-semibold uppercase text-white/80"
+                                    >
+                                      {b}
+                                    </span>
+                                  ))}
+                                </div>
+                              )}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
+          {activePopover === "sleep" && (
+            <div className="apple-glass rounded-2xl p-3 shadow-2xl">
+              <div className="mb-2 flex items-center justify-between px-2">
+                <span className="text-xs font-semibold text-white">Sleep Timer</span>
+                <button
+                  type="button"
+                  onClick={() => setActivePopover(null)}
+                  className="text-xs text-white/50 hover:text-white"
+                >
+                  ✕
+                </button>
+              </div>
+              <div className="space-y-1">
+                {SLEEP_TIMER_OPTIONS.map((opt) => {
+                  const selected = sleepMode === opt.mode;
+                  return (
+                    <button
+                      key={opt.mode}
+                      type="button"
+                      onClick={() => handleSelectSleepMode(opt.mode)}
+                      className={`flex w-full flex-col rounded-xl px-3 py-2 text-left transition ${
+                        selected
+                          ? "bg-white text-[#08090C]"
+                          : "text-white/80 hover:bg-white/10"
+                      }`}
+                    >
+                      <span className="text-xs font-semibold">{opt.label}</span>
+                      <span className="text-[10px] opacity-65">{opt.desc}</span>
+                    </button>
+                  );
+                })}
               </div>
             </div>
           )}
@@ -1789,6 +2413,53 @@ export function PlayerOverlay({
                 title="Subtitles & Delay (S)"
               >
                 Subtitles
+              </button>
+
+              {nextEpisode && onReplaceTarget && (
+                <button
+                  type="button"
+                  disabled={nextEpStarting}
+                  onClick={() => void handlePlayNextEpisode()}
+                  className="rounded-full bg-white/[0.08] px-3.5 py-1.5 text-xs font-medium text-white/85 transition hover:bg-white/[0.16] disabled:opacity-50"
+                  title={`Next Episode: S${nextEpisode.seasonNumber ?? 0}E${nextEpisode.episodeNumber ?? 0} (Shift+N)`}
+                >
+                  {nextEpStarting
+                    ? `Loading S${nextEpisode.seasonNumber ?? 0}E${nextEpisode.episodeNumber ?? 0}...`
+                    : "Next Ep ⏭"}
+                </button>
+              )}
+
+              {onReplaceTarget && targetVideoId && (
+                <button
+                  type="button"
+                  onClick={() => togglePopover("sources")}
+                  className={`rounded-full px-3.5 py-1.5 text-xs font-medium transition ${
+                    activePopover === "sources"
+                      ? "bg-white text-[#08090C]"
+                      : "bg-white/[0.08] text-white/85 hover:bg-white/[0.16]"
+                  }`}
+                  title="Switch Source (Q)"
+                >
+                  Sources
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={() => togglePopover("sleep")}
+                className={`flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-medium transition ${
+                  activePopover === "sleep"
+                    ? "bg-white text-[#08090C]"
+                    : sleepBadgeLabel
+                      ? "bg-[#0A84FF]/25 text-[#8CC8FF] hover:bg-[#0A84FF]/35"
+                      : "bg-white/[0.08] text-white/85 hover:bg-white/[0.16]"
+                }`}
+                title="Sleep Timer"
+              >
+                <span>Sleep</span>
+                {sleepBadgeLabel && (
+                  <span className="font-mono text-[10px] opacity-90">{sleepBadgeLabel}</span>
+                )}
               </button>
 
               <button

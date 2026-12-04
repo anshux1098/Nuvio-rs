@@ -13,11 +13,11 @@ use nuvio_core::{
 };
 use nuvio_engine::{LocalHttpBridge, P2pStartRequest, TorrentEngine, TorrentStats};
 use nuvio_storage::{
-    export_backup, import_backup, AddonRepository, InstalledAddon, InstalledAddonInput,
-    LibraryItem, LibraryItemInput, LibraryRepository, MarkWatchedInput, NuvioBackupPayload,
-    PlayerSettings, ProfileRecord, ProfileRepository, SettingsRepository, StorageDatabase,
-    TrackPreference, TraktAccountState, UpsertWatchProgress, WatchProgressEntry,
-    WatchProgressRepository, PRIMARY_PROFILE_INDEX,
+    export_backup, import_backup, AddonRepository, ContentTrackPref, InstalledAddon,
+    InstalledAddonInput, LibraryItem, LibraryItemInput, LibraryRepository, MarkWatchedInput,
+    NuvioBackupPayload, PlayerSettings, ProfileRecord, ProfileRepository, SettingsRepository,
+    StorageDatabase, TrackPreference, TraktAccountState, UpsertContentTrackPref,
+    UpsertWatchProgress, WatchProgressEntry, WatchProgressRepository, PRIMARY_PROFILE_INDEX,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, Runtime, State};
@@ -574,13 +574,22 @@ pub async fn meta_fetch(
     media_type: String,
     id: String,
 ) -> Result<MetaResponse, String> {
+    let started = std::time::Instant::now();
     let profile_index = state.active_profile_index().await?;
     let targets = resolve_addon_targets(&state, profile_index).await?;
-    state
+    let res = state
         .addon_aggregator
         .fetch_meta(&targets, &media_type, &id)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    tracing::info!(
+        media_type = %media_type,
+        id = %id,
+        videos = res.meta.videos.len(),
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "[nuvio-episode] meta_fetch"
+    );
+    Ok(res)
 }
 
 #[tauri::command]
@@ -589,12 +598,23 @@ pub async fn streams_fetch(
     media_type: String,
     video_id: String,
 ) -> Result<Vec<AddonStreamGroup>, String> {
+    let started = std::time::Instant::now();
     let profile_index = state.active_profile_index().await?;
     let targets = resolve_addon_targets(&state, profile_index).await?;
-    Ok(state
+    let groups = state
         .addon_aggregator
         .fetch_streams(&targets, &media_type, &video_id)
-        .await)
+        .await;
+    let total_streams: usize = groups.iter().map(|g| g.streams.len()).sum();
+    tracing::info!(
+        media_type = %media_type,
+        video_id = %video_id,
+        groups = groups.len(),
+        total_streams,
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "[nuvio-episode] streams_fetch"
+    );
+    Ok(groups)
 }
 
 #[tauri::command]
@@ -738,6 +758,7 @@ pub async fn engine_start_p2p(
     sources: Option<Vec<String>>,
     file_must_include: Option<String>,
 ) -> Result<P2pStartResponse, String> {
+    let started = std::time::Instant::now();
     let (engine, bridge) = state.ensure_p2p_runtime().await?;
     let session = engine
         .start_stream(P2pStartRequest {
@@ -751,6 +772,14 @@ pub async fn engine_start_p2p(
         .map_err(|e| e.to_string())?;
 
     let stream_url = bridge.stream_url(&session.session_id);
+    tracing::info!(
+        file_idx = ?file_idx,
+        selected_file_idx = session.file_idx,
+        file_name = %session.file_name,
+        file_len = session.file_len,
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "[nuvio-episode] engine_start_p2p"
+    );
     Ok(P2pStartResponse {
         session_id: session.session_id,
         stream_url,
@@ -829,10 +858,32 @@ pub async fn introdb_segments(
     episode: Option<i32>,
     is_movie: bool,
 ) -> Result<Vec<SkipSegment>, String> {
-    Ok(state
+    let started = std::time::Instant::now();
+    let segments = state
         .introdb_client
         .fetch_skip_segments(&imdb_id, season, episode, is_movie)
-        .await)
+        .await;
+    let found_intro = segments
+        .iter()
+        .any(|s| s.kind == nuvio_core::SkipSegmentKind::Intro);
+    let found_recap = segments
+        .iter()
+        .any(|s| s.kind == nuvio_core::SkipSegmentKind::Recap);
+    let found_outro = segments
+        .iter()
+        .any(|s| s.kind == nuvio_core::SkipSegmentKind::Outro);
+    tracing::info!(
+        imdb_id = %imdb_id,
+        season = ?season,
+        episode = ?episode,
+        is_movie,
+        found_intro,
+        found_recap,
+        found_outro,
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "[nuvio-episode] introdb_segments"
+    );
+    Ok(segments)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -946,6 +997,40 @@ pub async fn track_pref_save(
         .map_err(|e| e.to_string())?;
     SettingsRepository::new(state.db.clone())
         .save_typed_track_preference(active.profile_index, &pref)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn content_track_pref_get(
+    state: State<'_, AppState>,
+    content_id: String,
+) -> Result<Option<ContentTrackPref>, String> {
+    let clean_id = content_id.trim();
+    if clean_id.is_empty() {
+        return Ok(None);
+    }
+    let active = ProfileRepository::new(state.db.clone())
+        .get_active_profile()
+        .await
+        .map_err(|e| e.to_string())?;
+    SettingsRepository::new(state.db.clone())
+        .get_content_track_pref(active.profile_index, clean_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn content_track_pref_set(
+    state: State<'_, AppState>,
+    pref: UpsertContentTrackPref,
+) -> Result<ContentTrackPref, String> {
+    let active = ProfileRepository::new(state.db.clone())
+        .get_active_profile()
+        .await
+        .map_err(|e| e.to_string())?;
+    SettingsRepository::new(state.db.clone())
+        .set_content_track_pref(active.profile_index, &pref)
         .await
         .map_err(|e| e.to_string())
 }

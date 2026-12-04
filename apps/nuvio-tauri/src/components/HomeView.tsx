@@ -36,6 +36,7 @@ interface HomeViewProps {
   onProgressChanged: () => void;
   onRetry: () => void;
   onOpenAddons: () => void;
+  onFeaturedItemsChange?: (items: MetaPreview[]) => void;
 }
 
 const INITIAL_ROW_LIMIT = 24;
@@ -417,6 +418,7 @@ export function HomeView({
   onProgressChanged,
   onRetry,
   onOpenAddons,
+  onFeaturedItemsChange,
 }: HomeViewProps) {
   const catalogDefs = useMemo<HomeCatalogDef[]>(() => {
     const hiddenSet = new Set(settings.hidden_home_catalogs ?? []);
@@ -567,6 +569,12 @@ export function HomeView({
     }
     return picked;
   }, [catalogData, catalogDefs]);
+
+  useEffect(() => {
+    if (heroItems.length > 0 && onFeaturedItemsChange) {
+      onFeaturedItemsChange(heroItems);
+    }
+  }, [heroItems, onFeaturedItemsChange]);
 
   useEffect(() => {
     if (heroItems.length <= 1 || heroPaused) return;

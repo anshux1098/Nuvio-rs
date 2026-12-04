@@ -2,14 +2,22 @@ import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react"
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { AddonsView } from "./components/AddonsView";
+import { AmbientScreensaver } from "./components/AmbientScreensaver";
+import {
+  CommandPalette,
+  type CommandPaletteActionId,
+} from "./components/CommandPalette";
 import { DetailView } from "./components/DetailView";
 import { HomeView } from "./components/HomeView";
 import { LibraryView } from "./components/LibraryView";
 import { SearchView } from "./components/SearchView";
+import type { SettingsSection } from "./components/SettingsView";
 import { Titlebar, type NavTab } from "./components/Titlebar";
+import { buildOrderedEpisodesQueue, resolveEpisodeIdentity } from "./utils/episodes";
 import { DEFAULT_SUBTITLE_STYLE } from "./types/player";
 import type {
   BootstrapPayload,
+  MetaPreview,
   PlayerLaunchTarget,
   PlayerSettings,
   WatchProgressEntry,
@@ -30,7 +38,10 @@ const DEFAULT_PLAYER_SETTINGS: PlayerSettings = {
   custom_home_catalog_order: [],
   graphics_profile: "low_memory",
   hwdec_mode: "auto_safe",
+  ambient_screensaver_enabled: true,
 };
+
+const AMBIENT_IDLE_TIMEOUT_MS = 4 * 60 * 1000;
 
 interface DetailRoute {
   mediaType: string;
@@ -50,8 +61,33 @@ export function App() {
   const [playerTarget, setPlayerTarget] = useState<PlayerLaunchTarget | null>(null);
   const [pendingDeepLinkUrl, setPendingDeepLinkUrl] = useState<string | null>(null);
   const [scrolled, setScrolled] = useState(false);
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+  const [settingsInitialSection, setSettingsInitialSection] =
+    useState<SettingsSection>("playback");
+  const [featuredItems, setFeaturedItems] = useState<MetaPreview[]>([]);
+  const [screensaverActive, setScreensaverActive] = useState(false);
+  const [globalToast, setGlobalToast] = useState<string | null>(null);
 
   const scrollContainerRef = useRef<HTMLElement | null>(null);
+  const globalToastTimerRef = useRef<number | null>(null);
+
+  const showGlobalToast = useCallback((message: string) => {
+    setGlobalToast(message);
+    if (globalToastTimerRef.current !== null) {
+      window.clearTimeout(globalToastTimerRef.current);
+    }
+    globalToastTimerRef.current = window.setTimeout(() => {
+      setGlobalToast(null);
+    }, 2800);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (globalToastTimerRef.current !== null) {
+        window.clearTimeout(globalToastTimerRef.current);
+      }
+    };
+  }, []);
 
   // Strict transparent-root rule: opaque #08090C while browsing, transparent ONLY when PlayerOverlay is open.
   useEffect(() => {
@@ -125,10 +161,22 @@ export function App() {
     }
   }, [activeTab, detailRoute]);
 
-  // Global keyboard shortcuts while browsing (ignored inside inputs or when PlayerOverlay is open)
+  // Global keyboard shortcuts while browsing (ignored when PlayerOverlay is open)
   useEffect(() => {
-    if (playerTarget) return;
+    if (playerTarget) {
+      setCommandPaletteOpen(false);
+      return;
+    }
     const onKeyDown = (event: KeyboardEvent) => {
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
+        event.preventDefault();
+        setScreensaverActive(false);
+        setCommandPaletteOpen((prev) => !prev);
+        return;
+      }
+
+      if (commandPaletteOpen) return;
+
       const el = event.target as HTMLElement | null;
       if (
         el &&
@@ -160,7 +208,107 @@ export function App() {
 
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [detailRoute, playerTarget]);
+  }, [commandPaletteOpen, detailRoute, playerTarget]);
+
+  // Ambient idle screensaver tracker: active ONLY on browse views when enabled
+  const ambientEnabled =
+    !playerTarget &&
+    (bootstrap?.settings.ambient_screensaver_enabled ?? true) &&
+    featuredItems.length > 0;
+
+  useEffect(() => {
+    if (!ambientEnabled) {
+      setScreensaverActive(false);
+      return;
+    }
+
+    let idleTimer: number | null = null;
+    const armIdleTimer = () => {
+      if (idleTimer !== null) {
+        window.clearTimeout(idleTimer);
+      }
+      idleTimer = window.setTimeout(() => {
+        setCommandPaletteOpen(false);
+        setScreensaverActive(true);
+      }, AMBIENT_IDLE_TIMEOUT_MS);
+    };
+
+    const onActivity = () => {
+      armIdleTimer();
+    };
+
+    armIdleTimer();
+    window.addEventListener("keydown", onActivity, true);
+    window.addEventListener("pointerdown", onActivity, true);
+    window.addEventListener("pointermove", onActivity, true);
+    window.addEventListener("wheel", onActivity, { capture: true, passive: true });
+
+    const gamepadPoll = window.setInterval(() => {
+      const pads = navigator.getGamepads?.() ?? [];
+      for (const pad of pads) {
+        if (!pad) continue;
+        if (
+          pad.buttons.some((b) => b.pressed) ||
+          pad.axes.some((a) => Math.abs(a) > 0.5)
+        ) {
+          armIdleTimer();
+          break;
+        }
+      }
+    }, 1000);
+
+    return () => {
+      if (idleTimer !== null) {
+        window.clearTimeout(idleTimer);
+      }
+      window.removeEventListener("keydown", onActivity, true);
+      window.removeEventListener("pointerdown", onActivity, true);
+      window.removeEventListener("pointermove", onActivity, true);
+      window.removeEventListener("wheel", onActivity, true);
+      window.clearInterval(gamepadPoll);
+    };
+  }, [ambientEnabled]);
+
+  const handlePaletteAction = useCallback(
+    async (action: CommandPaletteActionId) => {
+      switch (action) {
+        case "nav_home":
+          setDetailRoute(null);
+          setActiveTab("home");
+          break;
+        case "nav_library":
+          setDetailRoute(null);
+          setActiveTab("library");
+          break;
+        case "nav_addons":
+          setDetailRoute(null);
+          setActiveTab("addons");
+          break;
+        case "nav_settings":
+          setDetailRoute(null);
+          setSettingsInitialSection("playback");
+          setActiveTab("settings");
+          break;
+        case "nav_diagnostics":
+          setDetailRoute(null);
+          setSettingsInitialSection("diagnostics");
+          setActiveTab("settings");
+          break;
+        case "action_clear_cache":
+          try {
+            const reclaimed = await invoke<number>("engine_clear_cache");
+            const mb = (reclaimed / (1024 * 1024)).toFixed(1);
+            showGlobalToast(`Cleared ${mb} MB from torrent cache`);
+          } catch (err) {
+            showGlobalToast(
+              typeof err === "string" ? err : "Failed to clear torrent cache"
+            );
+          }
+          break;
+      }
+    },
+    [showGlobalToast]
+  );
 
   const handleProfileSwitch = async (profileIndex: number) => {
     try {
@@ -220,43 +368,32 @@ export function App() {
 
       if (firstHttpUrl) {
         const episodesQueue = metaRes?.meta.videos
-          ? [...metaRes.meta.videos]
-              .sort((a, b) => {
-                const sa = a.season ?? 0;
-                const sb = b.season ?? 0;
-                if (sa !== sb) {
-                  if (sa === 0) return 1;
-                  if (sb === 0) return -1;
-                  return sa - sb;
-                }
-                return (a.episode ?? 0) - (b.episode ?? 0);
-              })
-              .map((v) => ({
-                videoId: v.id,
-                title: v.title,
-                seasonNumber: v.season,
-                episodeNumber: v.episode,
-                backdrop: v.thumbnail,
-              }))
+          ? buildOrderedEpisodesQueue(metaRes.meta.videos, entry.backdrop ?? null)
           : undefined;
+        const resolvedIdentity = resolveEpisodeIdentity({
+          contentId: entry.content_id,
+          videoId: entry.video_id,
+          seasonNumber: entry.season_number,
+          episodeNumber: entry.episode_number,
+        });
 
         setPlayerTarget({
           url: firstHttpUrl,
           title: entry.title,
           subtitle:
-            entry.season_number != null && entry.episode_number != null
-              ? `S${entry.season_number}E${entry.episode_number}${
+            resolvedIdentity.season != null && resolvedIdentity.episode != null
+              ? `S${resolvedIdentity.season}E${resolvedIdentity.episode}${
                   entry.episode_title ? ` · ${entry.episode_title}` : ""
                 }`
               : undefined,
           contentId: entry.content_id,
           contentType: entry.content_type,
           videoId: entry.video_id,
-          imdbId: entry.content_id.startsWith("tt") ? entry.content_id : null,
+          imdbId: resolvedIdentity.imdbId,
           poster: entry.poster,
           backdrop: entry.backdrop,
-          seasonNumber: entry.season_number,
-          episodeNumber: entry.episode_number,
+          seasonNumber: resolvedIdentity.season,
+          episodeNumber: resolvedIdentity.episode,
           episodeTitle: entry.episode_title,
           resumePositionMs: entry.position_ms,
           episodesQueue,
@@ -407,6 +544,7 @@ export function App() {
               setDetailRoute(null);
               setActiveTab("addons");
             }}
+            onFeaturedItemsChange={setFeaturedItems}
           />
         ) : activeTab === "search" ? (
           <SearchView
@@ -440,6 +578,7 @@ export function App() {
           >
             <SettingsView
               initialSettings={bootstrap.settings}
+              initialSection={settingsInitialSection}
               profiles={bootstrap.profiles}
               activeProfile={bootstrap.active_profile}
               onSettingsChanged={(next) =>
@@ -454,6 +593,27 @@ export function App() {
           </Suspense>
         )}
       </main>
+
+      {globalToast && (
+        <div className="apple-glass pointer-events-none fixed bottom-6 left-1/2 z-50 -translate-x-1/2 rounded-full px-4 py-1.5 text-xs font-medium text-white shadow-xl">
+          {globalToast}
+        </div>
+      )}
+
+      <CommandPalette
+        open={commandPaletteOpen}
+        onClose={() => setCommandPaletteOpen(false)}
+        onAction={handlePaletteAction}
+        onOpenDetail={(mediaType, id) => {
+          setDetailRoute({ mediaType, id });
+        }}
+      />
+
+      <AmbientScreensaver
+        active={screensaverActive}
+        items={featuredItems}
+        onDismiss={() => setScreensaverActive(false)}
+      />
     </div>
   );
 }

@@ -16,7 +16,7 @@ import type {
   UpdateCheckResult,
 } from "../types/stremio";
 
-type SettingsSection =
+export type SettingsSection =
   | "playback"
   | "p2p"
   | "integrations"
@@ -25,6 +25,7 @@ type SettingsSection =
 
 interface SettingsViewProps {
   initialSettings: PlayerSettings;
+  initialSection?: SettingsSection;
   profiles: ProfileRecord[];
   activeProfile: ProfileRecord;
   onSettingsChanged: (next: PlayerSettings) => void;
@@ -99,6 +100,7 @@ function mergeAlphaWithRgb(existingArgb: string, rgbHex: string): string {
 
 export function SettingsView({
   initialSettings,
+  initialSection,
   profiles,
   activeProfile,
   onSettingsChanged,
@@ -108,7 +110,13 @@ export function SettingsView({
   onBackupImported,
   onLaunchTestPlayer,
 }: SettingsViewProps) {
-  const [section, setSection] = useState<SettingsSection>("playback");
+  const [section, setSection] = useState<SettingsSection>(initialSection ?? "playback");
+
+  useEffect(() => {
+    if (initialSection) {
+      setSection(initialSection);
+    }
+  }, [initialSection]);
   const [draft, setDraft] = useState<PlayerSettings>(initialSettings);
   const [saving, setSaving] = useState(false);
   const [saveMessage, setSaveMessage] = useState<string | null>(null);
@@ -631,6 +639,30 @@ export function SettingsView({
                       <option value="auto_safe">Auto-Safe (D3D11VA / DXVA2)</option>
                       <option value="software">Software Decode (CPU Fallback)</option>
                     </select>
+                  </label>
+                </div>
+
+                <div className="flex items-center justify-between gap-4 px-6 py-4">
+                  <div>
+                    <p className="text-xs font-medium text-white/90">Ambient Idle Screensaver</p>
+                    <p className="text-[11px] text-white/50">
+                      Fade in featured artwork after 4 minutes of inactivity while browsing.
+                    </p>
+                  </div>
+                  <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-white/80">
+                    <input
+                      type="checkbox"
+                      checked={draft.ambient_screensaver_enabled}
+                      onChange={(e) => {
+                        setDraft((prev) => ({
+                          ...prev,
+                          ambient_screensaver_enabled: e.target.checked,
+                        }));
+                        setSaveMessage(null);
+                      }}
+                      className="h-4 w-4 accent-[#0A84FF]"
+                    />
+                    <span>{draft.ambient_screensaver_enabled ? "Enabled" : "Off"}</span>
                   </label>
                 </div>
 

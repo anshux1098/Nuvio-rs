@@ -416,8 +416,15 @@ impl TorrentEngine {
 
         let (magnet, trackers) = build_magnet_uri_and_trackers(&req)?;
         let tracker_count = trackers.len();
+        // For season-pack episodes with an explicit file_idx, restrict `only_files` immediately so
+        // librqbit never allocates or fetches pieces for unrelated episodes. When file_idx is not
+        // provided, start paused while resolving metadata so we only download the chosen video file.
+        let initial_only_files = req.file_idx.map(|idx| vec![idx]);
+        let start_paused = initial_only_files.is_none();
         let add_opts = AddTorrentOptions {
             overwrite: true,
+            paused: start_paused,
+            only_files: initial_only_files,
             peer_limit: Some(DEFAULT_PEER_LIMIT),
             trackers: Some(trackers),
             ..Default::default()
@@ -449,39 +456,38 @@ impl TorrentEngine {
             .into_handle()
             .ok_or_else(|| EngineError::P2p("torrent handle unavailable".into()))?;
 
-        if let Err(err) =
-            tokio::time::timeout(self.metadata_timeout, handle.wait_until_initialized()).await
-        {
-            let stats = handle.stats();
-            let (live_peers, seen_peers, connecting_peers, dead_peers) = match stats.live {
-                Some(ref live) => (
-                    live.snapshot.peer_stats.live,
-                    live.snapshot.peer_stats.seen,
-                    live.snapshot.peer_stats.connecting,
-                    live.snapshot.peer_stats.dead,
-                ),
-                None => (0, 0, 0, 0),
-            };
-            let _ = self
-                .session
-                .delete(TorrentIdOrHash::Id(torrent_id), true)
-                .await;
-            return Err(EngineError::P2p(format!(
-                "timed out waiting for torrent initialization after {}s (trackers={tracker_count}, dht_enabled={}, peers_live={live_peers}, peers_seen={seen_peers}, peers_connecting={connecting_peers}, peers_dead={dead_peers}): {err}",
-                self.metadata_timeout.as_secs(),
-                self.dht_enabled,
-            )));
-        }
-
-        // Wait_until_initialized returns Result; surface initialization errors cleanly.
-        if let Err(err) = handle.wait_until_initialized().await {
-            let _ = self
-                .session
-                .delete(TorrentIdOrHash::Id(torrent_id), true)
-                .await;
-            return Err(EngineError::P2p(format!(
-                "torrent initialization failed: {err:#}"
-            )));
+        match tokio::time::timeout(self.metadata_timeout, handle.wait_until_initialized()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                let _ = self
+                    .session
+                    .delete(TorrentIdOrHash::Id(torrent_id), true)
+                    .await;
+                return Err(EngineError::P2p(format!(
+                    "torrent initialization failed: {err:#}"
+                )));
+            }
+            Err(err) => {
+                let stats = handle.stats();
+                let (live_peers, seen_peers, connecting_peers, dead_peers) = match stats.live {
+                    Some(ref live) => (
+                        live.snapshot.peer_stats.live,
+                        live.snapshot.peer_stats.seen,
+                        live.snapshot.peer_stats.connecting,
+                        live.snapshot.peer_stats.dead,
+                    ),
+                    None => (0, 0, 0, 0),
+                };
+                let _ = self
+                    .session
+                    .delete(TorrentIdOrHash::Id(torrent_id), true)
+                    .await;
+                return Err(EngineError::P2p(format!(
+                    "timed out waiting for torrent initialization after {}s (trackers={tracker_count}, dht_enabled={}, peers_live={live_peers}, peers_seen={seen_peers}, peers_connecting={connecting_peers}, peers_dead={dead_peers}): {err}",
+                    self.metadata_timeout.as_secs(),
+                    self.dht_enabled,
+                )));
+            }
         }
 
         let files: Vec<(usize, String, u64)> = handle
@@ -512,12 +518,20 @@ impl TorrentEngine {
             .find(|(idx, _, _)| *idx == selected_idx)
             .ok_or_else(|| EngineError::P2p("selected file index missing".into()))?;
 
-        let mut only_files = HashSet::new();
-        only_files.insert(selected_idx);
-        self.session
-            .update_only_files(&handle, &only_files)
-            .await
-            .map_err(|e| EngineError::P2p(format!("failed to restrict torrent files: {e:#}")))?;
+        if req.file_idx != Some(selected_idx) {
+            let mut only_files = HashSet::new();
+            only_files.insert(selected_idx);
+            self.session
+                .update_only_files(&handle, &only_files)
+                .await
+                .map_err(|e| EngineError::P2p(format!("failed to restrict torrent files: {e:#}")))?;
+        }
+        if start_paused {
+            self.session
+                .unpause(&handle)
+                .await
+                .map_err(|e| EngineError::P2p(format!("failed to unpause torrent: {e:#}")))?;
+        }
 
         let session_id = generate_session_id();
 

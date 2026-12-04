@@ -28,8 +28,8 @@ pub use profiles::{
     PRIMARY_PROFILE_INDEX,
 };
 pub use settings::{
-    PlayerSettings, PlayerSettingsPayload, SettingsRepository, SubtitleMode, TrackPreference,
-    TrackPreferencePayload, TraktAccountState,
+    ContentTrackPref, PlayerSettings, PlayerSettingsPayload, SettingsRepository, SubtitleMode,
+    TrackPreference, TrackPreferencePayload, TraktAccountState, UpsertContentTrackPref,
 };
 pub use watch_progress::{
     build_progress_key, compute_completion, should_store_progress, MarkWatchedInput,

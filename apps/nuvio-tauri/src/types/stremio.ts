@@ -322,6 +322,23 @@ export interface PlayerSettings {
   custom_home_catalog_order: string[];
   graphics_profile: GraphicsProfile;
   hwdec_mode: HwdecMode;
+  ambient_screensaver_enabled: boolean;
+}
+
+export interface ContentTrackPref {
+  profile_id: number;
+  content_id: string;
+  audio_lang: string | null;
+  sub_lang: string | null;
+  sub_disabled: boolean;
+  updated_at_epoch_ms: number;
+}
+
+export interface UpsertContentTrackPref {
+  content_id: string;
+  audio_lang: string | null;
+  sub_lang: string | null;
+  sub_disabled: boolean;
 }
 
 export interface DiagnosticsSummary {

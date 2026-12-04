@@ -2,8 +2,8 @@ use crate::{
     AddonRepository, CreateProfileInput, ImageCacheEntryInput, ImageCacheRepository,
     InstalledAddonInput, LibraryItemInput, LibraryRepository, PlayerSettings,
     PlayerSettingsPayload, ProfileRepository, SettingsRepository, StorageDatabase, SubtitleMode,
-    TrackPreference, TrackPreferencePayload, TraktAccountState, UpsertWatchProgress,
-    WatchProgressRepository,
+    TrackPreference, TrackPreferencePayload, TraktAccountState, UpsertContentTrackPref,
+    UpsertWatchProgress, WatchProgressRepository,
 };
 use nuvio_player::{AspectMode, AssOverrideMode, GraphicsProfile, HwdecMode, SubtitleStyle};
 
@@ -390,6 +390,7 @@ async fn typed_player_settings_track_pref_and_trakt_roundtrip_in_memory() {
         custom_home_catalog_order: vec!["com.linvo.cinemeta:movie:top".into()],
         graphics_profile: GraphicsProfile::Balanced,
         hwdec_mode: HwdecMode::Software,
+        ambient_screensaver_enabled: false,
     };
     repo.save_typed_player_settings(1, &typed_settings)
         .await
@@ -397,7 +398,7 @@ async fn typed_player_settings_track_pref_and_trakt_roundtrip_in_memory() {
     let loaded_settings = repo.get_typed_player_settings(1).await.unwrap();
     assert_eq!(loaded_settings, typed_settings);
 
-    // Verify legacy JSON without Phase 6D GPU fields migrates seamlessly to defaults.
+    // Verify legacy JSON without Phase 6D/7A-2 fields migrates seamlessly to defaults.
     repo.save_namespaced_json(
         1,
         "player_settings_typed",
@@ -409,6 +410,7 @@ async fn typed_player_settings_track_pref_and_trakt_roundtrip_in_memory() {
     assert!(!default_migrated.skip_intro_enabled);
     assert_eq!(default_migrated.graphics_profile, GraphicsProfile::LowMemory);
     assert_eq!(default_migrated.hwdec_mode, HwdecMode::AutoSafe);
+    assert!(default_migrated.ambient_screensaver_enabled);
 
     let track_pref = TrackPreference {
         content_id: "tt0944947:1:1".into(),
@@ -909,4 +911,155 @@ async fn json_backup_roundtrip_excludes_trakt_secrets() {
     let preserved_trakt = settings_repo.get_trakt_account(2).await.unwrap();
     assert!(preserved_trakt.connected);
     assert_eq!(preserved_trakt.access_token, "SECRET_ACCESS_TOKEN");
+}
+
+#[tokio::test]
+async fn content_track_prefs_roundtrip_and_profile_isolation() {
+    let db = StorageDatabase::open_in_memory().await.expect("open memory db");
+    let profiles = ProfileRepository::new(db.clone());
+    let settings = SettingsRepository::new(db);
+
+    profiles
+        .create_profile(CreateProfileInput {
+            profile_index: Some(2),
+            name: "Anime".into(),
+            avatar_color_hex: None,
+            avatar_id: None,
+            avatar_url: None,
+            uses_primary_addons: false,
+            pin_enabled: false,
+        })
+        .await
+        .unwrap();
+
+    assert!(settings
+        .get_content_track_pref(1, "tt0944947")
+        .await
+        .unwrap()
+        .is_none());
+
+    let saved = settings
+        .set_content_track_pref(
+            1,
+            &UpsertContentTrackPref {
+                content_id: "tt0944947".into(),
+                audio_lang: Some("jpn".into()),
+                sub_lang: Some("eng".into()),
+                sub_disabled: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(saved.profile_id, 1);
+    assert_eq!(saved.content_id, "tt0944947");
+    assert_eq!(saved.audio_lang.as_deref(), Some("jpn"));
+    assert_eq!(saved.sub_lang.as_deref(), Some("eng"));
+    assert!(!saved.sub_disabled);
+    assert!(saved.updated_at_epoch_ms > 0);
+
+    let loaded = settings
+        .get_content_track_pref(1, "tt0944947")
+        .await
+        .unwrap()
+        .expect("saved content track pref");
+    assert_eq!(loaded, saved);
+
+    // Profile 2 should not see Profile 1's preference.
+    assert!(settings
+        .get_content_track_pref(2, "tt0944947")
+        .await
+        .unwrap()
+        .is_none());
+
+    // Updating to disable subtitles persists sub_disabled = true.
+    let disabled = settings
+        .set_content_track_pref(
+            1,
+            &UpsertContentTrackPref {
+                content_id: "tt0944947".into(),
+                audio_lang: Some("eng".into()),
+                sub_lang: None,
+                sub_disabled: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(disabled.sub_disabled);
+    assert_eq!(disabled.sub_lang, None);
+    assert_eq!(disabled.audio_lang.as_deref(), Some("eng"));
+
+    let reloaded = settings
+        .get_content_track_pref(1, "tt0944947")
+        .await
+        .unwrap()
+        .expect("reloaded");
+    assert!(reloaded.sub_disabled);
+    assert_eq!(reloaded.audio_lang.as_deref(), Some("eng"));
+}
+
+#[tokio::test]
+async fn migrates_v2_schema_to_v3_and_creates_content_track_prefs() {
+    let dir = std::env::temp_dir().join(format!("nuvio-v2-mig-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("legacy_v2.db");
+    let _ = std::fs::remove_file(&db_path);
+
+    // Seed a v2 SQLite database without `content_track_prefs`.
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "
+            CREATE TABLE profiles (
+                profile_index INTEGER PRIMARY KEY,
+                name TEXT NOT NULL,
+                avatar_color_hex TEXT NOT NULL DEFAULT '#1E88E5',
+                avatar_id TEXT,
+                avatar_url TEXT,
+                uses_primary_addons INTEGER NOT NULL DEFAULT 0,
+                pin_enabled INTEGER NOT NULL DEFAULT 0,
+                is_active INTEGER NOT NULL DEFAULT 1,
+                created_at_ms INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL
+            );
+            INSERT INTO profiles (profile_index, name, created_at_ms, updated_at_ms)
+            VALUES (1, 'Default', 1, 1);
+            PRAGMA user_version = 2;
+            ",
+        )
+        .unwrap();
+    }
+
+    let db = StorageDatabase::open(&db_path)
+        .await
+        .expect("open and migrate v2 db");
+    let version: i32 = db
+        .with_conn(|conn| {
+            conn.query_row("PRAGMA user_version;", [], |row| row.get(0))
+                .map_err(Into::into)
+        })
+        .await
+        .unwrap();
+    assert_eq!(version, 3);
+
+    let settings = SettingsRepository::new(db);
+    let saved = settings
+        .set_content_track_pref(
+            1,
+            &UpsertContentTrackPref {
+                content_id: "tt0133093".into(),
+                audio_lang: Some("eng".into()),
+                sub_lang: None,
+                sub_disabled: true,
+            },
+        )
+        .await
+        .unwrap();
+    let loaded = settings
+        .get_content_track_pref(1, "tt0133093")
+        .await
+        .unwrap()
+        .expect("migrated table accepts rows");
+    assert_eq!(loaded, saved);
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
