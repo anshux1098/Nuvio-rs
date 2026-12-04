@@ -78,6 +78,52 @@ fn should_emit_snapshot(last: &Option<PlayerSnapshot>, next: &PlayerSnapshot) ->
     last.as_ref() != Some(next)
 }
 
+/// Maps `None` -> `"no"` and `Some(id >= 1)` -> `id.to_string()` as a JSON string for `aid`/`sid`.
+fn track_selection_property_value(track_id: Option<i64>) -> Result<Value, PlayerErrorPayload> {
+    match track_id {
+        None => Ok(json!("no")),
+        Some(id) if id >= 1 => Ok(json!(id.to_string())),
+        Some(id) => Err(PlayerErrorPayload {
+            code: "MPV_INVALID_TRACK_ID".to_string(),
+            message: format!("Invalid track ID {id}: track IDs must be >= 1."),
+            detail: format!("rejected track_id={id} for aid/sid selection"),
+            dll_search_paths: Vec::new(),
+        }),
+    }
+}
+
+/// Extracts `(mpv_property, mapped_value)` for track selection commands (`aid` / `sid`).
+fn map_track_selection_command(
+    command: &PlayerCommand,
+) -> Option<(&'static str, Result<Value, PlayerErrorPayload>)> {
+    match command {
+        PlayerCommand::SelectAudioTrack { track_id } => {
+            Some(("aid", track_selection_property_value(*track_id)))
+        }
+        PlayerCommand::SelectSubtitleTrack { track_id } => {
+            Some(("sid", track_selection_property_value(*track_id)))
+        }
+        _ => None,
+    }
+}
+
+fn resolve_active_track_id(
+    prop_value: Option<&str>,
+    tracks: &[nuvio_player::MediaTrack],
+    fallback: Option<i64>,
+) -> Option<i64> {
+    let trimmed = prop_value?.trim();
+    if trimmed.eq_ignore_ascii_case("no") {
+        return None;
+    }
+    if let Ok(id) = trimmed.parse::<i64>() {
+        if id >= 1 && tracks.iter().any(|t| t.id == id) {
+            return Some(id);
+        }
+    }
+    fallback
+}
+
 impl PlayerSessionState {
     fn cancel_emitter(&self) {
         if let Ok(mut guard) = self.emitter_cancel.lock() {
@@ -495,6 +541,21 @@ async fn query_snapshot<R: Runtime>(
             other => other,
         };
         let parsed = parse_mpv_track_list(&raw_tracks);
+        let get_str = |name: &str| -> Option<String> {
+            mpv.get_property(name.to_string(), "string".to_string(), MAIN_WINDOW_LABEL)
+                .ok()
+                .and_then(|v| v.as_str().map(ToOwned::to_owned))
+        };
+        let active_audio_id = resolve_active_track_id(
+            get_str("aid").as_deref(),
+            &parsed.audio_tracks,
+            parsed.active_audio_id,
+        );
+        let active_sub_id = resolve_active_track_id(
+            get_str("sid").as_deref(),
+            &parsed.subtitle_tracks,
+            parsed.active_sub_id,
+        );
 
         Ok(PlayerSnapshot {
             position_sec,
@@ -507,8 +568,8 @@ async fn query_snapshot<R: Runtime>(
             aspect_mode,
             audio_tracks: parsed.audio_tracks,
             subtitle_tracks: parsed.subtitle_tracks,
-            active_audio_id: parsed.active_audio_id,
-            active_sub_id: parsed.active_sub_id,
+            active_audio_id,
+            active_sub_id,
             subtitle_delay_sec,
             error: None,
         })
@@ -539,6 +600,11 @@ pub async fn player_command<R: Runtime>(
     state: State<'_, PlayerSessionState>,
     mut command: PlayerCommand,
 ) -> Result<PlayerSnapshot, PlayerErrorPayload> {
+    let validated_track_prop = match map_track_selection_command(&command) {
+        Some((prop, res)) => Some((prop, res?)),
+        None => None,
+    };
+
     match &mut command {
         PlayerCommand::LoadUrl { url } => {
             *url = validate_playable_url(url)?;
@@ -650,19 +716,10 @@ pub async fn player_command<R: Runtime>(
                 mpv.set_property("panscan", &json!(panscan), MAIN_WINDOW_LABEL)?;
                 mpv.set_property("video-unscaled", &json!("no"), MAIN_WINDOW_LABEL)?;
             }
-            PlayerCommand::SelectAudioTrack { track_id } => {
-                let val = match track_id {
-                    Some(id) => json!(id),
-                    None => json!("no"),
-                };
-                mpv.set_property("aid", &val, MAIN_WINDOW_LABEL)?;
-            }
-            PlayerCommand::SelectSubtitleTrack { track_id } => {
-                let val = match track_id {
-                    Some(id) => json!(id),
-                    None => json!("no"),
-                };
-                mpv.set_property("sid", &val, MAIN_WINDOW_LABEL)?;
+            PlayerCommand::SelectAudioTrack { .. } | PlayerCommand::SelectSubtitleTrack { .. } => {
+                if let Some((prop, val)) = validated_track_prop {
+                    mpv.set_property(prop, &val, MAIN_WINDOW_LABEL)?;
+                }
             }
             PlayerCommand::AddExternalSubtitle {
                 url,
@@ -746,7 +803,8 @@ mod tests {
     use nuvio_player::{MpvLaunchConfig, PlayerSnapshot};
 
     use super::{
-        build_mpv_config, map_mpv_error, should_emit_snapshot, validate_playable_url,
+        build_mpv_config, map_mpv_error, map_track_selection_command, resolve_active_track_id,
+        should_emit_snapshot, validate_playable_url,
     };
 
     #[test]
@@ -844,5 +902,75 @@ mod tests {
             let err = validate_playable_url(bad).unwrap_err();
             assert_eq!(err.code, "MPV_INVALID_URL", "expected rejection for {bad}");
         }
+    }
+
+    #[test]
+    fn maps_track_selection_commands_to_mpv_string_properties() {
+        use nuvio_player::{MediaTrack, PlayerCommand, TrackKind};
+        use serde_json::json;
+
+        let (prop, val) =
+            map_track_selection_command(&PlayerCommand::SelectAudioTrack { track_id: None })
+                .expect("audio off mapping");
+        assert_eq!(prop, "aid");
+        assert_eq!(val.unwrap(), json!("no"));
+
+        let (prop, val) =
+            map_track_selection_command(&PlayerCommand::SelectAudioTrack { track_id: Some(2) })
+                .expect("audio track 2 mapping");
+        assert_eq!(prop, "aid");
+        assert_eq!(val.unwrap(), json!("2"));
+
+        let (prop, val) =
+            map_track_selection_command(&PlayerCommand::SelectSubtitleTrack { track_id: None })
+                .expect("subtitle off mapping");
+        assert_eq!(prop, "sid");
+        assert_eq!(val.unwrap(), json!("no"));
+
+        let (prop, val) =
+            map_track_selection_command(&PlayerCommand::SelectSubtitleTrack { track_id: Some(2) })
+                .expect("subtitle track 2 mapping");
+        assert_eq!(prop, "sid");
+        assert_eq!(val.unwrap(), json!("2"));
+
+        for invalid in [0, -1] {
+            let (_, audio_err) = map_track_selection_command(&PlayerCommand::SelectAudioTrack {
+                track_id: Some(invalid),
+            })
+            .expect("audio invalid id mapping");
+            assert_eq!(audio_err.unwrap_err().code, "MPV_INVALID_TRACK_ID");
+
+            let (_, sub_err) = map_track_selection_command(&PlayerCommand::SelectSubtitleTrack {
+                track_id: Some(invalid),
+            })
+            .expect("subtitle invalid id mapping");
+            assert_eq!(sub_err.unwrap_err().code, "MPV_INVALID_TRACK_ID");
+        }
+
+        let tracks = vec![
+            MediaTrack {
+                id: 1,
+                kind: TrackKind::Subtitle,
+                title: None,
+                language: Some("eng".to_string()),
+                selected: true,
+            },
+            MediaTrack {
+                id: 2,
+                kind: TrackKind::Subtitle,
+                title: None,
+                language: Some("jpn".to_string()),
+                selected: false,
+            },
+        ];
+        assert_eq!(resolve_active_track_id(Some("no"), &tracks, Some(1)), None);
+        assert_eq!(
+            resolve_active_track_id(Some("2"), &tracks, Some(1)),
+            Some(2)
+        );
+        assert_eq!(
+            resolve_active_track_id(Some("auto"), &tracks, Some(1)),
+            Some(1)
+        );
     }
 }

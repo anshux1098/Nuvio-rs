@@ -1131,10 +1131,10 @@ export function PlayerOverlay({
                 <button
                   type="button"
                   onClick={() => {
-                    setSelectedAddonSubUrl("");
                     void sendCommand({ type: "select_subtitle_track", track_id: null }).then(
                       (next) => {
                         if (next) {
+                          setSelectedAddonSubUrl("");
                           void saveTrackPreference(
                             {
                               subtitle_mode: "disabled",
@@ -1166,10 +1166,10 @@ export function PlayerOverlay({
                       key={`track-${t.id}`}
                       type="button"
                       onClick={() => {
-                        setSelectedAddonSubUrl("");
                         void sendCommand({ type: "select_subtitle_track", track_id: t.id }).then(
                           (next) => {
                             if (next) {
+                              setSelectedAddonSubUrl("");
                               void saveTrackPreference(
                                 {
                                   subtitle_mode: "internal",
@@ -1213,7 +1213,6 @@ export function PlayerOverlay({
                           key={`addon-${idx}`}
                           type="button"
                           onClick={() => {
-                            setSelectedAddonSubUrl(entry.sub.url);
                             void sendCommand({
                               type: "add_external_subtitle",
                               url: entry.sub.url,
@@ -1221,6 +1220,7 @@ export function PlayerOverlay({
                               language: entry.sub.lang,
                             }).then((next) => {
                               if (next) {
+                                setSelectedAddonSubUrl(entry.sub.url);
                                 void saveTrackPreference(
                                   {
                                     subtitle_mode: "addon",
