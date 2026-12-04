@@ -11,6 +11,9 @@ import type {
   PlayerSettings,
   WatchProgressEntry,
 } from "../types/stremio";
+import { useParallaxTilt } from "../hooks/useParallaxTilt";
+import { useSpatialNav } from "../hooks/useSpatialNav";
+import { optimizeImageUrl } from "../utils/imageUrl";
 import { PosterCard } from "./PosterCard";
 
 interface HomeCatalogDef {
@@ -38,6 +41,308 @@ interface HomeViewProps {
 const INITIAL_ROW_LIMIT = 24;
 const HERO_CAROUSEL_COUNT = 5;
 const HERO_INTERVAL_MS = 10000;
+const POSTER_CARD_STRIDE_PX = 188; // 168px card + 20px gap
+const HORIZONTAL_OVERSCAN = 4;
+
+function formatRemainingTime(positionMs: number, durationMs: number): string | null {
+  if (!Number.isFinite(durationMs) || durationMs <= 0) return null;
+  const remainingMs = Math.max(0, durationMs - Math.max(0, positionMs));
+  const totalMinutes = Math.max(1, Math.round(remainingMs / 60000));
+  if (totalMinutes < 60) return `${totalMinutes}m left`;
+  const hrs = Math.floor(totalMinutes / 60);
+  const mins = totalMinutes % 60;
+  return mins > 0 ? `${hrs}h ${mins}m left` : `${hrs}h left`;
+}
+
+interface UpNextCardProps {
+  entry: WatchProgressEntry;
+  onResume: (entry: WatchProgressEntry) => void;
+  onProgressChanged: () => void;
+}
+
+function UpNextCard({ entry, onResume, onProgressChanged }: UpNextCardProps) {
+  const { cardRef, onPointerEnter, onPointerMove, onPointerLeave } =
+    useParallaxTilt<HTMLDivElement>();
+  const imgSrc = optimizeImageUrl(entry.backdrop ?? entry.poster, "still");
+  const remainingLabel = formatRemainingTime(entry.position_ms, entry.duration_ms);
+
+  const handleMarkWatched = async (e: React.MouseEvent) => {
+    e.stopPropagation();
+    const payload: MarkWatchedInput = {
+      content_id: entry.content_id,
+      content_type: entry.content_type,
+      video_id: entry.video_id,
+      title: entry.title,
+      poster: entry.poster,
+      backdrop: entry.backdrop,
+      season_number: entry.season_number,
+      episode_number: entry.episode_number,
+      episode_title: entry.episode_title,
+      duration_ms: entry.duration_ms > 0 ? entry.duration_ms : null,
+    };
+    await invoke("watch_progress_mark_watched", { entry: payload });
+    onProgressChanged();
+  };
+
+  const handleRemove = async (e: React.MouseEvent) => {
+    e.stopPropagation();
+    await invoke("watch_progress_remove", { progressKey: entry.progress_key });
+    onProgressChanged();
+  };
+
+  return (
+    <div
+      role="button"
+      tabIndex={0}
+      data-focusable="true"
+      onClick={() => onResume(entry)}
+      onPointerEnter={onPointerEnter}
+      onPointerMove={onPointerMove}
+      onPointerLeave={onPointerLeave}
+      onKeyDown={(e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          onResume(entry);
+        }
+      }}
+      className="group flex w-[288px] shrink-0 cursor-pointer flex-col text-left focus:outline-none"
+    >
+      <div
+        ref={cardRef}
+        className="tvos-card relative aspect-video w-full overflow-hidden rounded-2xl bg-white/[0.06] ring-1 ring-white/[0.1]"
+      >
+        {imgSrc ? (
+          <img
+            src={imgSrc}
+            alt={entry.title}
+            loading="lazy"
+            decoding="async"
+            className="h-full w-full object-cover"
+          />
+        ) : (
+          <div className="flex h-full items-center justify-center text-xs text-white/45">
+            Resume Playback
+          </div>
+        )}
+        <div className="tvos-card-glare pointer-events-none absolute inset-0 rounded-2xl" />
+        <div className="absolute inset-0 bg-gradient-to-t from-black/85 via-black/15 to-transparent" />
+
+        {/* Hover Quick Actions */}
+        <div className="absolute top-2.5 right-2.5 z-10 flex items-center gap-1 opacity-0 transition duration-200 group-hover:opacity-100 group-focus-within:opacity-100">
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onResume(entry);
+            }}
+            title="Resume"
+            className="rounded-full bg-white/95 px-2.5 py-1 text-[10px] font-semibold text-[#08090C] shadow hover:bg-white"
+          >
+            ▶ Resume
+          </button>
+          <button
+            type="button"
+            onClick={(e) => void handleMarkWatched(e)}
+            title="Mark Watched"
+            className="rounded-full bg-black/70 px-2 py-1 text-[10px] font-medium text-white backdrop-blur-md hover:bg-emerald-500/80"
+          >
+            ✓
+          </button>
+          <button
+            type="button"
+            onClick={(e) => void handleRemove(e)}
+            title="Remove from Continue Watching"
+            className="rounded-full bg-black/70 px-2 py-1 text-[10px] font-medium text-white backdrop-blur-md hover:bg-red-500/80"
+          >
+            ×
+          </button>
+        </div>
+
+        <div className="absolute inset-x-3 bottom-3.5 flex items-end justify-between gap-2">
+          <div className="min-w-0">
+            <p className="truncate text-[13px] font-semibold text-white drop-shadow">
+              {entry.title}
+            </p>
+            <p className="truncate text-[11px] text-white/75">
+              {entry.season_number != null && entry.episode_number != null
+                ? `S${entry.season_number}E${entry.episode_number}${
+                    entry.episode_title ? ` · ${entry.episode_title}` : ""
+                  }`
+                : `${Math.round(entry.progress_percent)}% watched`}
+            </p>
+          </div>
+          {remainingLabel && (
+            <span className="shrink-0 rounded-full bg-black/60 px-2 py-0.5 text-[10px] font-medium text-white/90 backdrop-blur-md">
+              {remainingLabel}
+            </span>
+          )}
+        </div>
+        <div className="absolute inset-x-0 bottom-0 h-[3px] bg-white/20">
+          <div
+            className="h-full bg-[#0A84FF]"
+            style={{ width: `${Math.min(100, Math.max(3, entry.progress_percent))}%` }}
+          />
+        </div>
+      </div>
+    </div>
+  );
+}
+
+interface VirtualizedPosterShelfProps {
+  title: string;
+  subtitle?: string;
+  trailing?: React.ReactNode;
+  items: MetaPreview[];
+  loading?: boolean;
+  error?: string;
+  onSelect: (mediaType: string, id: string) => void;
+}
+
+function VirtualizedPosterShelf({
+  title,
+  subtitle,
+  trailing,
+  items,
+  loading,
+  error,
+  onSelect,
+}: VirtualizedPosterShelfProps) {
+  const sectionRef = useRef<HTMLElement | null>(null);
+  const scrollerRef = useRef<HTMLDivElement | null>(null);
+  const [isNearViewport, setIsNearViewport] = useState(true);
+  const [range, setRange] = useState<{ start: number; end: number }>({
+    start: 0,
+    end: 14,
+  });
+
+  useEffect(() => {
+    const el = sectionRef.current;
+    if (!el || typeof IntersectionObserver === "undefined") return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        const visible = entries.some((entry) => entry.isIntersecting);
+        setIsNearViewport(visible);
+      },
+      { rootMargin: "320px 0px" }
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+
+  useEffect(() => {
+    const el = scrollerRef.current;
+    if (!el) return;
+
+    const updateRange = () => {
+      const scrollLeft = el.scrollLeft;
+      const viewportW = el.clientWidth || 1280;
+      const start = Math.max(0, Math.floor(scrollLeft / POSTER_CARD_STRIDE_PX) - HORIZONTAL_OVERSCAN);
+      const visibleCount = Math.ceil(viewportW / POSTER_CARD_STRIDE_PX) + HORIZONTAL_OVERSCAN * 2;
+      const end = Math.min(items.length, start + Math.max(10, visibleCount));
+      setRange((prev) => (prev.start === start && prev.end === end ? prev : { start, end }));
+    };
+
+    updateRange();
+    el.addEventListener("scroll", updateRange, { passive: true });
+    window.addEventListener("resize", updateRange);
+    return () => {
+      el.removeEventListener("scroll", updateRange);
+      window.removeEventListener("resize", updateRange);
+    };
+  }, [items.length]);
+
+  const scrollBy = (direction: -1 | 1) => {
+    const el = scrollerRef.current;
+    if (!el) return;
+    el.scrollBy({ left: direction * Math.max(480, el.clientWidth * 0.72), behavior: "smooth" });
+  };
+
+  const clampedStart = Math.min(range.start, items.length);
+  const clampedEnd = Math.min(range.end, items.length);
+  const leftSpacerPx = clampedStart * POSTER_CARD_STRIDE_PX;
+  const rightSpacerPx = Math.max(0, (items.length - clampedEnd) * POSTER_CARD_STRIDE_PX);
+  const windowedItems = isNearViewport ? items.slice(clampedStart, clampedEnd) : [];
+
+  return (
+    <section ref={sectionRef} className="group/shelf relative">
+      <div className="mb-4 flex items-baseline justify-between px-10">
+        <div className="flex items-baseline gap-2.5">
+          <h2 className="text-[20px] font-semibold tracking-[-0.015em] text-[#F5F5F7]">
+            {title}
+          </h2>
+          {subtitle && (
+            <span className="text-xs font-medium uppercase tracking-wider text-white/40">
+              {subtitle}
+            </span>
+          )}
+        </div>
+        {trailing}
+      </div>
+
+      <div className="relative">
+        <button
+          type="button"
+          onClick={() => scrollBy(-1)}
+          aria-label={`Scroll ${title} left`}
+          className="apple-glass absolute top-1/2 left-3 z-20 hidden h-10 w-10 -translate-y-1/2 items-center justify-center rounded-full text-lg text-white opacity-0 shadow-xl transition duration-200 group-hover/shelf:opacity-100 hover:bg-white/20 md:flex"
+        >
+          ‹
+        </button>
+
+        <div
+          ref={scrollerRef}
+          className="no-scrollbar flex gap-5 overflow-x-auto px-10 pt-3 pb-6"
+        >
+          {loading ? (
+            Array.from({ length: 7 }).map((_, i) => (
+              <div
+                key={i}
+                className="aspect-[2/3] w-[168px] shrink-0 animate-pulse rounded-2xl bg-white/[0.06]"
+              />
+            ))
+          ) : error ? (
+            <p className="text-xs text-red-400">{error}</p>
+          ) : !isNearViewport ? (
+            <div className="h-[304px] w-full shrink-0" aria-hidden="true" />
+          ) : (
+            <>
+              {leftSpacerPx > 0 && (
+                <div
+                  className="shrink-0"
+                  style={{ width: `${Math.max(0, leftSpacerPx - 20)}px` }}
+                  aria-hidden="true"
+                />
+              )}
+              {windowedItems.map((item) => (
+                <PosterCard
+                  key={`${item.type}:${item.id}`}
+                  item={item}
+                  onSelect={onSelect}
+                />
+              ))}
+              {rightSpacerPx > 0 && (
+                <div
+                  className="shrink-0"
+                  style={{ width: `${Math.max(0, rightSpacerPx - 20)}px` }}
+                  aria-hidden="true"
+                />
+              )}
+            </>
+          )}
+        </div>
+
+        <button
+          type="button"
+          onClick={() => scrollBy(1)}
+          aria-label={`Scroll ${title} right`}
+          className="apple-glass absolute top-1/2 right-3 z-20 hidden h-10 w-10 -translate-y-1/2 items-center justify-center rounded-full text-lg text-white opacity-0 shadow-xl transition duration-200 group-hover/shelf:opacity-100 hover:bg-white/20 md:flex"
+        >
+          ›
+        </button>
+      </div>
+    </section>
+  );
+}
 
 interface ShelfRowProps {
   title: string;
@@ -191,6 +496,10 @@ export function HomeView({
   const [heroIndex, setHeroIndex] = useState(0);
   const [heroPaused, setHeroPaused] = useState(false);
   const [onboardingDismissed, setOnboardingDismissed] = useState(false);
+  const [failedHeroLogos, setFailedHeroLogos] = useState<Record<string, boolean>>({});
+  const homeContainerRef = useRef<HTMLDivElement | null>(null);
+
+  useSpatialNav({ enabled: true, containerRef: homeContainerRef });
 
   useEffect(() => {
     let cancelled = false;
@@ -309,8 +618,39 @@ export function HomeView({
     onLibraryChanged();
   };
 
+  const activeHeroKey = activeHero ? `${activeHero.type}:${activeHero.id}` : "";
+  const activeHeroLogo =
+    activeHero && !failedHeroLogos[activeHeroKey]
+      ? optimizeImageUrl(activeHero.logo, "logo")
+      : null;
+  const activeHeroGlowSrc = activeHero
+    ? optimizeImageUrl(activeHero.background ?? activeHero.banner ?? activeHero.poster, "poster")
+    : null;
+
   return (
-    <div className="space-y-10 pb-16">
+    <div ref={homeContainerRef} className="relative space-y-10 pb-16">
+      {/* Lightweight CSS ambient backdrop glow behind the hero fold */}
+      {activeHeroGlowSrc && (
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-x-0 top-0 h-[72vh] overflow-hidden opacity-30"
+        >
+          <img
+            src={activeHeroGlowSrc}
+            alt=""
+            decoding="async"
+            className="h-full w-full scale-110 object-cover blur-3xl saturate-150 transition-opacity duration-700"
+          />
+          <div
+            className="absolute inset-0"
+            style={{
+              background:
+                "linear-gradient(to bottom, transparent 20%, #08090C 100%)",
+            }}
+          />
+        </div>
+      )}
+
       {/* Full-Bleed Cinematic Hero Carousel */}
       {activeHero ? (
         <section
@@ -318,14 +658,29 @@ export function HomeView({
           onMouseLeave={() => setHeroPaused(false)}
           className="relative flex min-h-[440px] h-[56vh] w-full items-end overflow-hidden bg-[#08090C]"
         >
-          {(activeHero.background ?? activeHero.banner ?? activeHero.poster) && (
-            <img
-              key={`${activeHero.type}:${activeHero.id}`}
-              src={activeHero.background ?? activeHero.banner ?? activeHero.poster ?? ""}
-              alt={activeHero.name}
-              className="absolute inset-0 h-full w-full object-cover object-center transition-opacity duration-700"
-            />
-          )}
+          {/* Cross-fading backdrop layers with subtle Ken Burns drift */}
+          {heroItems.map((hero, idx) => {
+            const isCurrent = idx === heroIndex % heroItems.length;
+            const backdropSrc = optimizeImageUrl(
+              hero.background ?? hero.banner ?? hero.poster,
+              "backdrop"
+            );
+            if (!backdropSrc) return null;
+            return (
+              <img
+                key={`${hero.type}:${hero.id}`}
+                src={backdropSrc}
+                alt={hero.name}
+                decoding="async"
+                className={`absolute inset-0 h-full w-full object-cover object-center transition-opacity duration-500 ${
+                  isCurrent
+                    ? `opacity-100 hero-ken-burns ${heroPaused ? "is-paused" : ""}`
+                    : "pointer-events-none opacity-0"
+                }`}
+              />
+            );
+          })}
+
           {/* Multi-stop bottom + left vignette scrims */}
           <div
             className="absolute inset-0"
@@ -344,10 +699,14 @@ export function HomeView({
 
           <div className="relative z-10 flex w-full items-end justify-between gap-6 px-10 pb-10">
             <div className="max-w-2xl">
-              {activeHero.logo ? (
+              {activeHeroLogo ? (
                 <img
-                  src={activeHero.logo}
+                  src={activeHeroLogo}
                   alt={activeHero.name}
+                  decoding="async"
+                  onError={() =>
+                    setFailedHeroLogos((prev) => ({ ...prev, [activeHeroKey]: true }))
+                  }
                   className="mb-4 max-h-24 max-w-md object-contain drop-shadow-2xl"
                 />
               ) : (
@@ -372,12 +731,13 @@ export function HomeView({
               <div className="mt-6 flex flex-wrap items-center gap-3">
                 <button
                   type="button"
+                  data-focusable="true"
                   onClick={() =>
                     heroProgress
                       ? onResumeProgress(heroProgress)
                       : onOpenDetail(activeHero.type, activeHero.id)
                   }
-                  className="apple-pill-cta flex items-center gap-2 rounded-full px-6 py-2.5 text-sm font-semibold shadow-xl"
+                  className="apple-pill-cta flex items-center gap-2 rounded-full px-6 py-2.5 text-sm font-semibold shadow-xl focus:outline-none focus-visible:ring-2 focus-visible:ring-[#0A84FF]"
                 >
                   <span aria-hidden="true">▶</span>
                   <span>{heroProgress ? "Resume" : "Play"}</span>
@@ -385,8 +745,9 @@ export function HomeView({
 
                 <button
                   type="button"
+                  data-focusable="true"
                   onClick={() => void handleToggleHeroLibrary()}
-                  className="rounded-full border border-white/15 bg-white/[0.14] px-5 py-2.5 text-sm font-medium text-white backdrop-blur-xl transition hover:bg-white/[0.22]"
+                  className="apple-glass rounded-full px-5 py-2.5 text-sm font-medium text-white transition hover:bg-white/[0.18] focus:outline-none focus-visible:ring-2 focus-visible:ring-white"
                 >
                   {isHeroSaved ? "✓ In Up Next" : "+ Up Next"}
                 </button>
@@ -451,120 +812,17 @@ export function HomeView({
         </div>
       )}
 
-      {/* Up Next / Continue Watching (16:9 widescreen cards) */}
+      {/* Up Next / Continue Watching (16:9 widescreen 3D parallax cards) */}
       {continueWatching.length > 0 && (
         <ShelfRow title="Up Next" subtitle="Continue Watching">
-          {continueWatching.map((entry) => {
-            const imgSrc = entry.backdrop ?? entry.poster;
-            const handleMarkWatched = async (e: React.MouseEvent) => {
-              e.stopPropagation();
-              const payload: MarkWatchedInput = {
-                content_id: entry.content_id,
-                content_type: entry.content_type,
-                video_id: entry.video_id,
-                title: entry.title,
-                poster: entry.poster,
-                backdrop: entry.backdrop,
-                season_number: entry.season_number,
-                episode_number: entry.episode_number,
-                episode_title: entry.episode_title,
-                duration_ms: entry.duration_ms > 0 ? entry.duration_ms : null,
-              };
-              await invoke("watch_progress_mark_watched", { entry: payload });
-              onProgressChanged();
-            };
-
-            const handleRemove = async (e: React.MouseEvent) => {
-              e.stopPropagation();
-              await invoke("watch_progress_remove", { progressKey: entry.progress_key });
-              onProgressChanged();
-            };
-
-            return (
-              <div
-                key={entry.progress_key}
-                role="button"
-                tabIndex={0}
-                onClick={() => onResumeProgress(entry)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" || e.key === " ") {
-                    e.preventDefault();
-                    onResumeProgress(entry);
-                  }
-                }}
-                className="group flex w-[288px] shrink-0 cursor-pointer flex-col text-left focus:outline-none"
-              >
-                <div className="apple-card-hover relative aspect-video w-full overflow-hidden rounded-2xl bg-white/[0.06] ring-1 ring-white/[0.1] group-hover:ring-white/25 group-focus-visible:ring-2 group-focus-visible:ring-[#0A84FF]">
-                  {imgSrc ? (
-                    <img
-                      src={imgSrc}
-                      alt={entry.title}
-                      loading="lazy"
-                      decoding="async"
-                      className="h-full w-full object-cover"
-                    />
-                  ) : (
-                    <div className="flex h-full items-center justify-center text-xs text-white/45">
-                      Resume Playback
-                    </div>
-                  )}
-                  <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-black/15 to-transparent" />
-
-                  {/* Hover Quick Actions */}
-                  <div className="absolute top-2.5 right-2.5 z-10 flex items-center gap-1 opacity-0 transition duration-200 group-hover:opacity-100 group-focus-within:opacity-100">
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onResumeProgress(entry);
-                      }}
-                      title="Resume"
-                      className="rounded-full bg-white/90 px-2.5 py-1 text-[10px] font-semibold text-[#08090C] shadow hover:bg-white"
-                    >
-                      ▶ Resume
-                    </button>
-                    <button
-                      type="button"
-                      onClick={(e) => void handleMarkWatched(e)}
-                      title="Mark Watched"
-                      className="rounded-full bg-black/70 px-2 py-1 text-[10px] font-medium text-white backdrop-blur-md hover:bg-emerald-500/80"
-                    >
-                      ✓
-                    </button>
-                    <button
-                      type="button"
-                      onClick={(e) => void handleRemove(e)}
-                      title="Remove from Continue Watching"
-                      className="rounded-full bg-black/70 px-2 py-1 text-[10px] font-medium text-white backdrop-blur-md hover:bg-red-500/80"
-                    >
-                      ×
-                    </button>
-                  </div>
-
-                  <div className="absolute inset-x-3 bottom-3.5 flex items-end justify-between gap-2">
-                    <div className="min-w-0">
-                      <p className="truncate text-[13px] font-semibold text-white drop-shadow">
-                        {entry.title}
-                      </p>
-                      <p className="truncate text-[11px] text-white/70">
-                        {entry.season_number != null && entry.episode_number != null
-                          ? `S${entry.season_number}E${entry.episode_number}${
-                              entry.episode_title ? ` · ${entry.episode_title}` : ""
-                            }`
-                          : `${Math.round(entry.progress_percent)}% watched`}
-                      </p>
-                    </div>
-                  </div>
-                  <div className="absolute inset-x-0 bottom-0 h-[3px] bg-white/20">
-                    <div
-                      className="h-full bg-[#0A84FF]"
-                      style={{ width: `${Math.min(100, Math.max(3, entry.progress_percent))}%` }}
-                    />
-                  </div>
-                </div>
-              </div>
-            );
-          })}
+          {continueWatching.map((entry) => (
+            <UpNextCard
+              key={entry.progress_key}
+              entry={entry}
+              onResume={onResumeProgress}
+              onProgressChanged={onProgressChanged}
+            />
+          ))}
         </ShelfRow>
       )}
 
@@ -675,10 +933,14 @@ export function HomeView({
           const hasMore = !expanded && allMetas.length > INITIAL_ROW_LIMIT;
 
           return (
-            <ShelfRow
+            <VirtualizedPosterShelf
               key={def.key}
               title={def.title}
               subtitle={def.mediaType}
+              items={visibleMetas}
+              loading={state?.loading}
+              error={state?.error}
+              onSelect={onOpenDetail}
               trailing={
                 <div className="flex items-center gap-3">
                   <span className="text-xs text-white/40">{def.addonName}</span>
@@ -695,26 +957,7 @@ export function HomeView({
                   )}
                 </div>
               }
-            >
-              {state?.loading ? (
-                Array.from({ length: 7 }).map((_, i) => (
-                  <div
-                    key={i}
-                    className="aspect-[2/3] w-[168px] shrink-0 animate-pulse rounded-2xl bg-white/[0.06]"
-                  />
-                ))
-              ) : state?.error ? (
-                <p className="text-xs text-red-400">{state.error}</p>
-              ) : (
-                visibleMetas.map((item) => (
-                  <PosterCard
-                    key={`${item.type}:${item.id}`}
-                    item={item}
-                    onSelect={onOpenDetail}
-                  />
-                ))
-              )}
-            </ShelfRow>
+            />
           );
         })
       )}

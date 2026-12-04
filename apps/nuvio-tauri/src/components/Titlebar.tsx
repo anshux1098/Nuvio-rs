@@ -123,7 +123,7 @@ export function Titlebar({
           <button
             type="button"
             onClick={onBack}
-            className="flex items-center gap-1.5 rounded-full border border-white/15 bg-white/[0.09] px-3 py-1 text-xs font-medium text-white backdrop-blur-xl transition hover:bg-white/[0.16]"
+            className="apple-glass flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium text-white transition hover:bg-white/[0.16]"
           >
             <span aria-hidden="true">←</span>
             <span>Back</span>
@@ -139,10 +139,10 @@ export function Titlebar({
         )}
       </div>
 
-      {/* Center: Floating Frosted Pill Navbar */}
+      {/* Center: Floating Liquid Glass Pill Navbar */}
       <nav
         aria-label="Primary navigation"
-        className="flex items-center gap-0.5 rounded-full border border-white/[0.12] bg-[#12141A]/65 p-0.5 shadow-lg backdrop-blur-2xl"
+        className="apple-glass flex items-center gap-0.5 rounded-full p-0.5"
       >
         {NAV_ITEMS.map((item) => {
           const active = !inDetail && activeTab === item.id;

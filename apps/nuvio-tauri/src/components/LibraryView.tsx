@@ -1,6 +1,70 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type { LibraryItem, LibraryItemInput, LibraryToggleResult } from "../types/stremio";
+import { useParallaxTilt } from "../hooks/useParallaxTilt";
+import { useSpatialNav } from "../hooks/useSpatialNav";
+import { optimizeImageUrl } from "../utils/imageUrl";
+
+interface LibraryCardProps {
+  item: LibraryItem;
+  onOpenDetail: (mediaType: string, id: string) => void;
+  onRemove: (item: LibraryItem) => void;
+}
+
+function LibraryCard({ item, onOpenDetail, onRemove }: LibraryCardProps) {
+  const { cardRef, onPointerEnter, onPointerMove, onPointerLeave } =
+    useParallaxTilt<HTMLDivElement>();
+  const posterUrl = optimizeImageUrl(item.poster, "poster");
+
+  return (
+    <div className="flex flex-col">
+      <button
+        type="button"
+        data-focusable="true"
+        onClick={() => onOpenDetail(item.content_type, item.content_id)}
+        onPointerEnter={onPointerEnter}
+        onPointerMove={onPointerMove}
+        onPointerLeave={onPointerLeave}
+        className="group w-full text-left focus:outline-none"
+      >
+        <div
+          ref={cardRef}
+          className="tvos-card relative aspect-[2/3] w-full overflow-hidden rounded-2xl bg-white/[0.06] ring-1 ring-white/[0.1]"
+        >
+          {posterUrl ? (
+            <img
+              src={posterUrl}
+              alt={item.name}
+              loading="lazy"
+              decoding="async"
+              className="h-full w-full object-cover"
+            />
+          ) : (
+            <div className="flex h-full items-center justify-center p-3 text-center text-xs text-white/45">
+              {item.name}
+            </div>
+          )}
+          <div className="tvos-card-glare pointer-events-none absolute inset-0 rounded-2xl" />
+        </div>
+      </button>
+      <div className="mt-2.5 flex items-start justify-between gap-2">
+        <div className="min-w-0">
+          <p className="truncate text-[13px] font-medium text-[#F5F5F7]">{item.name}</p>
+          <p className="truncate text-[12px] text-white/50">
+            {[item.release_info, item.content_type].filter(Boolean).join(" · ")}
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={() => onRemove(item)}
+          className="shrink-0 rounded-full bg-white/[0.07] px-2 py-0.5 text-[10px] text-white/55 transition hover:bg-red-500/20 hover:text-red-300"
+        >
+          Remove
+        </button>
+      </div>
+    </div>
+  );
+}
 
 interface LibraryViewProps {
   items: LibraryItem[];
@@ -10,6 +74,9 @@ interface LibraryViewProps {
 
 export function LibraryView({ items, onOpenDetail, onLibraryChanged }: LibraryViewProps) {
   const [filterType, setFilterType] = useState<"all" | "movie" | "series">("all");
+  const libraryContainerRef = useRef<HTMLDivElement | null>(null);
+
+  useSpatialNav({ enabled: true, containerRef: libraryContainerRef });
 
   const filtered = items.filter((item) =>
     filterType === "all" ? true : item.content_type.toLowerCase() === filterType
@@ -35,7 +102,7 @@ export function LibraryView({ items, onOpenDetail, onLibraryChanged }: LibraryVi
   };
 
   return (
-    <div className="space-y-8 px-10 pt-16 pb-16">
+    <div ref={libraryContainerRef} className="space-y-8 px-10 pt-16 pb-16">
       <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
           <h1 className="text-3xl font-bold tracking-tight text-white">Library</h1>
@@ -68,42 +135,12 @@ export function LibraryView({ items, onOpenDetail, onLibraryChanged }: LibraryVi
       ) : (
         <div className="grid grid-cols-2 gap-6 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6">
           {filtered.map((item) => (
-            <div key={item.item_key} className="group flex flex-col">
-              <button
-                type="button"
-                onClick={() => onOpenDetail(item.content_type, item.content_id)}
-                className="apple-card-hover relative aspect-[2/3] w-full overflow-hidden rounded-2xl bg-white/[0.06] text-left ring-1 ring-white/[0.08] group-hover:ring-white/25"
-              >
-                {item.poster ? (
-                  <img
-                    src={item.poster}
-                    alt={item.name}
-                    loading="lazy"
-                    decoding="async"
-                    className="h-full w-full object-cover"
-                  />
-                ) : (
-                  <div className="flex h-full items-center justify-center p-3 text-center text-xs text-white/45">
-                    {item.name}
-                  </div>
-                )}
-              </button>
-              <div className="mt-2.5 flex items-start justify-between gap-2">
-                <div className="min-w-0">
-                  <p className="truncate text-[13px] font-medium text-[#F5F5F7]">{item.name}</p>
-                  <p className="truncate text-[12px] text-white/50">
-                    {[item.release_info, item.content_type].filter(Boolean).join(" · ")}
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => void handleRemove(item)}
-                  className="shrink-0 rounded-full bg-white/[0.07] px-2 py-0.5 text-[10px] text-white/55 transition hover:bg-red-500/20 hover:text-red-300"
-                >
-                  Remove
-                </button>
-              </div>
-            </div>
+            <LibraryCard
+              key={item.item_key}
+              item={item}
+              onOpenDetail={onOpenDetail}
+              onRemove={(entry) => void handleRemove(entry)}
+            />
           ))}
         </div>
       )}

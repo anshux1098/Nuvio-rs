@@ -15,6 +15,108 @@ import type {
   VideoItem,
   WatchProgressEntry,
 } from "../types/stremio";
+import { useParallaxTilt } from "../hooks/useParallaxTilt";
+import { useSpatialNav } from "../hooks/useSpatialNav";
+import { optimizeImageUrl } from "../utils/imageUrl";
+
+interface EpisodeCardProps {
+  ep: VideoItem;
+  isSelected: boolean;
+  isWatched: boolean;
+  epProgress: WatchProgressEntry | undefined;
+  onSelect: () => void;
+  onToggleWatched: (e: React.MouseEvent) => void;
+}
+
+function EpisodeCard({
+  ep,
+  isSelected,
+  isWatched,
+  epProgress,
+  onSelect,
+  onToggleWatched,
+}: EpisodeCardProps) {
+  const { cardRef, onPointerEnter, onPointerMove, onPointerLeave } =
+    useParallaxTilt<HTMLDivElement>();
+  const thumbUrl = optimizeImageUrl(ep.thumbnail, "still");
+
+  return (
+    <div
+      role="button"
+      tabIndex={0}
+      data-focusable="true"
+      onClick={onSelect}
+      onPointerEnter={onPointerEnter}
+      onPointerMove={onPointerMove}
+      onPointerLeave={onPointerLeave}
+      onKeyDown={(e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          onSelect();
+        }
+      }}
+      className="group flex w-[272px] shrink-0 cursor-pointer flex-col text-left focus:outline-none"
+    >
+      <div
+        ref={cardRef}
+        className={`tvos-card relative aspect-video w-full overflow-hidden rounded-2xl bg-white/[0.06] ${
+          isSelected ? "ring-2 ring-white" : "ring-1 ring-white/[0.1]"
+        }`}
+      >
+        {thumbUrl ? (
+          <img
+            src={thumbUrl}
+            alt={ep.title}
+            loading="lazy"
+            decoding="async"
+            className="h-full w-full object-cover"
+          />
+        ) : (
+          <div className="flex h-full items-center justify-center text-xs text-white/40">
+            S{ep.season ?? 0}E{ep.episode ?? 0}
+          </div>
+        )}
+        <div className="tvos-card-glare pointer-events-none absolute inset-0 rounded-2xl" />
+        <div className="absolute inset-0 bg-gradient-to-t from-black/75 via-transparent to-transparent" />
+        <button
+          type="button"
+          onClick={onToggleWatched}
+          className={`absolute top-2.5 right-2.5 z-10 rounded-full px-2.5 py-0.5 text-[10px] font-semibold backdrop-blur-md transition ${
+            isWatched
+              ? "bg-emerald-500/85 text-white"
+              : "bg-black/65 text-white/80 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 hover:bg-white hover:text-[#08090C]"
+          }`}
+        >
+          {isWatched ? "✓ Watched" : "Mark Watched"}
+        </button>
+        <span className="absolute bottom-2.5 left-3 rounded-full bg-black/60 px-2 py-0.5 text-[10px] font-semibold text-white/90 backdrop-blur-md">
+          EP {ep.episode ?? 0}
+        </span>
+        {ep.runtimeMinutes != null && (
+          <span className="absolute right-3 bottom-2.5 text-[10px] font-medium text-white/75">
+            {ep.runtimeMinutes}m
+          </span>
+        )}
+        {epProgress && !isWatched && (
+          <div className="absolute inset-x-0 bottom-0 h-[3px] bg-white/20">
+            <div
+              className="h-full bg-[#0A84FF]"
+              style={{
+                width: `${Math.min(100, Math.max(3, epProgress.progress_percent))}%`,
+              }}
+            />
+          </div>
+        )}
+      </div>
+      <p className="mt-2.5 truncate text-[13px] font-medium text-[#F5F5F7] group-hover:text-white group-focus-visible:text-white">
+        {ep.title}
+      </p>
+      {ep.overview && (
+        <p className="mt-0.5 line-clamp-2 text-[12px] text-white/50">{ep.overview}</p>
+      )}
+    </div>
+  );
+}
 
 interface DetailViewProps {
   mediaType: string;
@@ -138,7 +240,11 @@ export function DetailView({
   const [p2pStartingTitle, setP2pStartingTitle] = useState<string | null>(null);
   const [streamTab, setStreamTab] = useState<StreamTabFilter>("all");
   const [activeChips, setActiveChips] = useState<StreamChipFilter[]>([]);
+  const [logoFailed, setLogoFailed] = useState(false);
   const streamsSectionRef = useRef<HTMLElement | null>(null);
+  const detailContainerRef = useRef<HTMLDivElement | null>(null);
+
+  useSpatialNav({ enabled: true, containerRef: detailContainerRef, onEscape: onBack });
 
   const isSaved = useMemo(
     () =>
@@ -155,6 +261,7 @@ export function DetailView({
     setLoadingMeta(true);
     setMetaError(null);
     setMeta(null);
+    setLogoFailed(false);
     setSelectedEpisode(null);
     setStreamGroups([]);
     setStreamNotice(null);
@@ -497,14 +604,40 @@ export function DetailView({
     );
   }
 
+  const backdropUrl = optimizeImageUrl(meta.background ?? meta.poster, "backdrop");
+  const ambientGlowUrl = optimizeImageUrl(meta.background ?? meta.poster, "poster");
+  const logoUrl = !logoFailed ? optimizeImageUrl(meta.logo, "logo") : null;
+
   return (
-    <div className="space-y-10 pb-16">
+    <div ref={detailContainerRef} className="relative space-y-10 pb-16">
+      {/* Lightweight CSS ambient backdrop glow behind the detail fold */}
+      {ambientGlowUrl && (
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-x-0 top-0 h-[76vh] overflow-hidden opacity-30"
+        >
+          <img
+            src={ambientGlowUrl}
+            alt=""
+            decoding="async"
+            className="h-full w-full scale-110 object-cover blur-3xl saturate-150"
+          />
+          <div
+            className="absolute inset-0"
+            style={{
+              background: "linear-gradient(to bottom, transparent 22%, #08090C 100%)",
+            }}
+          />
+        </div>
+      )}
+
       {/* Full-Bleed 62vh Backdrop Header */}
       <section className="relative flex min-h-[460px] h-[62vh] w-full items-end overflow-hidden bg-[#08090C]">
-        {(meta.background ?? meta.poster) && (
+        {backdropUrl && (
           <img
-            src={meta.background ?? meta.poster ?? ""}
+            src={backdropUrl}
             alt={meta.name}
+            decoding="async"
             className="absolute inset-0 h-full w-full object-cover object-center"
           />
         )}
@@ -524,10 +657,12 @@ export function DetailView({
         />
 
         <div className="relative z-10 max-w-3xl px-10 pb-10">
-          {meta.logo ? (
+          {logoUrl ? (
             <img
-              src={meta.logo}
+              src={logoUrl}
               alt={meta.name}
+              decoding="async"
+              onError={() => setLogoFailed(true)}
               className="mb-4 max-h-24 max-w-md object-contain drop-shadow-2xl"
             />
           ) : (
@@ -576,6 +711,7 @@ export function DetailView({
           <div className="mt-6 flex flex-wrap items-center gap-3">
             <button
               type="button"
+              data-focusable="true"
               disabled={p2pStartingTitle !== null}
               onClick={() => {
                 if (topPlayableStream) {
@@ -584,7 +720,7 @@ export function DetailView({
                   streamsSectionRef.current?.scrollIntoView({ behavior: "smooth" });
                 }
               }}
-              className="apple-pill-cta flex items-center gap-2 rounded-full px-6 py-2.5 text-sm font-semibold shadow-xl disabled:opacity-50"
+              className="apple-pill-cta flex items-center gap-2 rounded-full px-6 py-2.5 text-sm font-semibold shadow-xl focus:outline-none focus-visible:ring-2 focus-visible:ring-[#0A84FF] disabled:opacity-50"
             >
               <span aria-hidden="true">▶</span>
               <span>
@@ -600,8 +736,9 @@ export function DetailView({
 
             <button
               type="button"
+              data-focusable="true"
               onClick={() => void handleToggleLibrary()}
-              className="rounded-full border border-white/15 bg-white/[0.14] px-5 py-2.5 text-sm font-medium text-white backdrop-blur-xl transition hover:bg-white/[0.22]"
+              className="apple-glass rounded-full px-5 py-2.5 text-sm font-medium text-white transition hover:bg-white/[0.18] focus:outline-none focus-visible:ring-2 focus-visible:ring-white"
             >
               {isSaved ? "✓ In Library" : "+ Add to Library"}
             </button>
@@ -638,7 +775,7 @@ export function DetailView({
             </div>
           </div>
 
-          <div className="no-scrollbar flex gap-5 overflow-x-auto px-10 pt-2 pb-4">
+          <div className="no-scrollbar flex gap-5 overflow-x-auto px-10 pt-3 pb-6">
             {episodesForSeason.map((ep) => {
               const isSelected = selectedEpisode?.id === ep.id;
               const epKey = buildEpisodeKey(meta.id, ep.season, ep.episode);
@@ -651,79 +788,15 @@ export function DetailView({
                     cw.episode_number === (ep.episode ?? null))
               );
               return (
-                <div
+                <EpisodeCard
                   key={ep.id}
-                  role="button"
-                  tabIndex={0}
-                  onClick={() => setSelectedEpisode(ep)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" || e.key === " ") {
-                      e.preventDefault();
-                      setSelectedEpisode(ep);
-                    }
-                  }}
-                  className="group flex w-[272px] shrink-0 cursor-pointer flex-col text-left focus:outline-none"
-                >
-                  <div
-                    className={`apple-card-hover relative aspect-video w-full overflow-hidden rounded-2xl bg-white/[0.06] ${
-                      isSelected
-                        ? "ring-2 ring-white"
-                        : "ring-1 ring-white/[0.1] group-hover:ring-white/25"
-                    }`}
-                  >
-                    {ep.thumbnail ? (
-                      <img
-                        src={ep.thumbnail}
-                        alt={ep.title}
-                        loading="lazy"
-                        decoding="async"
-                        className="h-full w-full object-cover"
-                      />
-                    ) : (
-                      <div className="flex h-full items-center justify-center text-xs text-white/40">
-                        S{ep.season ?? 0}E{ep.episode ?? 0}
-                      </div>
-                    )}
-                    <div className="absolute inset-0 bg-gradient-to-t from-black/75 via-transparent to-transparent" />
-                    <button
-                      type="button"
-                      onClick={(e) => void handleToggleEpisodeWatched(e, ep, isWatched)}
-                      className={`absolute top-2.5 right-2.5 z-10 rounded-full px-2.5 py-0.5 text-[10px] font-semibold backdrop-blur-md transition ${
-                        isWatched
-                          ? "bg-emerald-500/85 text-white"
-                          : "bg-black/65 text-white/80 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 hover:bg-white hover:text-[#08090C]"
-                      }`}
-                    >
-                      {isWatched ? "✓ Watched" : "Mark Watched"}
-                    </button>
-                    <span className="absolute bottom-2.5 left-3 rounded-full bg-black/60 px-2 py-0.5 text-[10px] font-semibold text-white/90 backdrop-blur-md">
-                      EP {ep.episode ?? 0}
-                    </span>
-                    {ep.runtimeMinutes != null && (
-                      <span className="absolute right-3 bottom-2.5 text-[10px] font-medium text-white/75">
-                        {ep.runtimeMinutes}m
-                      </span>
-                    )}
-                    {epProgress && !isWatched && (
-                      <div className="absolute inset-x-0 bottom-0 h-[3px] bg-white/20">
-                        <div
-                          className="h-full bg-[#0A84FF]"
-                          style={{
-                            width: `${Math.min(100, Math.max(3, epProgress.progress_percent))}%`,
-                          }}
-                        />
-                      </div>
-                    )}
-                  </div>
-                  <p className="mt-2.5 truncate text-[13px] font-medium text-[#F5F5F7]">
-                    {ep.title}
-                  </p>
-                  {ep.overview && (
-                    <p className="mt-0.5 line-clamp-2 text-[12px] text-white/50">
-                      {ep.overview}
-                    </p>
-                  )}
-                </div>
+                  ep={ep}
+                  isSelected={isSelected}
+                  isWatched={isWatched}
+                  epProgress={epProgress}
+                  onSelect={() => setSelectedEpisode(ep)}
+                  onToggleWatched={(e) => void handleToggleEpisodeWatched(e, ep, isWatched)}
+                />
               );
             })}
           </div>
@@ -869,9 +942,10 @@ export function DetailView({
                         <button
                           key={idx}
                           type="button"
+                          data-focusable="true"
                           disabled={p2pStartingTitle !== null}
                           onClick={() => void handleSelectStream(stream)}
-                          className="flex w-full items-center justify-between gap-4 px-5 py-3.5 text-left transition hover:bg-white/[0.07] disabled:opacity-50"
+                          className="flex w-full items-center justify-between gap-4 px-5 py-3.5 text-left transition hover:bg-white/[0.07] focus:bg-white/[0.1] focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-white/80 disabled:opacity-50"
                         >
                           <div className="min-w-0 flex-1">
                             <p className="truncate text-sm font-medium text-white">

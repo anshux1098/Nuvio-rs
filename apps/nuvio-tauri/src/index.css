@@ -4,7 +4,7 @@
   --bg-canvas: #08090C;
   --bg-elevated: rgba(255, 255, 255, 0.06);
   --bg-glass: rgba(18, 20, 26, 0.72);
-  --border-specular: rgba(255, 255, 255, 0.12);
+  --border-specular: rgba(255, 255, 255, 0.16);
   --accent-primary: #FFFFFF;
   --accent-blue: #0A84FF;
   --text-primary: #F5F5F7;
@@ -29,11 +29,21 @@ select {
   user-select: text;
 }
 
+/* tvOS 26 Liquid Glass surface */
 .apple-glass {
-  background-color: var(--bg-glass);
-  backdrop-filter: blur(28px) saturate(180%);
-  -webkit-backdrop-filter: blur(28px) saturate(180%);
+  background: linear-gradient(
+    155deg,
+    rgba(255, 255, 255, 0.09) 0%,
+    rgba(18, 20, 26, 0.7) 48%,
+    rgba(12, 14, 20, 0.78) 100%
+  );
+  backdrop-filter: blur(32px) saturate(190%);
+  -webkit-backdrop-filter: blur(32px) saturate(190%);
   border: 1px solid var(--border-specular);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.22),
+    inset 0 -1px 0 rgba(255, 255, 255, 0.05),
+    0 18px 42px -12px rgba(0, 0, 0, 0.68);
 }
 
 .apple-pill-cta {
@@ -42,19 +52,109 @@ select {
   transition: transform 220ms var(--ease-apple), background-color 180ms ease;
 }
 
-.apple-pill-cta:hover {
+.apple-pill-cta:hover,
+.apple-pill-cta:focus-visible {
   background-color: #E8E8ED;
   transform: scale(1.03);
 }
 
+/* Legacy subtle hover utility */
 .apple-card-hover {
-  transition: transform 240ms var(--ease-apple), box-shadow 240ms var(--ease-apple), border-color 240ms var(--ease-apple);
+  transition: transform 280ms var(--ease-apple), box-shadow 280ms var(--ease-apple), border-color 240ms var(--ease-apple);
 }
 
 .apple-card-hover:hover,
 .apple-card-hover:focus-visible {
   transform: scale(1.04);
-  box-shadow: 0 20px 40px -12px rgba(0, 0, 0, 0.7);
+  box-shadow: 0 20px 40px -12px rgba(0, 0, 0, 0.72);
+}
+
+/* tvOS 3D Parallax Card (zero permanent will-change; promoted only when active) */
+.tvos-card {
+  --rx: 0deg;
+  --ry: 0deg;
+  --gx: 50%;
+  --gy: 50%;
+  transform: perspective(900px) rotateX(0deg) rotateY(0deg) scale(1);
+  transition:
+    transform 300ms var(--ease-apple),
+    box-shadow 300ms var(--ease-apple),
+    border-color 240ms var(--ease-apple);
+}
+
+.tvos-card.is-tilting {
+  will-change: transform;
+  transform: perspective(900px) rotateX(var(--rx)) rotateY(var(--ry)) scale(1.06);
+  transition:
+    transform 80ms linear,
+    box-shadow 260ms var(--ease-apple);
+  box-shadow:
+    0 24px 48px -12px rgba(0, 0, 0, 0.75),
+    0 0 0 1px rgba(255, 255, 255, 0.28);
+}
+
+.group:hover .tvos-card:not(.is-tilting) {
+  will-change: transform;
+  transform: perspective(900px) scale(1.06);
+  box-shadow:
+    0 24px 48px -12px rgba(0, 0, 0, 0.75),
+    0 0 0 1px rgba(255, 255, 255, 0.28);
+}
+
+.group:focus-visible .tvos-card {
+  will-change: transform;
+  transform: perspective(900px) scale(1.06);
+  box-shadow:
+    0 24px 48px -12px rgba(0, 0, 0, 0.75),
+    0 0 0 2px rgba(255, 255, 255, 0.9);
+}
+
+.tvos-card-glare {
+  background: radial-gradient(
+    circle 220px at var(--gx) var(--gy),
+    rgba(255, 255, 255, 0.26) 0%,
+    rgba(255, 255, 255, 0.06) 44%,
+    transparent 74%
+  );
+  opacity: 0;
+  transition: opacity 260ms var(--ease-apple);
+}
+
+.tvos-card.is-tilting .tvos-card-glare,
+.group:hover .tvos-card .tvos-card-glare,
+.group:focus-visible .tvos-card .tvos-card-glare {
+  opacity: 1;
+}
+
+/* Slow Ken Burns drift for Hero carousel */
+@keyframes nuvioKenBurns {
+  from {
+    transform: scale(1);
+  }
+  to {
+    transform: scale(1.04);
+  }
+}
+
+.hero-ken-burns {
+  animation: nuvioKenBurns 10s linear forwards;
+}
+
+.hero-ken-burns.is-paused {
+  animation-play-state: paused;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .hero-ken-burns {
+    animation: none;
+  }
+
+  .tvos-card.is-tilting,
+  .group:hover .tvos-card,
+  .group:focus-visible .tvos-card {
+    transform: scale(1.02);
+    transition: transform 150ms ease, box-shadow 150ms ease;
+  }
 }
 
 .no-scrollbar::-webkit-scrollbar {

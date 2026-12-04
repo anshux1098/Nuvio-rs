@@ -1,6 +1,7 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type { SearchAddonGroup } from "../types/stremio";
+import { useSpatialNav } from "../hooks/useSpatialNav";
 import { PosterCard } from "./PosterCard";
 
 interface SearchViewProps {
@@ -12,6 +13,9 @@ export function SearchView({ onOpenDetail }: SearchViewProps) {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [groups, setGroups] = useState<SearchAddonGroup[]>([]);
+  const searchContainerRef = useRef<HTMLDivElement | null>(null);
+
+  useSpatialNav({ enabled: true, containerRef: searchContainerRef });
 
   useEffect(() => {
     const trimmed = query.trim();
@@ -47,7 +51,7 @@ export function SearchView({ onOpenDetail }: SearchViewProps) {
   }, [query]);
 
   return (
-    <div className="space-y-8 px-10 pt-16 pb-16">
+    <div ref={searchContainerRef} className="space-y-8 px-10 pt-16 pb-16">
       <div>
         <h1 className="text-3xl font-bold tracking-tight text-white">Search</h1>
         <p className="mt-1 text-xs text-white/55">
