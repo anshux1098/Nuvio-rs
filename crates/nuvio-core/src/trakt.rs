@@ -388,6 +388,132 @@ impl TraktClient {
     }
 }
 
+/// Token bundle passed into `TraktScrobbleService` for refresh + scrobble orchestration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TraktSessionTokens {
+    pub access_token: String,
+    pub refresh_token: String,
+    pub expires_at_epoch_sec: i64,
+}
+
+/// Result of a coordinated Trakt scrobble attempt, including any refreshed OAuth tokens to persist.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TraktScrobbleOutcome {
+    pub sent: bool,
+    pub refreshed_tokens: Option<TraktSessionTokens>,
+}
+
+/// Stateful service coordinating Trakt OAuth token refresh and duplicate scrobble suppression.
+pub struct TraktScrobbleService {
+    client: TraktClient,
+    deduplicator: tokio::sync::Mutex<ScrobbleDeduplicator>,
+}
+
+impl Default for TraktScrobbleService {
+    fn default() -> Self {
+        Self::new(TraktClient::new())
+    }
+}
+
+impl TraktScrobbleService {
+    pub fn new(client: TraktClient) -> Self {
+        Self {
+            client,
+            deduplicator: tokio::sync::Mutex::new(ScrobbleDeduplicator::new()),
+        }
+    }
+
+    pub fn client(&self) -> &TraktClient {
+        &self.client
+    }
+
+    /// Maps media descriptor fields to a `TraktScrobbleItem` if valid.
+    pub fn build_scrobble_item(
+        media_type: &str,
+        imdb_id: &str,
+        season: Option<i32>,
+        episode: Option<i32>,
+    ) -> Option<TraktScrobbleItem> {
+        let clean_imdb = imdb_id.trim();
+        if clean_imdb.is_empty() {
+            return None;
+        }
+        if media_type == "series" || (season.is_some() && episode.is_some()) {
+            match (season, episode) {
+                (Some(s), Some(e)) => Some(TraktScrobbleItem::Episode {
+                    show_imdb_id: clean_imdb.to_string(),
+                    season: s,
+                    episode: e,
+                }),
+                _ => None,
+            }
+        } else {
+            Some(TraktScrobbleItem::Movie {
+                imdb_id: clean_imdb.to_string(),
+            })
+        }
+    }
+
+    /// Refreshes expired tokens if needed, checks scrobble deduplication, and dispatches the scrobble.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn scrobble_with_refresh(
+        &self,
+        client_id: &str,
+        client_secret: &str,
+        tokens: &TraktSessionTokens,
+        action: TraktScrobbleAction,
+        item: &TraktScrobbleItem,
+        progress: f64,
+        now_sec: i64,
+    ) -> CoreResult<TraktScrobbleOutcome> {
+        let mut active_access = tokens.access_token.clone();
+        let mut refreshed_tokens = None;
+
+        if tokens.expires_at_epoch_sec > 0
+            && now_sec >= tokens.expires_at_epoch_sec.saturating_sub(60)
+            && !tokens.refresh_token.trim().is_empty()
+        {
+            let refreshed = self
+                .client
+                .refresh_token(client_id, client_secret, &tokens.refresh_token)
+                .await?;
+            let base_created = if refreshed.created_at > 0 {
+                refreshed.created_at
+            } else {
+                now_sec
+            };
+            let expires_at = base_created.saturating_add(refreshed.expires_in);
+            active_access = refreshed.access_token.clone();
+            refreshed_tokens = Some(TraktSessionTokens {
+                access_token: refreshed.access_token,
+                refresh_token: refreshed.refresh_token,
+                expires_at_epoch_sec: expires_at,
+            });
+        }
+
+        let now_ms = now_sec.saturating_mul(1000);
+        let allowed = {
+            let mut dedup = self.deduplicator.lock().await;
+            dedup.should_send(action, item, progress, now_ms)
+        };
+        if !allowed {
+            return Ok(TraktScrobbleOutcome {
+                sent: false,
+                refreshed_tokens,
+            });
+        }
+
+        self.client
+            .scrobble(client_id, &active_access, action, item, progress)
+            .await?;
+
+        Ok(TraktScrobbleOutcome {
+            sent: true,
+            refreshed_tokens,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::net::SocketAddr;

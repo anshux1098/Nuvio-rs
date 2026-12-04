@@ -315,6 +315,8 @@ export interface PlayerSettings {
   skip_intro_enabled: boolean;
   auto_skip_types: string[];
   p2p_enabled: boolean;
+  hidden_home_catalogs: string[];
+  custom_home_catalog_order: string[];
 }
 
 export interface TrackPreference {
@@ -362,9 +364,36 @@ export interface BootstrapPayload {
   profiles: ProfileRecord[];
   addons: AddonWithManifest[];
   continue_watching: WatchProgressEntry[];
+  watched_keys: string[];
   library_items: LibraryItem[];
   settings: PlayerSettings;
   trakt_connected: boolean;
+}
+
+export interface NextEpisodeTargetInfo {
+  videoId: string;
+  title: string;
+  seasonNumber: number | null;
+  episodeNumber: number | null;
+  backdrop: string | null;
+}
+
+export interface StreamPreferenceHint {
+  preferP2p: boolean;
+  resolution: string | null;
+}
+
+export interface MarkWatchedInput {
+  content_id: string;
+  content_type: string;
+  video_id: string;
+  title: string;
+  poster: string | null;
+  backdrop: string | null;
+  season_number: number | null;
+  episode_number: number | null;
+  episode_title: string | null;
+  duration_ms: number | null;
 }
 
 export interface PlayerLaunchTarget {
@@ -383,4 +412,6 @@ export interface PlayerLaunchTarget {
   episodeTitle: string | null;
   resumePositionMs: number;
   showTestBar?: boolean;
+  episodesQueue?: NextEpisodeTargetInfo[];
+  preferredStreamHint?: StreamPreferenceHint | null;
 }

@@ -50,6 +50,7 @@ export interface PlayerSnapshot {
   subtitle_tracks: MediaTrack[];
   active_audio_id: number | null;
   active_sub_id: number | null;
+  eof_reached: boolean;
   error: string | null;
 }
 

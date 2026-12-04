@@ -52,6 +52,23 @@ pub struct UpsertWatchProgress {
     pub last_updated_epoch_ms: Option<i64>,
 }
 
+/// Input payload for explicitly marking a movie or episode as watched (`100%`, completed).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MarkWatchedInput {
+    pub content_id: String,
+    pub content_type: String,
+    pub video_id: String,
+    pub title: String,
+    pub poster: Option<String>,
+    #[serde(default)]
+    pub backdrop: Option<String>,
+    pub season_number: Option<i32>,
+    pub episode_number: Option<i32>,
+    pub episode_title: Option<String>,
+    #[serde(default)]
+    pub duration_ms: Option<i64>,
+}
+
 /// Builds the canonical progress key (`"{content_id}_s{s}e{e}"` or `"{content_id}"`).
 pub fn build_progress_key(
     content_id: &str,
@@ -289,6 +306,100 @@ impl WatchProgressRepository {
                     params![profile_index, key],
                 )?;
                 Ok(deleted > 0)
+            })
+            .await
+    }
+
+    /// Marks an item as completed (`100%`, `is_completed = 1`) so it leaves Continue Watching
+    /// while remaining recorded in watch history.
+    pub async fn mark_watched(
+        &self,
+        profile_index: i32,
+        input: MarkWatchedInput,
+    ) -> StorageResult<WatchProgressEntry> {
+        let progress_key = build_progress_key(
+            &input.content_id,
+            input.season_number,
+            input.episode_number,
+        );
+        let duration_ms = input.duration_ms.filter(|d| *d > 0).unwrap_or(1_800_000);
+        let updated_at = now_epoch_ms();
+
+        self.db
+            .with_conn(move |conn| {
+                conn.execute(
+                    "
+                    INSERT INTO watch_progress (
+                        profile_id, progress_key, content_id, content_type, video_id,
+                        title, poster, backdrop, season_number, episode_number, episode_title,
+                        position_ms, duration_ms, progress_percent, is_completed,
+                        last_updated_epoch_ms
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12, 100.0, 1, ?13)
+                    ON CONFLICT(profile_id, progress_key) DO UPDATE SET
+                        video_id = excluded.video_id,
+                        title = excluded.title,
+                        poster = COALESCE(excluded.poster, watch_progress.poster),
+                        backdrop = COALESCE(excluded.backdrop, watch_progress.backdrop),
+                        episode_title = COALESCE(excluded.episode_title, watch_progress.episode_title),
+                        duration_ms = CASE
+                            WHEN watch_progress.duration_ms > 0 THEN watch_progress.duration_ms
+                            ELSE excluded.duration_ms
+                        END,
+                        position_ms = CASE
+                            WHEN watch_progress.duration_ms > 0 THEN watch_progress.duration_ms
+                            ELSE excluded.duration_ms
+                        END,
+                        progress_percent = 100.0,
+                        is_completed = 1,
+                        last_updated_epoch_ms = excluded.last_updated_epoch_ms
+                    ",
+                    params![
+                        profile_index,
+                        progress_key,
+                        input.content_id,
+                        input.content_type,
+                        input.video_id,
+                        input.title,
+                        input.poster,
+                        input.backdrop,
+                        input.season_number,
+                        input.episode_number,
+                        input.episode_title,
+                        duration_ms,
+                        updated_at
+                    ],
+                )?;
+
+                conn.query_row(
+                    "
+                    SELECT profile_id, progress_key, content_id, content_type, video_id,
+                           title, poster, backdrop, season_number, episode_number, episode_title,
+                           position_ms, duration_ms, progress_percent, is_completed,
+                           last_updated_epoch_ms
+                    FROM watch_progress
+                    WHERE profile_id = ?1 AND progress_key = ?2
+                    ",
+                    params![profile_index, progress_key],
+                    map_progress_row,
+                )
+                .map_err(Into::into)
+            })
+            .await
+    }
+
+    /// Lists canonical `progress_key` values marked completed for `profile_index`.
+    pub async fn list_watched_keys(&self, profile_index: i32) -> StorageResult<Vec<String>> {
+        self.db
+            .with_conn(move |conn| {
+                let mut stmt = conn.prepare(
+                    "
+                    SELECT progress_key
+                    FROM watch_progress
+                    WHERE profile_id = ?1 AND is_completed = 1
+                    ",
+                )?;
+                let rows = stmt.query_map([profile_index], |row| row.get(0))?;
+                rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
             })
             .await
     }

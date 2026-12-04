@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import type { AssOverrideMode, AspectMode, SubtitleStyle } from "../types/player";
 import { DEFAULT_SUBTITLE_STYLE } from "../types/player";
 import type {
+  BootstrapPayload,
   PlayerSettings,
   ProfileRecord,
   TorrentCacheStats,
@@ -26,6 +27,7 @@ interface SettingsViewProps {
   onTraktChanged: () => void;
   onSwitchProfile: (profileIndex: number) => void;
   onCreateProfile: (name: string) => Promise<void>;
+  onBackupImported: (next: BootstrapPayload) => void;
   onLaunchTestPlayer: () => void;
 }
 
@@ -99,6 +101,7 @@ export function SettingsView({
   onTraktChanged,
   onSwitchProfile,
   onCreateProfile,
+  onBackupImported,
   onLaunchTestPlayer,
 }: SettingsViewProps) {
   const [section, setSection] = useState<SettingsSection>("playback");
@@ -112,9 +115,13 @@ export function SettingsView({
   const [clearingCache, setClearingCache] = useState(false);
   const [cacheMsg, setCacheMsg] = useState<string | null>(null);
 
-  // Profiles form
+  // Profiles form + Backup
   const [newProfileName, setNewProfileName] = useState("");
   const [creatingProfile, setCreatingProfile] = useState(false);
+  const [backupBusy, setBackupBusy] = useState(false);
+  const [backupMsg, setBackupMsg] = useState<string | null>(null);
+  const [backupErr, setBackupErr] = useState<string | null>(null);
+  const backupFileInputRef = useRef<HTMLInputElement | null>(null);
 
   // Trakt state
   const [traktStatus, setTraktStatus] = useState<TraktStatusResponse | null>(null);
@@ -332,6 +339,51 @@ export function SettingsView({
       setNewProfileName("");
     } finally {
       setCreatingProfile(false);
+    }
+  };
+
+  const handleExportBackup = async () => {
+    setBackupBusy(true);
+    setBackupMsg(null);
+    setBackupErr(null);
+    try {
+      const json = await invoke<string>("backup_export");
+      const blob = new Blob([json], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement("a");
+      const dateStr = new Date().toISOString().slice(0, 10);
+      anchor.href = url;
+      anchor.download = `nuvio-backup-${dateStr}.json`;
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      URL.revokeObjectURL(url);
+      setBackupMsg("Backup exported (Trakt tokens excluded).");
+    } catch (err) {
+      setBackupErr(typeof err === "string" ? err : "Failed to export backup");
+    } finally {
+      setBackupBusy(false);
+    }
+  };
+
+  const handleImportBackupFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    setBackupBusy(true);
+    setBackupMsg(null);
+    setBackupErr(null);
+    try {
+      const text = await file.text();
+      const restored = await invoke<BootstrapPayload>("backup_import", { json: text });
+      onBackupImported(restored);
+      setBackupMsg(
+        `Restored ${restored.profiles.length} profile${restored.profiles.length === 1 ? "" : "s"}, addons, and settings.`
+      );
+    } catch (err) {
+      setBackupErr(typeof err === "string" ? err : "Failed to import backup");
+    } finally {
+      setBackupBusy(false);
     }
   };
 
@@ -990,6 +1042,48 @@ export function SettingsView({
                   </button>
                 </form>
               )}
+
+              <div className="space-y-3 px-6 py-5">
+                <div className="flex flex-wrap items-center justify-between gap-4">
+                  <div>
+                    <h3 className="text-xs font-semibold text-white">JSON Backup & Restore</h3>
+                    <p className="mt-0.5 text-xs text-white/50">
+                      Exports profiles, installed addons (with priority order), catalog visibility, and non-secret settings. Trakt secrets and tokens are never exported.
+                    </p>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-2">
+                    <input
+                      ref={backupFileInputRef}
+                      type="file"
+                      accept=".json,application/json"
+                      onChange={(e) => void handleImportBackupFile(e)}
+                      className="hidden"
+                    />
+                    <button
+                      type="button"
+                      disabled={backupBusy}
+                      onClick={() => void handleExportBackup()}
+                      className="rounded-full bg-white/[0.1] px-4 py-2 text-xs font-semibold text-white transition hover:bg-white/[0.18] disabled:opacity-50"
+                    >
+                      Export Backup (.json)
+                    </button>
+                    <button
+                      type="button"
+                      disabled={backupBusy}
+                      onClick={() => backupFileInputRef.current?.click()}
+                      className="apple-pill-cta rounded-full px-4 py-2 text-xs font-semibold disabled:opacity-50"
+                    >
+                      Import Backup (.json)
+                    </button>
+                  </div>
+                </div>
+                {backupMsg && <p className="text-xs text-emerald-300">{backupMsg}</p>}
+                {backupErr && (
+                  <p className="rounded-xl border border-red-500/30 bg-red-950/25 px-3 py-2 text-xs text-red-200">
+                    {backupErr}
+                  </p>
+                )}
+              </div>
             </section>
           )}
 

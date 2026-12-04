@@ -6,15 +6,17 @@ use std::sync::Arc;
 
 use nuvio_core::addon::normalize_manifest_url;
 use nuvio_core::{
-    score_stream, AddonClient, CatalogResponse, HomeCatalogSummary, IntroDbClient, Manifest,
-    MetaResponse, ScrobbleDeduplicator, SkipSegment, StreamItem, StreamScore, SubtitleItem,
-    TraktClient, TraktDeviceCode, TraktScrobbleAction, TraktScrobbleItem, TraktTokenPollResult,
+    AddonAggregator, AddonClient, AddonStreamGroup, AddonSubtitleGroup, AddonTarget,
+    CatalogResponse, HomeCatalogSummary, IntroDbClient, Manifest, MetaResponse, SearchAddonGroup,
+    SkipSegment, TraktClient, TraktDeviceCode, TraktScrobbleAction, TraktScrobbleService,
+    TraktSessionTokens, TraktTokenPollResult,
 };
 use nuvio_engine::{LocalHttpBridge, P2pStartRequest, TorrentEngine, TorrentStats};
 use nuvio_storage::{
-    AddonRepository, InstalledAddon, InstalledAddonInput, LibraryItem, LibraryItemInput,
-    LibraryRepository, PlayerSettings, ProfileRecord, ProfileRepository, SettingsRepository,
-    StorageDatabase, TrackPreference, TraktAccountState, UpsertWatchProgress, WatchProgressEntry,
+    export_backup, import_backup, AddonRepository, InstalledAddon, InstalledAddonInput,
+    LibraryItem, LibraryItemInput, LibraryRepository, MarkWatchedInput, NuvioBackupPayload,
+    PlayerSettings, ProfileRecord, ProfileRepository, SettingsRepository, StorageDatabase,
+    TrackPreference, TraktAccountState, UpsertWatchProgress, WatchProgressEntry,
     WatchProgressRepository, PRIMARY_PROFILE_INDEX,
 };
 use serde::{Deserialize, Serialize};
@@ -32,9 +34,9 @@ struct P2pRuntime {
 /// Managed application state shared across Tauri async commands.
 pub struct AppState {
     pub addon_client: AddonClient,
+    pub addon_aggregator: AddonAggregator,
     pub introdb_client: IntroDbClient,
-    pub trakt_client: TraktClient,
-    pub scrobble_dedup: Mutex<ScrobbleDeduplicator>,
+    pub trakt_service: TraktScrobbleService,
     pub db: StorageDatabase,
     pub manifest_cache: RwLock<HashMap<String, Manifest>>,
     pub bootstrap_lock: Mutex<()>,
@@ -51,11 +53,12 @@ impl AppState {
         let db = StorageDatabase::open(db_path)
             .await
             .map_err(|e| format!("failed to open storage database: {e}"))?;
+        let addon_client = AddonClient::new();
         Ok(Self {
-            addon_client: AddonClient::new(),
+            addon_aggregator: AddonAggregator::new(addon_client.clone()),
+            addon_client,
             introdb_client: IntroDbClient::new(),
-            trakt_client: TraktClient::new(),
-            scrobble_dedup: Mutex::new(ScrobbleDeduplicator::new()),
+            trakt_service: TraktScrobbleService::new(TraktClient::new()),
             db,
             manifest_cache: RwLock::new(HashMap::new()),
             bootstrap_lock: Mutex::new(()),
@@ -177,35 +180,11 @@ pub struct BootstrapPayload {
     pub profiles: Vec<ProfileRecord>,
     pub addons: Vec<AddonWithManifest>,
     pub continue_watching: Vec<WatchProgressEntry>,
+    #[serde(default)]
+    pub watched_keys: Vec<String>,
     pub library_items: Vec<LibraryItem>,
     pub settings: PlayerSettings,
     pub trakt_connected: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SearchAddonGroup {
-    pub addon_id: String,
-    pub addon_name: String,
-    pub manifest_url: String,
-    pub catalog_id: String,
-    pub catalog_name: String,
-    pub media_type: String,
-    pub metas: Vec<nuvio_core::MetaPreview>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ScoredStreamItem {
-    #[serde(flatten)]
-    pub stream: StreamItem,
-    pub score: StreamScore,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AddonStreamGroup {
-    pub addon_id: String,
-    pub addon_name: String,
-    pub manifest_url: String,
-    pub streams: Vec<ScoredStreamItem>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -214,14 +193,6 @@ pub struct P2pStartResponse {
     pub stream_url: String,
     pub file_name: String,
     pub file_len: u64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AddonSubtitleGroup {
-    pub addon_id: String,
-    pub addon_name: String,
-    pub manifest_url: String,
-    pub subtitles: Vec<SubtitleItem>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -323,6 +294,10 @@ async fn build_bootstrap_payload(
         .list_continue_watching(active_profile.profile_index)
         .await
         .map_err(|e| e.to_string())?;
+    let watched_keys = wp_repo
+        .list_watched_keys(active_profile.profile_index)
+        .await
+        .map_err(|e| e.to_string())?;
     let library_items = lib_repo
         .list_items(active_profile.profile_index)
         .await
@@ -344,16 +319,17 @@ async fn build_bootstrap_payload(
         profiles,
         addons,
         continue_watching,
+        watched_keys,
         library_items,
         settings,
         trakt_connected,
     })
 }
 
-async fn resolve_enabled_addons_with_manifests(
+async fn resolve_addon_targets(
     state: &AppState,
     profile_index: i32,
-) -> Result<Vec<(InstalledAddon, Manifest)>, String> {
+) -> Result<Vec<AddonTarget>, String> {
     let addon_repo = AddonRepository::new(state.db.clone());
     let installed = addon_repo
         .list_addons(profile_index)
@@ -363,7 +339,11 @@ async fn resolve_enabled_addons_with_manifests(
     let mut out = Vec::new();
     for addon in installed.into_iter().filter(|a| a.enabled) {
         if let Ok(manifest) = state.get_or_fetch_manifest(&addon.manifest_url).await {
-            out.push((addon, manifest));
+            out.push(AddonTarget {
+                manifest_url: addon.manifest_url,
+                manifest,
+                sort_order: addon.sort_order,
+            });
         }
     }
     Ok(out)
@@ -488,6 +468,21 @@ pub async fn addon_remove(state: State<'_, AppState>, url: String) -> Result<boo
 }
 
 #[tauri::command]
+pub async fn addon_reorder(
+    state: State<'_, AppState>,
+    ordered_urls: Vec<String>,
+) -> Result<Vec<InstalledAddon>, String> {
+    let profile_index = state.active_profile_index().await?;
+    let repo = AddonRepository::new(state.db.clone());
+    repo.reorder_addons(profile_index, &ordered_urls)
+        .await
+        .map_err(|e| e.to_string())?;
+    repo.list_addons(profile_index)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 pub async fn catalog_fetch(
     state: State<'_, AppState>,
     manifest_url: String,
@@ -535,97 +530,9 @@ pub async fn search_addons(
     state: State<'_, AppState>,
     query: String,
 ) -> Result<Vec<SearchAddonGroup>, String> {
-    let trimmed = query.trim().to_string();
-    if trimmed.is_empty() {
-        return Ok(Vec::new());
-    }
-
     let profile_index = state.active_profile_index().await?;
-    let enabled_addons = resolve_enabled_addons_with_manifests(&state, profile_index).await?;
-
-    let mut targets = Vec::new();
-    for (addon, manifest) in enabled_addons {
-        for cat in manifest.catalogs.iter().filter(|c| c.is_search_catalog()) {
-            targets.push((
-                addon.sort_order,
-                targets.len(),
-                manifest.id.clone(),
-                manifest.name.clone(),
-                addon.manifest_url.clone(),
-                cat.id.clone(),
-                cat.display_name().to_string(),
-                cat.media_type.clone(),
-            ));
-        }
-    }
-
-    let mut join_set = JoinSet::new();
-    for (sort_order, seq, addon_id, addon_name, manifest_url, cat_id, cat_name, media_type) in
-        targets
-    {
-        let client = state.addon_client.clone();
-        let q = trimmed.clone();
-        join_set.spawn(async move {
-            let res = client
-                .fetch_catalog(
-                    &manifest_url,
-                    &media_type,
-                    &cat_id,
-                    Some(&q),
-                    None,
-                    None,
-                    false,
-                    false,
-                )
-                .await;
-            (
-                sort_order,
-                seq,
-                addon_id,
-                addon_name,
-                manifest_url,
-                cat_id,
-                cat_name,
-                media_type,
-                res,
-            )
-        });
-    }
-
-    let mut results = Vec::new();
-    while let Some(joined) = join_set.join_next().await {
-        if let Ok((
-            sort_order,
-            seq,
-            addon_id,
-            addon_name,
-            manifest_url,
-            catalog_id,
-            catalog_name,
-            media_type,
-            Ok(cat_res),
-        )) = joined
-        {
-            if !cat_res.metas.is_empty() {
-                results.push((
-                    sort_order,
-                    seq,
-                    SearchAddonGroup {
-                        addon_id,
-                        addon_name,
-                        manifest_url,
-                        catalog_id,
-                        catalog_name,
-                        media_type,
-                        metas: cat_res.metas,
-                    },
-                ));
-            }
-        }
-    }
-
-    results.sort_by_key(|(order, seq, _)| (*order, *seq));
-    Ok(results.into_iter().map(|(_, _, g)| g).collect())
+    let targets = resolve_addon_targets(&state, profile_index).await?;
+    Ok(state.addon_aggregator.search(&targets, &query).await)
 }
 
 #[tauri::command]
@@ -635,28 +542,12 @@ pub async fn meta_fetch(
     id: String,
 ) -> Result<MetaResponse, String> {
     let profile_index = state.active_profile_index().await?;
-    let enabled_addons = resolve_enabled_addons_with_manifests(&state, profile_index).await?;
-
-    let mut last_error: Option<String> = None;
-    for (addon, manifest) in enabled_addons {
-        if !manifest.supports_resource("meta", &media_type, &id) {
-            continue;
-        }
-        match state
-            .addon_client
-            .fetch_meta(&addon.manifest_url, &media_type, &id, false)
-            .await
-        {
-            Ok(meta) => return Ok(meta),
-            Err(err) => {
-                last_error = Some(format!("{}: {err}", manifest.name));
-            }
-        }
-    }
-
-    Err(last_error.unwrap_or_else(|| {
-        format!("No enabled meta addon supports '{media_type}:{id}'")
-    }))
+    let targets = resolve_addon_targets(&state, profile_index).await?;
+    state
+        .addon_aggregator
+        .fetch_meta(&targets, &media_type, &id)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -666,61 +557,11 @@ pub async fn streams_fetch(
     video_id: String,
 ) -> Result<Vec<AddonStreamGroup>, String> {
     let profile_index = state.active_profile_index().await?;
-    let enabled_addons = resolve_enabled_addons_with_manifests(&state, profile_index).await?;
-
-    let mut join_set = JoinSet::new();
-    for (idx, (addon, manifest)) in enabled_addons.into_iter().enumerate() {
-        if !manifest.supports_resource("stream", &media_type, &video_id) {
-            continue;
-        }
-        let client = state.addon_client.clone();
-        let mt = media_type.clone();
-        let vid = video_id.clone();
-        join_set.spawn(async move {
-            let res = client
-                .fetch_streams(&addon.manifest_url, &mt, &vid, false)
-                .await;
-            (
-                addon.sort_order,
-                idx,
-                manifest.id,
-                manifest.name,
-                addon.manifest_url,
-                res,
-            )
-        });
-    }
-
-    let mut groups = Vec::new();
-    while let Some(joined) = join_set.join_next().await {
-        if let Ok((order, idx, addon_id, addon_name, manifest_url, Ok(stream_res))) = joined {
-            if !stream_res.streams.is_empty() {
-                let mut scored: Vec<ScoredStreamItem> = stream_res
-                    .streams
-                    .into_iter()
-                    .map(|stream| {
-                        let score = score_stream(&stream);
-                        ScoredStreamItem { stream, score }
-                    })
-                    .collect();
-                scored.sort_by_key(|s| std::cmp::Reverse(s.score.score));
-
-                groups.push((
-                    order,
-                    idx,
-                    AddonStreamGroup {
-                        addon_id,
-                        addon_name,
-                        manifest_url,
-                        streams: scored,
-                    },
-                ));
-            }
-        }
-    }
-
-    groups.sort_by_key(|(order, idx, _)| (*order, *idx));
-    Ok(groups.into_iter().map(|(_, _, g)| g).collect())
+    let targets = resolve_addon_targets(&state, profile_index).await?;
+    Ok(state
+        .addon_aggregator
+        .fetch_streams(&targets, &media_type, &video_id)
+        .await)
 }
 
 #[tauri::command]
@@ -733,59 +574,18 @@ pub async fn subtitles_fetch(
     filename: Option<String>,
 ) -> Result<Vec<AddonSubtitleGroup>, String> {
     let profile_index = state.active_profile_index().await?;
-    let enabled_addons = resolve_enabled_addons_with_manifests(&state, profile_index).await?;
-
-    let mut join_set = JoinSet::new();
-    for (idx, (addon, manifest)) in enabled_addons.into_iter().enumerate() {
-        if !manifest.supports_resource("subtitles", &media_type, &video_id) {
-            continue;
-        }
-        let client = state.addon_client.clone();
-        let mt = media_type.clone();
-        let vid = video_id.clone();
-        let vh = video_hash.clone();
-        let fn_owned = filename.clone();
-        let addon_id = manifest.id.clone();
-        let addon_name = manifest.name.clone();
-        let manifest_url = addon.manifest_url.clone();
-        let order = addon.sort_order;
-        join_set.spawn(async move {
-            let res = client
-                .fetch_subtitles(
-                    &manifest_url,
-                    &mt,
-                    &vid,
-                    vh.as_deref(),
-                    video_size,
-                    fn_owned.as_deref(),
-                    Some(&addon_id),
-                    false,
-                )
-                .await;
-            (order, idx, addon_id, addon_name, manifest_url, res)
-        });
-    }
-
-    let mut groups = Vec::new();
-    while let Some(joined) = join_set.join_next().await {
-        if let Ok((order, idx, addon_id, addon_name, manifest_url, Ok(sub_res))) = joined {
-            if !sub_res.subtitles.is_empty() {
-                groups.push((
-                    order,
-                    idx,
-                    AddonSubtitleGroup {
-                        addon_id,
-                        addon_name,
-                        manifest_url,
-                        subtitles: sub_res.subtitles,
-                    },
-                ));
-            }
-        }
-    }
-
-    groups.sort_by_key(|(order, idx, _)| (*order, *idx));
-    Ok(groups.into_iter().map(|(_, _, g)| g).collect())
+    let targets = resolve_addon_targets(&state, profile_index).await?;
+    Ok(state
+        .addon_aggregator
+        .fetch_subtitles(
+            &targets,
+            &media_type,
+            &video_id,
+            video_hash.as_deref(),
+            video_size,
+            filename.as_deref(),
+        )
+        .await)
 }
 
 #[tauri::command]
@@ -850,6 +650,50 @@ pub async fn watch_progress_list(
         .list_continue_watching(profile_index)
         .await
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn watch_progress_remove(
+    state: State<'_, AppState>,
+    progress_key: String,
+) -> Result<bool, String> {
+    let profile_index = state.active_profile_index().await?;
+    WatchProgressRepository::new(state.db.clone())
+        .remove_progress(profile_index, &progress_key)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn watch_progress_mark_watched(
+    state: State<'_, AppState>,
+    entry: MarkWatchedInput,
+) -> Result<WatchProgressEntry, String> {
+    let profile_index = state.active_profile_index().await?;
+    WatchProgressRepository::new(state.db.clone())
+        .mark_watched(profile_index, entry)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn backup_export(state: State<'_, AppState>) -> Result<String, String> {
+    let payload = export_backup(&state.db).await.map_err(|e| e.to_string())?;
+    serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn backup_import(
+    state: State<'_, AppState>,
+    json: String,
+) -> Result<BootstrapPayload, String> {
+    let payload: NuvioBackupPayload =
+        serde_json::from_str(&json).map_err(|e| format!("Invalid backup JSON: {e}"))?;
+    import_backup(&state.db, &payload)
+        .await
+        .map_err(|e| e.to_string())?;
+    state.manifest_cache.write().await.clear();
+    build_bootstrap_payload(&state, false).await
 }
 
 #[tauri::command]
@@ -1125,7 +969,8 @@ pub async fn trakt_device_start(
         resolve_trakt_credentials(Some(&existing), client_id, client_secret)?;
 
     let device = state
-        .trakt_client
+        .trakt_service
+        .client()
         .request_device_code(&resolved_id)
         .await
         .map_err(|e| e.to_string())?;
@@ -1156,7 +1001,8 @@ pub async fn trakt_device_poll(
 
     let (resolved_id, resolved_secret) = resolve_trakt_credentials(Some(&existing), None, None)?;
     let poll = state
-        .trakt_client
+        .trakt_service
+        .client()
         .poll_device_token(&resolved_id, &resolved_secret, &device_code)
         .await
         .map_err(|e| e.to_string())?;
@@ -1226,10 +1072,11 @@ pub async fn trakt_scrobble(
     episode: Option<i32>,
     progress: f64,
 ) -> Result<bool, String> {
-    let clean_imdb = imdb_id.trim();
-    if clean_imdb.is_empty() {
+    let Some(item) =
+        TraktScrobbleService::build_scrobble_item(&media_type, &imdb_id, season, episode)
+    else {
         return Ok(false);
-    }
+    };
 
     let active = ProfileRepository::new(state.db.clone())
         .get_active_profile()
@@ -1245,62 +1092,37 @@ pub async fn trakt_scrobble(
         return Ok(false);
     }
 
-    let item = if media_type == "series" || (season.is_some() && episode.is_some()) {
-        match (season, episode) {
-            (Some(s), Some(e)) => TraktScrobbleItem::Episode {
-                show_imdb_id: clean_imdb.to_string(),
-                season: s,
-                episode: e,
-            },
-            _ => return Ok(false),
-        }
-    } else {
-        TraktScrobbleItem::Movie {
-            imdb_id: clean_imdb.to_string(),
-        }
+    let (resolved_id, resolved_secret) = resolve_trakt_credentials(Some(&account), None, None)?;
+
+    let tokens = TraktSessionTokens {
+        access_token: account.access_token.clone(),
+        refresh_token: account.refresh_token.clone(),
+        expires_at_epoch_sec: account.expires_at_epoch_sec,
     };
+    let outcome = state
+        .trakt_service
+        .scrobble_with_refresh(
+            &resolved_id,
+            &resolved_secret,
+            &tokens,
+            action,
+            &item,
+            progress,
+            now_epoch_secs(),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
 
-    let (resolved_id, resolved_secret) =
-        resolve_trakt_credentials(Some(&account), None, None)?;
-
-    let now_sec = now_epoch_secs();
-    if account.expires_at_epoch_sec > 0
-        && now_sec >= account.expires_at_epoch_sec.saturating_sub(60)
-        && !account.refresh_token.trim().is_empty()
-    {
-        let refreshed = state
-            .trakt_client
-            .refresh_token(&resolved_id, &resolved_secret, &account.refresh_token)
-            .await
-            .map_err(|e| e.to_string())?;
-        let base_created = if refreshed.created_at > 0 {
-            refreshed.created_at
-        } else {
-            now_sec
-        };
+    if let Some(refreshed) = outcome.refreshed_tokens {
         account.access_token = refreshed.access_token;
         account.refresh_token = refreshed.refresh_token;
-        account.expires_at_epoch_sec = base_created.saturating_add(refreshed.expires_in);
+        account.expires_at_epoch_sec = refreshed.expires_at_epoch_sec;
         repo.save_trakt_account(active.profile_index, &account)
             .await
             .map_err(|e| e.to_string())?;
     }
 
-    let now_ms = now_sec.saturating_mul(1000);
-    {
-        let mut dedup = state.scrobble_dedup.lock().await;
-        if !dedup.should_send(action, &item, progress, now_ms) {
-            return Ok(false);
-        }
-    }
-
-    state
-        .trakt_client
-        .scrobble(&resolved_id, &account.access_token, action, &item, progress)
-        .await
-        .map_err(|e| e.to_string())?;
-
-    Ok(true)
+    Ok(outcome.sent)
 }
 
 #[cfg(test)]

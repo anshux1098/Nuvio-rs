@@ -36,6 +36,34 @@ impl AddonRepository {
         Self { db }
     }
 
+    /// Lists installed addons stored directly on `profile_index` without inheritance fallback.
+    pub async fn list_profile_addons_raw(
+        &self,
+        profile_index: i32,
+    ) -> StorageResult<Vec<InstalledAddon>> {
+        self.db
+            .with_conn(move |conn| {
+                let mut stmt = conn.prepare(
+                    "
+                    SELECT profile_id, manifest_url, enabled, sort_order
+                    FROM installed_addons
+                    WHERE profile_id = ?1
+                    ORDER BY sort_order ASC, manifest_url ASC
+                    ",
+                )?;
+                let rows = stmt.query_map([profile_index], |row| {
+                    Ok(InstalledAddon {
+                        profile_id: row.get(0)?,
+                        manifest_url: row.get(1)?,
+                        enabled: row.get::<_, i64>(2)? != 0,
+                        sort_order: row.get(3)?,
+                    })
+                })?;
+                rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+            })
+            .await
+    }
+
     /// Resolves the effective profile ID for reading addons (`1` when `uses_primary_addons = true`).
     pub async fn effective_profile_id(&self, profile_index: i32) -> StorageResult<i32> {
         self.db
@@ -184,6 +212,58 @@ impl AddonRepository {
                     params![profile_index, normalized],
                 )?;
                 Ok(deleted > 0)
+            })
+            .await
+    }
+
+    /// Atomically replaces all installed addons directly stored on `profile_index`.
+    pub async fn replace_profile_addons(
+        &self,
+        profile_index: i32,
+        addons: &[InstalledAddonInput],
+    ) -> StorageResult<()> {
+        let mut normalized = Vec::with_capacity(addons.len());
+        for (idx, addon) in addons.iter().enumerate() {
+            let url = normalize_manifest_url(&addon.manifest_url)
+                .map_err(|e| StorageError::InvalidInput(e.to_string()))?
+                .to_string();
+            normalized.push(InstalledAddonInput {
+                manifest_url: url,
+                enabled: addon.enabled,
+                sort_order: if addon.sort_order >= 0 {
+                    addon.sort_order
+                } else {
+                    idx as i32
+                },
+            });
+        }
+
+        self.db
+            .with_conn(move |conn| {
+                let tx = conn.transaction()?;
+                tx.execute(
+                    "DELETE FROM installed_addons WHERE profile_id = ?1",
+                    [profile_index],
+                )?;
+                for addon in normalized {
+                    tx.execute(
+                        "
+                        INSERT INTO installed_addons (profile_id, manifest_url, enabled, sort_order)
+                        VALUES (?1, ?2, ?3, ?4)
+                        ON CONFLICT(profile_id, manifest_url) DO UPDATE SET
+                            enabled = excluded.enabled,
+                            sort_order = excluded.sort_order
+                        ",
+                        params![
+                            profile_index,
+                            addon.manifest_url,
+                            addon.enabled as i32,
+                            addon.sort_order
+                        ],
+                    )?;
+                }
+                tx.commit()?;
+                Ok(())
             })
             .await
     }

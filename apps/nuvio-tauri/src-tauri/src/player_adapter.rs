@@ -528,6 +528,7 @@ async fn query_snapshot<R: Runtime>(
         let muted = get_bool("mute", false);
         let speed = clamp_speed(get_f64("speed", 1.0));
         let subtitle_delay_sec = clamp_subtitle_delay(get_f64("sub-delay", 0.0));
+        let eof_reached = get_bool("eof-reached", false);
 
         let raw_tracks_val = mpv
             .get_property(
@@ -571,6 +572,7 @@ async fn query_snapshot<R: Runtime>(
             active_audio_id,
             active_sub_id,
             subtitle_delay_sec,
+            eof_reached,
             error: None,
         })
     })

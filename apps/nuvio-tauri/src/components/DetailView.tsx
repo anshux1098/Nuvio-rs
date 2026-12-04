@@ -5,8 +5,10 @@ import type {
   LibraryItem,
   LibraryItemInput,
   LibraryToggleResult,
+  MarkWatchedInput,
   MetaDetail,
   MetaResponse,
+  NextEpisodeTargetInfo,
   P2pStartResponse,
   PlayerLaunchTarget,
   StreamItem,
@@ -19,13 +21,64 @@ interface DetailViewProps {
   contentId: string;
   libraryItems: LibraryItem[];
   continueWatching: WatchProgressEntry[];
+  watchedKeys: string[];
   p2pEnabled?: boolean;
   onBack: () => void;
   onLibraryChanged: () => void;
+  onProgressChanged: () => void;
   onPlayTarget: (target: PlayerLaunchTarget) => void;
 }
 
 type StreamKind = "http" | "p2p" | "other";
+type StreamTabFilter = "all" | "direct" | "p2p";
+type StreamChipFilter = "4k" | "1080p" | "hdr";
+
+function buildEpisodeKey(
+  contentId: string,
+  season: number | null,
+  episode: number | null
+): string {
+  return season != null && episode != null
+    ? `${contentId}_s${season}e${episode}`
+    : contentId;
+}
+
+function matchesStreamTab(stream: StreamItem, tab: StreamTabFilter): boolean {
+  if (tab === "all") return true;
+  const info = classifyStream(stream);
+  const isDirectOrCached =
+    info.kind === "http" || Boolean(stream.score?.is_direct || stream.score?.is_cached);
+  if (tab === "direct") return isDirectOrCached;
+  return info.kind === "p2p" && !stream.score?.is_cached;
+}
+
+function streamCombinedText(stream: StreamItem): string {
+  return [
+    stream.name ?? "",
+    stream.title ?? "",
+    stream.description ?? "",
+    ...(stream.score?.badges ?? []),
+  ]
+    .join(" ")
+    .toLowerCase();
+}
+
+function matchesStreamChip(stream: StreamItem, chip: StreamChipFilter): boolean {
+  const res = stream.score?.resolution?.toLowerCase() ?? "";
+  const badges = (stream.score?.badges ?? []).map((b) => b.toLowerCase());
+  const text = streamCombinedText(stream);
+
+  if (chip === "4k") {
+    return res === "2160p" || badges.includes("4k") || /\b(2160p|4k|uhd)\b/.test(text);
+  }
+  if (chip === "1080p") {
+    return res === "1080p" || badges.includes("1080p") || /\b1080p\b/.test(text);
+  }
+  return (
+    badges.some((b) => b.includes("hdr") || b === "dv") ||
+    /\b(hdr|hdr10|hdr10\+|dolby\s*vision|dovi|\bdv\b)\b/.test(text)
+  );
+}
 
 function classifyStream(stream: StreamItem): {
   kind: StreamKind;
@@ -64,9 +117,11 @@ export function DetailView({
   contentId,
   libraryItems,
   continueWatching,
+  watchedKeys,
   p2pEnabled = true,
   onBack,
   onLibraryChanged,
+  onProgressChanged,
   onPlayTarget,
 }: DetailViewProps) {
   const [meta, setMeta] = useState<MetaDetail | null>(null);
@@ -81,6 +136,8 @@ export function DetailView({
   const [streamError, setStreamError] = useState<string | null>(null);
   const [streamNotice, setStreamNotice] = useState<string | null>(null);
   const [p2pStartingTitle, setP2pStartingTitle] = useState<string | null>(null);
+  const [streamTab, setStreamTab] = useState<StreamTabFilter>("all");
+  const [activeChips, setActiveChips] = useState<StreamChipFilter[]>([]);
   const streamsSectionRef = useRef<HTMLElement | null>(null);
 
   const isSaved = useMemo(
@@ -195,6 +252,93 @@ export function DetailView({
       .sort((a, b) => (a.episode ?? 0) - (b.episode ?? 0));
   }, [meta, selectedSeason]);
 
+  const orderedEpisodesQueue = useMemo<NextEpisodeTargetInfo[]>(() => {
+    if (!meta || meta.videos.length === 0) return [];
+    return [...meta.videos]
+      .sort((a, b) => {
+        const sa = a.season ?? 0;
+        const sb = b.season ?? 0;
+        if (sa !== sb) {
+          if (sa === 0) return 1;
+          if (sb === 0) return -1;
+          return sa - sb;
+        }
+        return (a.episode ?? 0) - (b.episode ?? 0);
+      })
+      .map((ep) => ({
+        videoId: ep.id,
+        title: ep.title,
+        seasonNumber: ep.season,
+        episodeNumber: ep.episode,
+        backdrop: ep.thumbnail ?? meta.background ?? null,
+      }));
+  }, [meta]);
+
+  const streamFilterCounts = useMemo(() => {
+    const all = streamGroups.flatMap((g) => g.streams);
+    return {
+      all: all.length,
+      direct: all.filter((s) => matchesStreamTab(s, "direct")).length,
+      p2p: all.filter((s) => matchesStreamTab(s, "p2p")).length,
+      "4k": all.filter((s) => matchesStreamChip(s, "4k")).length,
+      "1080p": all.filter((s) => matchesStreamChip(s, "1080p")).length,
+      hdr: all.filter((s) => matchesStreamChip(s, "hdr")).length,
+    };
+  }, [streamGroups]);
+
+  const filteredStreamGroups = useMemo(() => {
+    return streamGroups
+      .map((group) => {
+        const streams = group.streams
+          .filter((s) => {
+            if (!matchesStreamTab(s, streamTab)) return false;
+            return activeChips.every((chip) => matchesStreamChip(s, chip));
+          })
+          .sort((a, b) => (b.score?.score ?? 0) - (a.score?.score ?? 0));
+        return { ...group, streams };
+      })
+      .filter((group) => group.streams.length > 0);
+  }, [activeChips, streamGroups, streamTab]);
+
+  const filteredStreamCount = useMemo(
+    () => filteredStreamGroups.reduce((acc, g) => acc + g.streams.length, 0),
+    [filteredStreamGroups]
+  );
+
+  const toggleStreamChip = (chip: StreamChipFilter) => {
+    setActiveChips((prev) =>
+      prev.includes(chip) ? prev.filter((c) => c !== chip) : [...prev, chip]
+    );
+  };
+
+  const handleToggleEpisodeWatched = async (
+    e: React.MouseEvent,
+    ep: VideoItem,
+    alreadyWatched: boolean
+  ) => {
+    e.stopPropagation();
+    if (!meta) return;
+    const key = buildEpisodeKey(meta.id, ep.season, ep.episode);
+    if (alreadyWatched) {
+      await invoke("watch_progress_remove", { progressKey: key });
+    } else {
+      const payload: MarkWatchedInput = {
+        content_id: meta.id,
+        content_type: meta.type,
+        video_id: ep.id,
+        title: meta.name,
+        poster: meta.poster,
+        backdrop: ep.thumbnail ?? meta.background,
+        season_number: ep.season,
+        episode_number: ep.episode,
+        episode_title: ep.title,
+        duration_ms: ep.runtimeMinutes ? ep.runtimeMinutes * 60_000 : null,
+      };
+      await invoke("watch_progress_mark_watched", { entry: payload });
+    }
+    onProgressChanged();
+  };
+
   const activeProgress = useMemo(() => {
     if (!meta || !activeVideoId) return null;
     return (
@@ -284,6 +428,11 @@ export function DetailView({
           episodeNumber: selectedEpisode?.episode ?? null,
           episodeTitle: selectedEpisode?.title ?? null,
           resumePositionMs: activeProgress ? activeProgress.position_ms : 0,
+          episodesQueue: orderedEpisodesQueue.length > 0 ? orderedEpisodesQueue : undefined,
+          preferredStreamHint: {
+            preferP2p: true,
+            resolution: stream.score?.resolution ?? null,
+          },
         });
       } catch (err) {
         setP2pStartingTitle(null);
@@ -319,6 +468,11 @@ export function DetailView({
       episodeNumber: selectedEpisode?.episode ?? null,
       episodeTitle: selectedEpisode?.title ?? null,
       resumePositionMs: activeProgress ? activeProgress.position_ms : 0,
+      episodesQueue: orderedEpisodesQueue.length > 0 ? orderedEpisodesQueue : undefined,
+      preferredStreamHint: {
+        preferP2p: false,
+        resolution: stream.score?.resolution ?? null,
+      },
     });
   };
 
@@ -487,6 +641,8 @@ export function DetailView({
           <div className="no-scrollbar flex gap-5 overflow-x-auto px-10 pt-2 pb-4">
             {episodesForSeason.map((ep) => {
               const isSelected = selectedEpisode?.id === ep.id;
+              const epKey = buildEpisodeKey(meta.id, ep.season, ep.episode);
+              const isWatched = watchedKeys.includes(epKey);
               const epProgress = continueWatching.find(
                 (cw) =>
                   cw.video_id === ep.id ||
@@ -495,11 +651,18 @@ export function DetailView({
                     cw.episode_number === (ep.episode ?? null))
               );
               return (
-                <button
+                <div
                   key={ep.id}
-                  type="button"
+                  role="button"
+                  tabIndex={0}
                   onClick={() => setSelectedEpisode(ep)}
-                  className="group flex w-[272px] shrink-0 flex-col text-left focus:outline-none"
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      setSelectedEpisode(ep);
+                    }
+                  }}
+                  className="group flex w-[272px] shrink-0 cursor-pointer flex-col text-left focus:outline-none"
                 >
                   <div
                     className={`apple-card-hover relative aspect-video w-full overflow-hidden rounded-2xl bg-white/[0.06] ${
@@ -522,6 +685,17 @@ export function DetailView({
                       </div>
                     )}
                     <div className="absolute inset-0 bg-gradient-to-t from-black/75 via-transparent to-transparent" />
+                    <button
+                      type="button"
+                      onClick={(e) => void handleToggleEpisodeWatched(e, ep, isWatched)}
+                      className={`absolute top-2.5 right-2.5 z-10 rounded-full px-2.5 py-0.5 text-[10px] font-semibold backdrop-blur-md transition ${
+                        isWatched
+                          ? "bg-emerald-500/85 text-white"
+                          : "bg-black/65 text-white/80 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 hover:bg-white hover:text-[#08090C]"
+                      }`}
+                    >
+                      {isWatched ? "✓ Watched" : "Mark Watched"}
+                    </button>
                     <span className="absolute bottom-2.5 left-3 rounded-full bg-black/60 px-2 py-0.5 text-[10px] font-semibold text-white/90 backdrop-blur-md">
                       EP {ep.episode ?? 0}
                     </span>
@@ -530,7 +704,7 @@ export function DetailView({
                         {ep.runtimeMinutes}m
                       </span>
                     )}
-                    {epProgress && (
+                    {epProgress && !isWatched && (
                       <div className="absolute inset-x-0 bottom-0 h-[3px] bg-white/20">
                         <div
                           className="h-full bg-[#0A84FF]"
@@ -549,7 +723,7 @@ export function DetailView({
                       {ep.overview}
                     </p>
                   )}
-                </button>
+                </div>
               );
             })}
           </div>
@@ -558,10 +732,15 @@ export function DetailView({
 
       {/* Clean Glass Stream Picker */}
       <section ref={streamsSectionRef} className="space-y-4 px-10">
-        <div className="flex flex-wrap items-baseline justify-between gap-2">
+        <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h2 className="text-[20px] font-semibold tracking-[-0.015em] text-[#F5F5F7]">
-              Sources
+              Sources{" "}
+              {streamGroups.length > 0 && (
+                <span className="ml-1.5 text-xs font-normal text-white/45">
+                  ({filteredStreamCount} of {streamFilterCounts.all})
+                </span>
+              )}
             </h2>
             {selectedEpisode && (
               <p className="mt-0.5 text-xs text-white/55">
@@ -569,6 +748,64 @@ export function DetailView({
               </p>
             )}
           </div>
+
+          {streamGroups.length > 0 && (
+            <div className="flex flex-wrap items-center gap-2.5">
+              {/* Segmented Source Type Tabs */}
+              <div className="inline-flex rounded-full bg-white/[0.06] p-1 ring-1 ring-white/[0.08]">
+                {(
+                  [
+                    { id: "all", label: "All", count: streamFilterCounts.all },
+                    { id: "direct", label: "Direct / Cached", count: streamFilterCounts.direct },
+                    { id: "p2p", label: "P2P", count: streamFilterCounts.p2p },
+                  ] as const
+                ).map((tab) => {
+                  const active = streamTab === tab.id;
+                  return (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      onClick={() => setStreamTab(tab.id)}
+                      className={`rounded-full px-3 py-1 text-xs font-medium transition ${
+                        active
+                          ? "bg-white text-[#08090C] font-semibold"
+                          : "text-white/65 hover:text-white"
+                      }`}
+                    >
+                      {tab.label} ({tab.count})
+                    </button>
+                  );
+                })}
+              </div>
+
+              {/* Quick Quality Filter Chips */}
+              <div className="flex items-center gap-1.5">
+                {(
+                  [
+                    { id: "4k", label: "4K", count: streamFilterCounts["4k"] },
+                    { id: "1080p", label: "1080p", count: streamFilterCounts["1080p"] },
+                    { id: "hdr", label: "HDR / DV", count: streamFilterCounts.hdr },
+                  ] as const
+                ).map((chip) => {
+                  const active = activeChips.includes(chip.id);
+                  return (
+                    <button
+                      key={chip.id}
+                      type="button"
+                      onClick={() => toggleStreamChip(chip.id)}
+                      className={`rounded-full px-3 py-1 text-[11px] font-medium transition ${
+                        active
+                          ? "bg-[#0A84FF] text-white font-semibold"
+                          : "bg-white/[0.06] text-white/70 ring-1 ring-white/[0.08] hover:bg-white/[0.12] hover:text-white"
+                      }`}
+                    >
+                      {chip.label} ({chip.count})
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
         </div>
 
         {p2pStartingTitle && (
@@ -603,17 +840,29 @@ export function DetailView({
           <div className="apple-glass rounded-2xl p-6 text-xs text-white/55">
             No streams returned for this title. Install a stream addon in Addons to fetch playable sources.
           </div>
+        ) : filteredStreamGroups.length === 0 ? (
+          <div className="apple-glass flex flex-wrap items-center justify-between gap-3 rounded-2xl p-6 text-xs text-white/65">
+            <span>No streams match the active filters.</span>
+            <button
+              type="button"
+              onClick={() => {
+                setStreamTab("all");
+                setActiveChips([]);
+              }}
+              className="rounded-full bg-white/15 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-white/25"
+            >
+              Clear Filters
+            </button>
+          </div>
         ) : (
           <div className="space-y-6">
-            {streamGroups.map((group) => (
+            {filteredStreamGroups.map((group) => (
               <div key={`${group.addon_id}:${group.manifest_url}`} className="space-y-2">
                 <p className="text-[11px] font-semibold uppercase tracking-wider text-white/45">
-                  {group.addon_name}
+                  {group.addon_name} ({group.streams.length})
                 </p>
                 <div className="overflow-hidden rounded-2xl bg-white/[0.04] ring-1 ring-white/[0.08] divide-y divide-white/[0.06]">
-                  {[...group.streams]
-                    .sort((a, b) => (b.score?.score ?? 0) - (a.score?.score ?? 0))
-                    .map((stream, idx) => {
+                  {group.streams.map((stream, idx) => {
                       const info = classifyStream(stream);
                       const badges = stream.score?.badges ?? [];
                       return (

@@ -3,6 +3,7 @@
 //! This crate is UI-agnostic and contains zero Tauri or frontend dependencies.
 
 pub mod addon;
+pub mod aggregator;
 pub mod error;
 pub(crate) mod http;
 pub mod introdb;
@@ -15,10 +16,15 @@ pub use addon::{
     MetaLink, MetaPreview, MetaResponse, MetaTrailer, PosterShape, ProxyHeaders,
     StreamBehaviorHints, StreamItem, StreamResponse, SubtitleItem, SubtitleResponse, VideoItem,
 };
+pub use aggregator::{
+    AddonAggregator, AddonStreamGroup, AddonSubtitleGroup, AddonTarget, ScoredStreamItem,
+    SearchAddonGroup,
+};
 pub use error::{CoreError, CoreResult};
 pub use introdb::{parse_introdb_segments_json, IntroDbClient, SkipSegment, SkipSegmentKind};
 pub use stream_scorer::{score_stream, StreamScore};
 pub use trakt::{
     ScrobbleDeduplicator, TraktClient, TraktDeviceCode, TraktScrobbleAction, TraktScrobbleItem,
-    TraktTokenPollResult, TraktTokens,
+    TraktScrobbleOutcome, TraktScrobbleService, TraktSessionTokens, TraktTokenPollResult,
+    TraktTokens,
 };

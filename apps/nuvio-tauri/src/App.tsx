@@ -25,6 +25,8 @@ const DEFAULT_PLAYER_SETTINGS: PlayerSettings = {
   skip_intro_enabled: true,
   auto_skip_types: [],
   p2p_enabled: true,
+  hidden_home_catalogs: [],
+  custom_home_catalog_order: [],
 };
 
 interface DetailRoute {
@@ -140,16 +142,60 @@ export function App() {
 
   const handleResumeProgress = async (entry: WatchProgressEntry) => {
     try {
-      const groups = await invoke<{ streams: { url: string | null }[] }[]>("streams_fetch", {
-        mediaType: entry.content_type,
-        videoId: entry.video_id,
-      });
-      const firstHttpUrl = groups
+      const [groups, metaRes] = await Promise.all([
+        invoke<{ streams: { url: string | null; score?: { resolution?: string | null } }[] }[]>(
+          "streams_fetch",
+          {
+            mediaType: entry.content_type,
+            videoId: entry.video_id,
+          }
+        ),
+        entry.content_type.toLowerCase() === "series"
+          ? invoke<{
+              meta: {
+                videos: {
+                  id: string;
+                  title: string;
+                  season: number | null;
+                  episode: number | null;
+                  thumbnail: string | null;
+                }[];
+              };
+            }>("meta_fetch", { mediaType: entry.content_type, id: entry.content_id }).catch(
+              () => null
+            )
+          : Promise.resolve(null),
+      ]);
+      const matchedStream = groups
         .flatMap((g) => g.streams)
-        .map((s) => s.url?.trim() ?? "")
-        .find((u) => u.startsWith("http://") || u.startsWith("https://"));
+        .find((s) => {
+          const u = s.url?.trim() ?? "";
+          return u.startsWith("http://") || u.startsWith("https://");
+        });
+      const firstHttpUrl = matchedStream?.url?.trim();
 
       if (firstHttpUrl) {
+        const episodesQueue = metaRes?.meta.videos
+          ? [...metaRes.meta.videos]
+              .sort((a, b) => {
+                const sa = a.season ?? 0;
+                const sb = b.season ?? 0;
+                if (sa !== sb) {
+                  if (sa === 0) return 1;
+                  if (sb === 0) return -1;
+                  return sa - sb;
+                }
+                return (a.episode ?? 0) - (b.episode ?? 0);
+              })
+              .map((v) => ({
+                videoId: v.id,
+                title: v.title,
+                seasonNumber: v.season,
+                episodeNumber: v.episode,
+                backdrop: v.thumbnail,
+              }))
+          : undefined;
+
         setPlayerTarget({
           url: firstHttpUrl,
           title: entry.title,
@@ -169,6 +215,11 @@ export function App() {
           episodeNumber: entry.episode_number,
           episodeTitle: entry.episode_title,
           resumePositionMs: entry.position_ms,
+          episodesQueue,
+          preferredStreamHint: {
+            preferP2p: false,
+            resolution: matchedStream?.score?.resolution ?? null,
+          },
         });
         return;
       }
@@ -210,6 +261,7 @@ export function App() {
           target={playerTarget}
           settings={bootstrap?.settings ?? DEFAULT_PLAYER_SETTINGS}
           traktConnected={bootstrap?.trakt_connected ?? false}
+          onReplaceTarget={(next) => setPlayerTarget(next)}
           onClose={handleClosePlayer}
         />
       </Suspense>
@@ -289,9 +341,11 @@ export function App() {
             contentId={detailRoute.id}
             libraryItems={bootstrap.library_items}
             continueWatching={bootstrap.continue_watching}
+            watchedKeys={bootstrap.watched_keys ?? []}
             p2pEnabled={bootstrap.settings.p2p_enabled}
             onBack={() => setDetailRoute(null)}
             onLibraryChanged={() => void refreshBootstrap()}
+            onProgressChanged={() => void refreshBootstrap()}
             onPlayTarget={(target) => setPlayerTarget(target)}
           />
         ) : activeTab === "home" ? (
@@ -299,9 +353,11 @@ export function App() {
             addons={bootstrap.addons}
             continueWatching={bootstrap.continue_watching}
             libraryItems={bootstrap.library_items}
+            settings={bootstrap.settings}
             onOpenDetail={(mediaType, id) => setDetailRoute({ mediaType, id })}
             onResumeProgress={(entry) => void handleResumeProgress(entry)}
             onLibraryChanged={() => void refreshBootstrap()}
+            onProgressChanged={() => void refreshBootstrap()}
             onRetry={() => void refreshBootstrap(true)}
             onOpenAddons={() => {
               setDetailRoute(null);
@@ -322,7 +378,11 @@ export function App() {
           <AddonsView
             addons={bootstrap.addons}
             usesPrimaryAddons={bootstrap.active_profile.uses_primary_addons}
+            settings={bootstrap.settings}
             onAddonsChanged={() => void refreshBootstrap()}
+            onSettingsChanged={(next) =>
+              setBootstrap((prev) => (prev ? { ...prev, settings: next } : prev))
+            }
           />
         ) : (
           <Suspense
@@ -342,6 +402,7 @@ export function App() {
               onTraktChanged={() => void refreshBootstrap()}
               onSwitchProfile={(idx) => void handleProfileSwitch(idx)}
               onCreateProfile={handleCreateProfile}
+              onBackupImported={(next) => setBootstrap(next)}
               onLaunchTestPlayer={handleLaunchTestPlayer}
             />
           </Suspense>

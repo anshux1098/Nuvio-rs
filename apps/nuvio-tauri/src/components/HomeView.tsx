@@ -6,7 +6,9 @@ import type {
   LibraryItem,
   LibraryItemInput,
   LibraryToggleResult,
+  MarkWatchedInput,
   MetaPreview,
+  PlayerSettings,
   WatchProgressEntry,
 } from "../types/stremio";
 import { PosterCard } from "./PosterCard";
@@ -24,9 +26,11 @@ interface HomeViewProps {
   addons: AddonWithManifest[];
   continueWatching: WatchProgressEntry[];
   libraryItems: LibraryItem[];
+  settings: PlayerSettings;
   onOpenDetail: (mediaType: string, id: string) => void;
   onResumeProgress: (entry: WatchProgressEntry) => void;
   onLibraryChanged: () => void;
+  onProgressChanged: () => void;
   onRetry: () => void;
   onOpenAddons: () => void;
 }
@@ -101,21 +105,27 @@ export function HomeView({
   addons,
   continueWatching,
   libraryItems,
+  settings,
   onOpenDetail,
   onResumeProgress,
   onLibraryChanged,
+  onProgressChanged,
   onRetry,
   onOpenAddons,
 }: HomeViewProps) {
   const catalogDefs = useMemo<HomeCatalogDef[]>(() => {
+    const hiddenSet = new Set(settings.hidden_home_catalogs ?? []);
+    const customOrder = settings.custom_home_catalog_order ?? [];
     const defs: HomeCatalogDef[] = [];
     for (const entry of addons) {
       if (!entry.addon.enabled || !entry.manifest) continue;
       if (Array.isArray(entry.home_catalogs)) {
         for (const cat of entry.home_catalogs) {
           if (!cat.isHomeCatalog) continue;
+          const key = `${entry.manifest.id}:${cat.mediaType}:${cat.catalogId}`;
+          if (hiddenSet.has(key)) continue;
           defs.push({
-            key: `${entry.manifest.id}:${cat.mediaType}:${cat.catalogId}`,
+            key,
             addonName: entry.manifest.name,
             manifestUrl: entry.addon.manifest_url,
             mediaType: cat.mediaType,
@@ -127,8 +137,10 @@ export function HomeView({
         for (const cat of entry.manifest.catalogs) {
           const isHome = cat.extra.every((e) => !e.isRequired);
           if (!isHome) continue;
+          const key = `${entry.manifest.id}:${cat.type}:${cat.id}`;
+          if (hiddenSet.has(key)) continue;
           defs.push({
-            key: `${entry.manifest.id}:${cat.type}:${cat.id}`,
+            key,
             addonName: entry.manifest.name,
             manifestUrl: entry.addon.manifest_url,
             mediaType: cat.type,
@@ -138,8 +150,19 @@ export function HomeView({
         }
       }
     }
+    if (customOrder.length > 0) {
+      const rank = new Map(customOrder.map((k, idx) => [k, idx]));
+      defs.sort((a, b) => {
+        const ra = rank.get(a.key);
+        const rb = rank.get(b.key);
+        if (ra !== undefined && rb !== undefined) return ra - rb;
+        if (ra !== undefined) return -1;
+        if (rb !== undefined) return 1;
+        return 0;
+      });
+    }
     return defs;
-  }, [addons]);
+  }, [addons, settings.custom_home_catalog_order, settings.hidden_home_catalogs]);
 
   const hasStreamAddon = useMemo(
     () =>
@@ -433,12 +456,43 @@ export function HomeView({
         <ShelfRow title="Up Next" subtitle="Continue Watching">
           {continueWatching.map((entry) => {
             const imgSrc = entry.backdrop ?? entry.poster;
+            const handleMarkWatched = async (e: React.MouseEvent) => {
+              e.stopPropagation();
+              const payload: MarkWatchedInput = {
+                content_id: entry.content_id,
+                content_type: entry.content_type,
+                video_id: entry.video_id,
+                title: entry.title,
+                poster: entry.poster,
+                backdrop: entry.backdrop,
+                season_number: entry.season_number,
+                episode_number: entry.episode_number,
+                episode_title: entry.episode_title,
+                duration_ms: entry.duration_ms > 0 ? entry.duration_ms : null,
+              };
+              await invoke("watch_progress_mark_watched", { entry: payload });
+              onProgressChanged();
+            };
+
+            const handleRemove = async (e: React.MouseEvent) => {
+              e.stopPropagation();
+              await invoke("watch_progress_remove", { progressKey: entry.progress_key });
+              onProgressChanged();
+            };
+
             return (
-              <button
+              <div
                 key={entry.progress_key}
-                type="button"
+                role="button"
+                tabIndex={0}
                 onClick={() => onResumeProgress(entry)}
-                className="group flex w-[288px] shrink-0 flex-col text-left focus:outline-none"
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    onResumeProgress(entry);
+                  }
+                }}
+                className="group flex w-[288px] shrink-0 cursor-pointer flex-col text-left focus:outline-none"
               >
                 <div className="apple-card-hover relative aspect-video w-full overflow-hidden rounded-2xl bg-white/[0.06] ring-1 ring-white/[0.1] group-hover:ring-white/25 group-focus-visible:ring-2 group-focus-visible:ring-[#0A84FF]">
                   {imgSrc ? (
@@ -455,6 +509,38 @@ export function HomeView({
                     </div>
                   )}
                   <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-black/15 to-transparent" />
+
+                  {/* Hover Quick Actions */}
+                  <div className="absolute top-2.5 right-2.5 z-10 flex items-center gap-1 opacity-0 transition duration-200 group-hover:opacity-100 group-focus-within:opacity-100">
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onResumeProgress(entry);
+                      }}
+                      title="Resume"
+                      className="rounded-full bg-white/90 px-2.5 py-1 text-[10px] font-semibold text-[#08090C] shadow hover:bg-white"
+                    >
+                      ▶ Resume
+                    </button>
+                    <button
+                      type="button"
+                      onClick={(e) => void handleMarkWatched(e)}
+                      title="Mark Watched"
+                      className="rounded-full bg-black/70 px-2 py-1 text-[10px] font-medium text-white backdrop-blur-md hover:bg-emerald-500/80"
+                    >
+                      ✓
+                    </button>
+                    <button
+                      type="button"
+                      onClick={(e) => void handleRemove(e)}
+                      title="Remove from Continue Watching"
+                      className="rounded-full bg-black/70 px-2 py-1 text-[10px] font-medium text-white backdrop-blur-md hover:bg-red-500/80"
+                    >
+                      ×
+                    </button>
+                  </div>
+
                   <div className="absolute inset-x-3 bottom-3.5 flex items-end justify-between gap-2">
                     <div className="min-w-0">
                       <p className="truncate text-[13px] font-semibold text-white drop-shadow">
@@ -476,7 +562,7 @@ export function HomeView({
                     />
                   </div>
                 </div>
-              </button>
+              </div>
             );
           })}
         </ShelfRow>

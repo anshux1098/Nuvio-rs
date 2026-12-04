@@ -10,11 +10,15 @@ import type {
   PlayerSnapshot,
 } from "../types/player";
 import type {
+  AddonStreamGroup,
   AddonSubtitleGroup,
+  P2pStartResponse,
   PlayerLaunchTarget,
   PlayerSettings,
   SkipSegment,
   SkipSegmentKind,
+  StreamItem,
+  StreamPreferenceHint,
   SubtitleItem,
   SubtitleMode,
   TorrentStats,
@@ -26,6 +30,7 @@ import type {
 const SAMPLE_HLS_URL = "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8";
 const HUD_IDLE_HIDE_MS = 3500;
 const SKIP_AUTO_HIDE_MS = 10000;
+const NEXT_EPISODE_COUNTDOWN_SEC = 10;
 const PROGRESS_SAVE_INTERVAL_MS = 15000;
 const SPEED_PRESETS = [0.5, 0.75, 1, 1.25, 1.5, 2];
 const ASPECT_OPTIONS: { mode: AspectMode; label: string; desc: string }[] = [
@@ -74,8 +79,45 @@ const INITIAL_SNAPSHOT: PlayerSnapshot = {
   subtitle_tracks: [],
   active_audio_id: null,
   active_sub_id: null,
+  eof_reached: false,
   error: null,
 };
+
+function isHttpPlayableStream(stream: StreamItem): boolean {
+  const raw = stream.url?.trim().toLowerCase() ?? "";
+  return raw.startsWith("http://") || raw.startsWith("https://");
+}
+
+function isP2pPlayableStream(stream: StreamItem): boolean {
+  const raw = stream.url?.trim().toLowerCase() ?? "";
+  return (
+    raw.startsWith("magnet:") ||
+    raw.startsWith("torrent://") ||
+    Boolean(stream.infoHash && stream.infoHash.trim() !== "")
+  );
+}
+
+function pickBestNextEpisodeStream(
+  groups: AddonStreamGroup[],
+  hint: StreamPreferenceHint | null | undefined,
+  p2pEnabled: boolean
+): StreamItem | null {
+  const candidates = groups
+    .flatMap((g) => g.streams)
+    .filter((s) => isHttpPlayableStream(s) || (p2pEnabled && isP2pPlayableStream(s)));
+  if (candidates.length === 0) return null;
+
+  const rank = (s: StreamItem) => {
+    const isP2p = isP2pPlayableStream(s) && !isHttpPlayableStream(s);
+    const matchesKind = hint ? (isP2p === hint.preferP2p ? 10_000 : 0) : 0;
+    const matchesRes =
+      hint?.resolution && s.score?.resolution === hint.resolution ? 2_500 : 0;
+    return matchesKind + matchesRes + (s.score?.score ?? 0);
+  };
+
+  candidates.sort((a, b) => rank(b) - rank(a));
+  return candidates[0] ?? null;
+}
 
 function computeProgressPercent(snap: PlayerSnapshot): number {
   if (snap.duration_sec <= 0 || !Number.isFinite(snap.position_sec)) return 0;
@@ -140,6 +182,7 @@ interface PlayerOverlayProps {
   target: PlayerLaunchTarget;
   settings: PlayerSettings;
   traktConnected: boolean;
+  onReplaceTarget?: (next: PlayerLaunchTarget) => void;
   onClose: () => void;
 }
 
@@ -147,6 +190,7 @@ export function PlayerOverlay({
   target,
   settings,
   traktConnected,
+  onReplaceTarget,
   onClose,
 }: PlayerOverlayProps) {
   const [streamUrl, setStreamUrl] = useState<string>(target.url || SAMPLE_HLS_URL);
@@ -163,6 +207,9 @@ export function PlayerOverlay({
   const [dismissedSkipKeys, setDismissedSkipKeys] = useState<Record<string, boolean>>({});
   const [skipAutoHidden, setSkipAutoHidden] = useState<boolean>(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const [nextEpCountdown, setNextEpCountdown] = useState<number | null>(null);
+  const [nextEpStarting, setNextEpStarting] = useState<boolean>(false);
+  const [cancelledNextEpVideoId, setCancelledNextEpVideoId] = useState<string | null>(null);
 
   const idleTimerRef = useRef<number | null>(null);
   const toastTimerRef = useRef<number | null>(null);
@@ -177,6 +224,7 @@ export function PlayerOverlay({
   const closedExplicitlyRef = useRef<boolean>(false);
   const mountedRef = useRef<boolean>(false);
   const unmountCleanupTimerRef = useRef<number | null>(null);
+  const autoPlayTriggeredForRef = useRef<string | null>(null);
   const activePopoverRef = useRef<ActivePopover>(null);
 
   const hasDuration = snapshot.duration_sec > 0;
@@ -194,6 +242,17 @@ export function PlayerOverlay({
   const targetBackdrop = target.backdrop ?? null;
   const targetP2pSessionId = target.p2pSessionId ?? null;
   const targetResumeMs = target.resumePositionMs;
+  const targetEpisodesQueue = target.episodesQueue;
+  const targetPreferredHint = target.preferredStreamHint ?? null;
+
+  useEffect(() => {
+    setStreamUrl(targetUrl || SAMPLE_HLS_URL);
+    setNextEpCountdown(null);
+    setNextEpStarting(false);
+    setCancelledNextEpVideoId(null);
+    setDismissedSkipKeys({});
+    autoPlayTriggeredForRef.current = null;
+  }, [targetUrl, targetVideoId]);
 
   useEffect(() => {
     activePopoverRef.current = activePopover;
@@ -784,6 +843,146 @@ export function PlayerOverlay({
     [resetIdleTimer]
   );
 
+  const episodesQueue = targetEpisodesQueue ?? [];
+  const currentEpisodeIndex = episodesQueue.findIndex(
+    (ep) =>
+      ep.videoId === targetVideoId ||
+      (targetSeason != null &&
+        targetEpisode != null &&
+        ep.seasonNumber === targetSeason &&
+        ep.episodeNumber === targetEpisode)
+  );
+  const nextEpisode =
+    currentEpisodeIndex >= 0 && currentEpisodeIndex + 1 < episodesQueue.length
+      ? episodesQueue[currentEpisodeIndex + 1]
+      : null;
+
+  const inOutroSegment = skipSegments.some(
+    (seg) => seg.kind === "outro" && snapshot.position_sec >= seg.start_sec
+  );
+  const progressPctForNext = computeProgressPercent(snapshot);
+  const shouldPromptNextEpisode =
+    Boolean(onReplaceTarget) &&
+    nextEpisode !== null &&
+    hasDuration &&
+    cancelledNextEpVideoId !== targetVideoId &&
+    (snapshot.eof_reached || progressPctForNext >= 93 || inOutroSegment);
+
+  const handlePlayNextEpisode = useCallback(async () => {
+    if (!nextEpisode || !onReplaceTarget) return;
+    if (autoPlayTriggeredForRef.current === targetVideoId) return;
+    autoPlayTriggeredForRef.current = targetVideoId;
+    setNextEpStarting(true);
+
+    try {
+      await persistProgress(snapshotRef.current, true);
+      await sendTraktScrobble("stop", snapshotRef.current);
+
+      const groups = await invoke<AddonStreamGroup[]>("streams_fetch", {
+        mediaType: targetContentType,
+        videoId: nextEpisode.videoId,
+      });
+      const chosen = pickBestNextEpisodeStream(
+        groups,
+        targetPreferredHint,
+        settings.p2p_enabled
+      );
+      if (!chosen) {
+        autoPlayTriggeredForRef.current = null;
+        setNextEpStarting(false);
+        setCancelledNextEpVideoId(targetVideoId);
+        showToast("No playable streams found for next episode");
+        return;
+      }
+
+      let nextUrl = "";
+      let nextP2pSessionId: string | null = null;
+      const isHttp = isHttpPlayableStream(chosen);
+      if (isHttp) {
+        nextUrl = chosen.url!.trim();
+      } else {
+        const magnetUri =
+          chosen.url && chosen.url.toLowerCase().startsWith("magnet:")
+            ? chosen.url
+            : null;
+        const p2p = await invoke<P2pStartResponse>("engine_start_p2p", {
+          infoHash: chosen.infoHash,
+          fileIdx: chosen.fileIdx,
+          magnetUri,
+          sources: chosen.sources ?? [],
+          fileMustInclude:
+            chosen.fileMustInclude ?? chosen.behaviorHints?.filename ?? null,
+        });
+        nextUrl = p2p.stream_url;
+        nextP2pSessionId = p2p.session_id;
+      }
+
+      if (targetP2pSessionId) {
+        await invoke("engine_stop_session", { sessionId: targetP2pSessionId }).catch(
+          () => {}
+        );
+      }
+
+      onReplaceTarget({
+        ...target,
+        url: nextUrl,
+        subtitle: `S${nextEpisode.seasonNumber ?? 0}E${nextEpisode.episodeNumber ?? 0} · ${nextEpisode.title}`,
+        videoId: nextEpisode.videoId,
+        p2pSessionId: nextP2pSessionId,
+        backdrop: nextEpisode.backdrop ?? target.backdrop ?? null,
+        seasonNumber: nextEpisode.seasonNumber,
+        episodeNumber: nextEpisode.episodeNumber,
+        episodeTitle: nextEpisode.title,
+        resumePositionMs: 0,
+        episodesQueue: targetEpisodesQueue,
+        preferredStreamHint: {
+          preferP2p: !isHttp,
+          resolution: chosen.score?.resolution ?? targetPreferredHint?.resolution ?? null,
+        },
+      });
+    } catch (err) {
+      autoPlayTriggeredForRef.current = null;
+      setNextEpStarting(false);
+      setCancelledNextEpVideoId(targetVideoId);
+      showToast(typeof err === "string" ? err : "Failed to load next episode");
+    }
+  }, [
+    nextEpisode,
+    onReplaceTarget,
+    persistProgress,
+    sendTraktScrobble,
+    settings.p2p_enabled,
+    showToast,
+    target,
+    targetContentType,
+    targetEpisodesQueue,
+    targetP2pSessionId,
+    targetPreferredHint,
+    targetVideoId,
+  ]);
+
+  useEffect(() => {
+    if (!shouldPromptNextEpisode) {
+      if (!nextEpStarting) {
+        setNextEpCountdown(null);
+      }
+      return;
+    }
+    setNextEpCountdown((prev) => (prev === null ? NEXT_EPISODE_COUNTDOWN_SEC : prev));
+  }, [nextEpStarting, shouldPromptNextEpisode]);
+
+  useEffect(() => {
+    if (nextEpCountdown === null || nextEpStarting || !shouldPromptNextEpisode) return;
+    if (nextEpCountdown <= 0) {
+      void handlePlayNextEpisode();
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setNextEpCountdown((prev) => (prev !== null ? Math.max(0, prev - 1) : null));
+    }, 1000);
+    return () => window.clearTimeout(timer);
+  }, [handlePlayNextEpisode, nextEpCountdown, nextEpStarting, shouldPromptNextEpisode]);
+
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       const el = event.target as HTMLElement | null;
@@ -800,6 +999,13 @@ export function PlayerOverlay({
         } else {
           void handleClose();
         }
+      } else if (
+        (event.key === "n" || event.key === "N") &&
+        shouldPromptNextEpisode &&
+        !nextEpStarting
+      ) {
+        event.preventDefault();
+        void handlePlayNextEpisode();
       } else if (event.code === "Enter" && activeSkipSegment && !skipAutoHidden) {
         event.preventDefault();
         handleSkipSegment();
@@ -846,11 +1052,14 @@ export function PlayerOverlay({
     activeSkipSegment,
     handleAdjustSubtitleDelay,
     handleClose,
+    handlePlayNextEpisode,
     handleSkipSegment,
     handleToggleFullscreen,
     handleTogglePause,
+    nextEpStarting,
     resetIdleTimer,
     sendCommand,
+    shouldPromptNextEpisode,
     skipAutoHidden,
     togglePopover,
   ]);
@@ -994,7 +1203,13 @@ export function PlayerOverlay({
       {activeSkipSegment && !skipAutoHidden && (
         <div
           className={`fixed right-8 z-30 transition-all duration-200 ${
-            hudVisible ? "bottom-32" : "bottom-8"
+            shouldPromptNextEpisode
+              ? hudVisible
+                ? "bottom-64"
+                : "bottom-40"
+              : hudVisible
+                ? "bottom-32"
+                : "bottom-8"
           }`}
         >
           <button
@@ -1005,6 +1220,45 @@ export function PlayerOverlay({
           >
             {skipLabel(activeSkipSegment.kind)} →
           </button>
+        </div>
+      )}
+
+      {/* Auto-Play Next Episode Countdown Pill */}
+      {shouldPromptNextEpisode && nextEpisode && (
+        <div
+          className={`apple-glass fixed right-8 z-30 w-80 max-w-[90vw] rounded-2xl p-4 shadow-2xl transition-all duration-200 ${
+            hudVisible ? "bottom-32" : "bottom-8"
+          }`}
+        >
+          <p className="text-[10px] font-semibold uppercase tracking-wider text-white/55">
+            {nextEpStarting
+              ? "Starting Next Episode..."
+              : `Next Episode in ${nextEpCountdown ?? NEXT_EPISODE_COUNTDOWN_SEC}s`}
+          </p>
+          <p className="mt-1 truncate text-sm font-semibold text-white">
+            S{nextEpisode.seasonNumber ?? 0}E{nextEpisode.episodeNumber ?? 0} · {nextEpisode.title}
+          </p>
+          <div className="mt-3 flex items-center gap-2">
+            <button
+              type="button"
+              disabled={nextEpStarting}
+              onClick={() => void handlePlayNextEpisode()}
+              className="apple-pill-cta flex-1 rounded-full px-4 py-1.5 text-xs font-semibold disabled:opacity-50"
+            >
+              {nextEpStarting ? "Loading..." : "Play Now (N)"}
+            </button>
+            <button
+              type="button"
+              disabled={nextEpStarting}
+              onClick={() => {
+                setCancelledNextEpVideoId(targetVideoId);
+                setNextEpCountdown(null);
+              }}
+              className="rounded-full bg-white/[0.1] px-3.5 py-1.5 text-xs font-medium text-white/80 transition hover:bg-white/[0.2] hover:text-white disabled:opacity-50"
+            >
+              Cancel
+            </button>
+          </div>
         </div>
       )}
 

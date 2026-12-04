@@ -1,0 +1,521 @@
+//! Multi-addon orchestration for catalog search, meta resolution, stream scoring, and subtitles.
+
+use std::cmp::Reverse;
+
+use serde::{Deserialize, Serialize};
+use tokio::task::JoinSet;
+
+use crate::addon::{
+    AddonClient, Manifest, MetaPreview, MetaResponse, StreamItem, SubtitleItem,
+};
+use crate::error::{CoreError, CoreResult};
+use crate::stream_scorer::{score_stream, StreamScore};
+
+/// Enabled addon target paired with its parsed manifest and user priority order.
+#[derive(Debug, Clone)]
+pub struct AddonTarget {
+    pub manifest_url: String,
+    pub manifest: Manifest,
+    pub sort_order: i32,
+}
+
+/// Catalog search results grouped by addon catalog.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SearchAddonGroup {
+    pub addon_id: String,
+    pub addon_name: String,
+    pub manifest_url: String,
+    pub catalog_id: String,
+    pub catalog_name: String,
+    pub media_type: String,
+    pub metas: Vec<MetaPreview>,
+}
+
+/// Stream entry enriched with quality score and normalized badges.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScoredStreamItem {
+    #[serde(flatten)]
+    pub stream: StreamItem,
+    pub score: StreamScore,
+}
+
+/// Streams returned from a single addon, ordered highest-score first.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AddonStreamGroup {
+    pub addon_id: String,
+    pub addon_name: String,
+    pub manifest_url: String,
+    pub streams: Vec<ScoredStreamItem>,
+}
+
+/// Subtitles returned from a single addon.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AddonSubtitleGroup {
+    pub addon_id: String,
+    pub addon_name: String,
+    pub manifest_url: String,
+    pub subtitles: Vec<SubtitleItem>,
+}
+
+/// Stateless fan-out orchestrator across installed Stremio addons.
+#[derive(Debug, Clone)]
+pub struct AddonAggregator {
+    client: AddonClient,
+}
+
+impl Default for AddonAggregator {
+    fn default() -> Self {
+        Self::new(AddonClient::new())
+    }
+}
+
+impl AddonAggregator {
+    pub fn new(client: AddonClient) -> Self {
+        Self { client }
+    }
+
+    pub fn client(&self) -> &AddonClient {
+        &self.client
+    }
+
+    /// Queries all search-capable addon catalogs concurrently, isolating per-addon errors.
+    pub async fn search(&self, targets: &[AddonTarget], query: &str) -> Vec<SearchAddonGroup> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Vec::new();
+        }
+
+        let mut join_set = JoinSet::new();
+        let mut seq = 0usize;
+        for target in targets {
+            for cat in target
+                .manifest
+                .catalogs
+                .iter()
+                .filter(|c| c.is_search_catalog())
+            {
+                let client = self.client.clone();
+                let manifest_url = target.manifest_url.clone();
+                let addon_id = target.manifest.id.clone();
+                let addon_name = target.manifest.name.clone();
+                let sort_order = target.sort_order;
+                let catalog_id = cat.id.clone();
+                let catalog_name = cat.display_name().to_string();
+                let media_type = cat.media_type.clone();
+                let q = trimmed.to_string();
+                let current_seq = seq;
+                seq += 1;
+
+                join_set.spawn(async move {
+                    let res = client
+                        .fetch_catalog(
+                            &manifest_url,
+                            &media_type,
+                            &catalog_id,
+                            Some(&q),
+                            None,
+                            None,
+                            false,
+                            false,
+                        )
+                        .await;
+                    (
+                        sort_order,
+                        current_seq,
+                        addon_id,
+                        addon_name,
+                        manifest_url,
+                        catalog_id,
+                        catalog_name,
+                        media_type,
+                        res,
+                    )
+                });
+            }
+        }
+
+        let mut results = Vec::new();
+        while let Some(joined) = join_set.join_next().await {
+            if let Ok((
+                sort_order,
+                idx,
+                addon_id,
+                addon_name,
+                manifest_url,
+                catalog_id,
+                catalog_name,
+                media_type,
+                Ok(cat_res),
+            )) = joined
+            {
+                if !cat_res.metas.is_empty() {
+                    results.push((
+                        sort_order,
+                        idx,
+                        SearchAddonGroup {
+                            addon_id,
+                            addon_name,
+                            manifest_url,
+                            catalog_id,
+                            catalog_name,
+                            media_type,
+                            metas: cat_res.metas,
+                        },
+                    ));
+                }
+            }
+        }
+
+        results.sort_by_key(|(order, idx, _)| (*order, *idx));
+        results.into_iter().map(|(_, _, group)| group).collect()
+    }
+
+    /// Resolves metadata sequentially in priority order, falling through failed addons.
+    pub async fn fetch_meta(
+        &self,
+        targets: &[AddonTarget],
+        media_type: &str,
+        id: &str,
+    ) -> CoreResult<MetaResponse> {
+        let mut ordered: Vec<(usize, &AddonTarget)> = targets.iter().enumerate().collect();
+        ordered.sort_by_key(|(idx, t)| (t.sort_order, *idx));
+
+        let mut last_error: Option<String> = None;
+        for (_, target) in ordered {
+            if !target.manifest.supports_resource("meta", media_type, id) {
+                continue;
+            }
+            match self
+                .client
+                .fetch_meta(&target.manifest_url, media_type, id, false)
+                .await
+            {
+                Ok(meta) => return Ok(meta),
+                Err(err) => {
+                    last_error = Some(format!("{}: {err}", target.manifest.name));
+                }
+            }
+        }
+
+        Err(CoreError::Protocol(last_error.unwrap_or_else(|| {
+            format!("No enabled meta addon supports '{media_type}:{id}'")
+        })))
+    }
+
+    /// Fetches and scores streams concurrently across matching addons, isolating failing addons.
+    pub async fn fetch_streams(
+        &self,
+        targets: &[AddonTarget],
+        media_type: &str,
+        video_id: &str,
+    ) -> Vec<AddonStreamGroup> {
+        let mut join_set = JoinSet::new();
+        for (idx, target) in targets.iter().enumerate() {
+            if !target
+                .manifest
+                .supports_resource("stream", media_type, video_id)
+            {
+                continue;
+            }
+            let client = self.client.clone();
+            let mt = media_type.to_string();
+            let vid = video_id.to_string();
+            let addon_id = target.manifest.id.clone();
+            let addon_name = target.manifest.name.clone();
+            let manifest_url = target.manifest_url.clone();
+            let sort_order = target.sort_order;
+
+            join_set.spawn(async move {
+                let res = client.fetch_streams(&manifest_url, &mt, &vid, false).await;
+                (sort_order, idx, addon_id, addon_name, manifest_url, res)
+            });
+        }
+
+        let mut groups = Vec::new();
+        while let Some(joined) = join_set.join_next().await {
+            if let Ok((order, idx, addon_id, addon_name, manifest_url, Ok(stream_res))) = joined {
+                if !stream_res.streams.is_empty() {
+                    let mut scored: Vec<ScoredStreamItem> = stream_res
+                        .streams
+                        .into_iter()
+                        .map(|stream| {
+                            let score = score_stream(&stream);
+                            ScoredStreamItem { stream, score }
+                        })
+                        .collect();
+                    scored.sort_by_key(|s| Reverse(s.score.score));
+
+                    groups.push((
+                        order,
+                        idx,
+                        AddonStreamGroup {
+                            addon_id,
+                            addon_name,
+                            manifest_url,
+                            streams: scored,
+                        },
+                    ));
+                }
+            }
+        }
+
+        groups.sort_by_key(|(order, idx, _)| (*order, *idx));
+        groups.into_iter().map(|(_, _, group)| group).collect()
+    }
+
+    /// Fetches subtitles concurrently across matching addons, isolating failing addons.
+    pub async fn fetch_subtitles(
+        &self,
+        targets: &[AddonTarget],
+        media_type: &str,
+        video_id: &str,
+        video_hash: Option<&str>,
+        video_size: Option<u64>,
+        filename: Option<&str>,
+    ) -> Vec<AddonSubtitleGroup> {
+        let mut join_set = JoinSet::new();
+        for (idx, target) in targets.iter().enumerate() {
+            if !target
+                .manifest
+                .supports_resource("subtitles", media_type, video_id)
+            {
+                continue;
+            }
+            let client = self.client.clone();
+            let mt = media_type.to_string();
+            let vid = video_id.to_string();
+            let vh = video_hash.map(ToOwned::to_owned);
+            let fn_owned = filename.map(ToOwned::to_owned);
+            let addon_id = target.manifest.id.clone();
+            let addon_name = target.manifest.name.clone();
+            let manifest_url = target.manifest_url.clone();
+            let sort_order = target.sort_order;
+
+            join_set.spawn(async move {
+                let res = client
+                    .fetch_subtitles(
+                        &manifest_url,
+                        &mt,
+                        &vid,
+                        vh.as_deref(),
+                        video_size,
+                        fn_owned.as_deref(),
+                        Some(&addon_id),
+                        false,
+                    )
+                    .await;
+                (sort_order, idx, addon_id, addon_name, manifest_url, res)
+            });
+        }
+
+        let mut groups = Vec::new();
+        while let Some(joined) = join_set.join_next().await {
+            if let Ok((order, idx, addon_id, addon_name, manifest_url, Ok(sub_res))) = joined {
+                if !sub_res.subtitles.is_empty() {
+                    groups.push((
+                        order,
+                        idx,
+                        AddonSubtitleGroup {
+                            addon_id,
+                            addon_name,
+                            manifest_url,
+                            subtitles: sub_res.subtitles,
+                        },
+                    ));
+                }
+            }
+        }
+
+        groups.sort_by_key(|(order, idx, _)| (*order, *idx));
+        groups.into_iter().map(|(_, _, group)| group).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::SocketAddr;
+
+    use axum::http::StatusCode;
+    use axum::routing::get;
+    use axum::{Json, Router};
+    use serde_json::json;
+    use tokio::net::TcpListener;
+
+    use super::{AddonAggregator, AddonTarget};
+    use crate::addon::{AddonClient, Manifest};
+
+    async fn spawn_router(app: Router) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr: SocketAddr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{addr}")
+    }
+
+    fn test_manifest(id: &str, name: &str, base_url: &str, extra_json: serde_json::Value) -> Manifest {
+        let manifest_url = format!("{base_url}/manifest.json");
+        Manifest::from_json_value(&extra_json, Some(&manifest_url))
+            .unwrap_or_else(|e| panic!("manifest {id} ({name}) failed: {e}"))
+    }
+
+    #[tokio::test]
+    async fn fan_out_isolates_failing_addons_and_respects_sort_order() {
+        let healthy_low_priority = spawn_router(
+            Router::new()
+                .route(
+                    "/stream/movie/tt0133093.json",
+                    get(|| async {
+                        Json(json!({
+                            "streams": [
+                                {
+                                    "name": "720p Stream",
+                                    "title": "Movie.720p.x264",
+                                    "url": "https://cdn.example/720.mp4"
+                                },
+                                {
+                                    "name": "4K DV",
+                                    "title": "Movie.2160p.DV.Atmos.Remux",
+                                    "url": "https://cdn.example/4k.mkv"
+                                }
+                            ]
+                        }))
+                    }),
+                )
+                .route(
+                    "/catalog/movie/search_cat/search=matrix.json",
+                    get(|| async {
+                        Json(json!({
+                            "metas": [
+                                { "id": "tt0133093", "type": "movie", "name": "The Matrix" }
+                            ]
+                        }))
+                    }),
+                )
+                .route(
+                    "/subtitles/movie/tt0133093.json",
+                    get(|| async {
+                        Json(json!({
+                            "subtitles": [
+                                { "id": "sub1", "url": "https://subs.example/en.srt", "lang": "eng", "label": "English" }
+                            ]
+                        }))
+                    }),
+                ),
+        )
+        .await;
+
+        let failing_addon = spawn_router(
+            Router::new()
+                .route(
+                    "/stream/movie/tt0133093.json",
+                    get(|| async { StatusCode::INTERNAL_SERVER_ERROR }),
+                )
+                .route(
+                    "/catalog/movie/broken_search/search=matrix.json",
+                    get(|| async { StatusCode::BAD_GATEWAY }),
+                )
+                .route(
+                    "/subtitles/movie/tt0133093.json",
+                    get(|| async { StatusCode::INTERNAL_SERVER_ERROR }),
+                ),
+        )
+        .await;
+
+        let healthy_high_priority = spawn_router(
+            Router::new().route(
+                "/stream/movie/tt0133093.json",
+                get(|| async {
+                    Json(json!({
+                        "streams": [
+                            { "name": "Backup 1080p", "title": "1080p WEB", "url": "https://backup.example/1080.mp4" }
+                        ]
+                    }))
+                }),
+            ),
+        )
+        .await;
+
+        let targets = vec![
+            AddonTarget {
+                manifest_url: format!("{failing_addon}/manifest.json"),
+                sort_order: 0,
+                manifest: test_manifest(
+                    "broken.addon",
+                    "Broken Addon",
+                    &failing_addon,
+                    json!({
+                        "id": "broken.addon",
+                        "version": "1.0.0",
+                        "name": "Broken Addon",
+                        "resources": ["catalog", "stream", "subtitles"],
+                        "types": ["movie"],
+                        "idPrefixes": ["tt"],
+                        "catalogs": [
+                            { "type": "movie", "id": "broken_search", "name": "Search", "extra": [{ "name": "search", "isRequired": true }] }
+                        ]
+                    }),
+                ),
+            },
+            AddonTarget {
+                manifest_url: format!("{healthy_low_priority}/manifest.json"),
+                sort_order: 2,
+                manifest: test_manifest(
+                    "healthy.low",
+                    "Healthy Low",
+                    &healthy_low_priority,
+                    json!({
+                        "id": "healthy.low",
+                        "version": "1.0.0",
+                        "name": "Healthy Low",
+                        "resources": ["catalog", "stream", "subtitles"],
+                        "types": ["movie"],
+                        "idPrefixes": ["tt"],
+                        "catalogs": [
+                            { "type": "movie", "id": "search_cat", "name": "Movies", "extra": [{ "name": "search", "isRequired": true }] }
+                        ]
+                    }),
+                ),
+            },
+            AddonTarget {
+                manifest_url: format!("{healthy_high_priority}/manifest.json"),
+                sort_order: 1,
+                manifest: test_manifest(
+                    "healthy.high",
+                    "Healthy High",
+                    &healthy_high_priority,
+                    json!({
+                        "id": "healthy.high",
+                        "version": "1.0.0",
+                        "name": "Healthy High",
+                        "resources": ["stream"],
+                        "types": ["movie"],
+                        "idPrefixes": ["tt"],
+                        "catalogs": []
+                    }),
+                ),
+            },
+        ];
+
+        let agg = AddonAggregator::new(AddonClient::new());
+
+        let stream_groups = agg.fetch_streams(&targets, "movie", "tt0133093").await;
+        assert_eq!(stream_groups.len(), 2);
+        // Priority order sort_order=1 comes before sort_order=2, failing addon isolated
+        assert_eq!(stream_groups[0].addon_id, "healthy.high");
+        assert_eq!(stream_groups[1].addon_id, "healthy.low");
+        // Highest-scored stream in healthy.low (4K DV) sorted first
+        assert_eq!(stream_groups[1].streams[0].stream.name.as_deref(), Some("4K DV"));
+
+        let search_groups = agg.search(&targets, "matrix").await;
+        assert_eq!(search_groups.len(), 1);
+        assert_eq!(search_groups[0].addon_id, "healthy.low");
+        assert_eq!(search_groups[0].metas[0].name, "The Matrix");
+
+        let sub_groups = agg
+            .fetch_subtitles(&targets, "movie", "tt0133093", None, None, None)
+            .await;
+        assert_eq!(sub_groups.len(), 1);
+        assert_eq!(sub_groups[0].subtitles[0].lang, "eng");
+    }
+}

@@ -232,7 +232,7 @@ fn unprotect_trakt_account(account: &TraktAccountState) -> StorageResult<(TraktA
     ))
 }
 
-/// Typed per-profile playback, subtitle, auto-skip, and P2P settings.
+/// Typed per-profile playback, subtitle, auto-skip, catalog visibility, and P2P settings.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PlayerSettings {
@@ -243,6 +243,8 @@ pub struct PlayerSettings {
     pub skip_intro_enabled: bool,
     pub auto_skip_types: Vec<String>,
     pub p2p_enabled: bool,
+    pub hidden_home_catalogs: Vec<String>,
+    pub custom_home_catalog_order: Vec<String>,
 }
 
 impl Default for PlayerSettings {
@@ -255,6 +257,8 @@ impl Default for PlayerSettings {
             skip_intro_enabled: true,
             auto_skip_types: Vec::new(),
             p2p_enabled: true,
+            hidden_home_catalogs: Vec::new(),
+            custom_home_catalog_order: Vec::new(),
         }
     }
 }

@@ -3,6 +3,7 @@
 //! All database operations run off caller threads via Tokio `spawn_blocking`.
 
 pub mod addons;
+pub mod backup;
 pub mod db;
 pub mod error;
 pub mod image_cache;
@@ -15,6 +16,9 @@ pub mod watch_progress;
 mod tests;
 
 pub use addons::{AddonRepository, InstalledAddon, InstalledAddonInput};
+pub use backup::{
+    export_backup, import_backup, BackupProfileEntry, NuvioBackupPayload, NUVIO_BACKUP_VERSION,
+};
 pub use db::{StorageDatabase, CURRENT_SCHEMA_VERSION};
 pub use error::{StorageError, StorageResult};
 pub use image_cache::{CachedImageEntry, ImageCacheEntryInput, ImageCacheRepository};
@@ -28,7 +32,7 @@ pub use settings::{
     TrackPreferencePayload, TraktAccountState,
 };
 pub use watch_progress::{
-    build_progress_key, compute_completion, should_store_progress, UpsertWatchProgress,
-    WatchProgressEntry, WatchProgressRepository, COMPLETION_PERCENT_THRESHOLD,
+    build_progress_key, compute_completion, should_store_progress, MarkWatchedInput,
+    UpsertWatchProgress, WatchProgressEntry, WatchProgressRepository, COMPLETION_PERCENT_THRESHOLD,
     MIN_STORED_POSITION_MS, PLACEHOLDER_MAX_DURATION_MS,
 };

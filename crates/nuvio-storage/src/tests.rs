@@ -386,6 +386,8 @@ async fn typed_player_settings_track_pref_and_trakt_roundtrip_in_memory() {
         skip_intro_enabled: true,
         auto_skip_types: vec!["intro".into(), "recap".into()],
         p2p_enabled: false,
+        hidden_home_catalogs: vec!["com.linvo.cinemeta:movie:year".into()],
+        custom_home_catalog_order: vec!["com.linvo.cinemeta:movie:top".into()],
     };
     repo.save_typed_player_settings(1, &typed_settings)
         .await
@@ -622,4 +624,274 @@ async fn watch_progress_backdrop_persists_and_migrates_v1_schema() {
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn watch_progress_remove_and_mark_watched() {
+    let db = StorageDatabase::open_in_memory().await.expect("open memory db");
+    let wp = WatchProgressRepository::new(db);
+
+    wp.upsert_progress(
+        1,
+        UpsertWatchProgress {
+            content_id: "tt0944947".into(),
+            content_type: "series".into(),
+            video_id: "tt0944947:1:1".into(),
+            title: "Game of Thrones".into(),
+            poster: None,
+            backdrop: None,
+            season_number: Some(1),
+            episode_number: Some(1),
+            episode_title: Some("Winter Is Coming".into()),
+            position_ms: 600_000,
+            duration_ms: 3_600_000,
+            is_ended: false,
+            last_updated_epoch_ms: Some(100),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(wp.list_continue_watching(1).await.unwrap().len(), 1);
+
+    let marked = wp
+        .mark_watched(
+            1,
+            crate::MarkWatchedInput {
+                content_id: "tt0944947".into(),
+                content_type: "series".into(),
+                video_id: "tt0944947:1:1".into(),
+                title: "Game of Thrones".into(),
+                poster: None,
+                backdrop: None,
+                season_number: Some(1),
+                episode_number: Some(1),
+                episode_title: Some("Winter Is Coming".into()),
+                duration_ms: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(marked.is_completed);
+    assert_eq!(marked.progress_percent, 100.0);
+    assert_eq!(marked.duration_ms, 3_600_000);
+    assert!(wp.list_continue_watching(1).await.unwrap().is_empty());
+    assert_eq!(
+        wp.list_watched_keys(1).await.unwrap(),
+        vec!["tt0944947_s1e1".to_string()]
+    );
+
+    let fresh_marked = wp
+        .mark_watched(
+            1,
+            crate::MarkWatchedInput {
+                content_id: "tt0944947".into(),
+                content_type: "series".into(),
+                video_id: "tt0944947:1:2".into(),
+                title: "Game of Thrones".into(),
+                poster: None,
+                backdrop: None,
+                season_number: Some(1),
+                episode_number: Some(2),
+                episode_title: Some("The Kingsroad".into()),
+                duration_ms: Some(3_300_000),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(fresh_marked.is_completed);
+    assert_eq!(fresh_marked.progress_key, "tt0944947_s1e2");
+
+    assert!(wp.remove_progress(1, "tt0944947_s1e2").await.unwrap());
+    assert!(!wp.remove_progress(1, "tt0944947_s1e2").await.unwrap());
+    assert_eq!(
+        wp.list_watched_keys(1).await.unwrap(),
+        vec!["tt0944947_s1e1".to_string()]
+    );
+}
+
+#[tokio::test]
+async fn addon_reorder_persists_sort_order() {
+    let db = StorageDatabase::open_in_memory().await.expect("open memory db");
+    let addons = AddonRepository::new(db);
+
+    addons
+        .upsert_addon(
+            1,
+            InstalledAddonInput {
+                manifest_url: "https://addon-a.example/manifest.json".into(),
+                enabled: true,
+                sort_order: 0,
+            },
+        )
+        .await
+        .unwrap();
+    addons
+        .upsert_addon(
+            1,
+            InstalledAddonInput {
+                manifest_url: "https://addon-b.example/manifest.json".into(),
+                enabled: true,
+                sort_order: 1,
+            },
+        )
+        .await
+        .unwrap();
+    addons
+        .upsert_addon(
+            1,
+            InstalledAddonInput {
+                manifest_url: "https://addon-c.example/manifest.json".into(),
+                enabled: true,
+                sort_order: 2,
+            },
+        )
+        .await
+        .unwrap();
+
+    addons
+        .reorder_addons(
+            1,
+            &[
+                "https://addon-c.example/manifest.json".into(),
+                "https://addon-a.example/manifest.json".into(),
+                "https://addon-b.example/manifest.json".into(),
+            ],
+        )
+        .await
+        .unwrap();
+
+    let ordered = addons.list_addons(1).await.unwrap();
+    let urls: Vec<&str> = ordered.iter().map(|a| a.manifest_url.as_str()).collect();
+    assert_eq!(
+        urls,
+        vec![
+            "https://addon-c.example/manifest.json",
+            "https://addon-a.example/manifest.json",
+            "https://addon-b.example/manifest.json",
+        ]
+    );
+    assert_eq!(ordered[0].sort_order, 0);
+    assert_eq!(ordered[1].sort_order, 1);
+    assert_eq!(ordered[2].sort_order, 2);
+}
+
+#[tokio::test]
+async fn json_backup_roundtrip_excludes_trakt_secrets() {
+    let db = StorageDatabase::open_in_memory().await.expect("open memory db");
+    let profiles = ProfileRepository::new(db.clone());
+    let addons = AddonRepository::new(db.clone());
+    let settings_repo = SettingsRepository::new(db.clone());
+
+    profiles
+        .create_profile(CreateProfileInput {
+            profile_index: Some(2),
+            name: "Cinema".into(),
+            avatar_color_hex: Some("#0A84FF".into()),
+            avatar_id: None,
+            avatar_url: None,
+            uses_primary_addons: false,
+            pin_enabled: false,
+        })
+        .await
+        .unwrap();
+    profiles.set_active_profile(2).await.unwrap();
+
+    addons
+        .upsert_addon(
+            1,
+            InstalledAddonInput {
+                manifest_url: "https://v3-cinemeta.strem.io/manifest.json".into(),
+                enabled: true,
+                sort_order: 0,
+            },
+        )
+        .await
+        .unwrap();
+    addons
+        .upsert_addon(
+            2,
+            InstalledAddonInput {
+                manifest_url: "https://custom.example/manifest.json".into(),
+                enabled: false,
+                sort_order: 0,
+            },
+        )
+        .await
+        .unwrap();
+
+    let saved_settings = PlayerSettings {
+        preferred_audio_lang: Some("jpn".into()),
+        hidden_home_catalogs: vec!["com.linvo.cinemeta:movie:year".into()],
+        custom_home_catalog_order: vec!["com.linvo.cinemeta:movie:top".into()],
+        ..PlayerSettings::default()
+    };
+    settings_repo
+        .save_typed_player_settings(2, &saved_settings)
+        .await
+        .unwrap();
+
+    settings_repo
+        .save_trakt_account(
+            2,
+            &TraktAccountState {
+                client_id: "trakt_cid".into(),
+                client_secret: "SUPER_SECRET_VALUE".into(),
+                access_token: "SECRET_ACCESS_TOKEN".into(),
+                refresh_token: "SECRET_REFRESH_TOKEN".into(),
+                expires_at_epoch_sec: 1_900_000_000,
+                connected: true,
+            },
+        )
+        .await
+        .unwrap();
+
+    let exported = crate::export_backup(&db).await.expect("export backup");
+    let json = serde_json::to_string_pretty(&exported).expect("serialize backup");
+
+    // Security guardrail: Trakt credentials/tokens must NEVER appear in exported JSON.
+    assert!(!json.contains("SUPER_SECRET_VALUE"));
+    assert!(!json.contains("SECRET_ACCESS_TOKEN"));
+    assert!(!json.contains("SECRET_REFRESH_TOKEN"));
+    assert!(!json.contains("trakt_cid"));
+    assert!(!json.contains("trakt_account"));
+
+    // Restore into a fresh DB and verify profiles, addons, catalog visibility, and settings round-trip.
+    let restored_db = StorageDatabase::open_in_memory()
+        .await
+        .expect("open fresh db");
+    let parsed: crate::NuvioBackupPayload = serde_json::from_str(&json).expect("parse backup");
+    let count = crate::import_backup(&restored_db, &parsed)
+        .await
+        .expect("import backup");
+    assert_eq!(count, 2);
+
+    let restored_profiles = ProfileRepository::new(restored_db.clone());
+    let active = restored_profiles.get_active_profile().await.unwrap();
+    assert_eq!(active.profile_index, 2);
+    assert_eq!(active.name, "Cinema");
+
+    let restored_addons = AddonRepository::new(restored_db.clone())
+        .list_profile_addons_raw(2)
+        .await
+        .unwrap();
+    assert_eq!(restored_addons.len(), 1);
+    assert_eq!(
+        restored_addons[0].manifest_url,
+        "https://custom.example/manifest.json"
+    );
+    assert!(!restored_addons[0].enabled);
+
+    let restored_settings = SettingsRepository::new(restored_db.clone())
+        .get_typed_player_settings(2)
+        .await
+        .unwrap();
+    assert_eq!(restored_settings, saved_settings);
+
+    // Also verify re-importing into the original DB preserves existing Trakt tokens untouched.
+    crate::import_backup(&db, &parsed)
+        .await
+        .expect("reimport onto existing db");
+    let preserved_trakt = settings_repo.get_trakt_account(2).await.unwrap();
+    assert!(preserved_trakt.connected);
+    assert_eq!(preserved_trakt.access_token, "SECRET_ACCESS_TOKEN");
 }

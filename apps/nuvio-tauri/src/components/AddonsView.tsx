@@ -1,21 +1,65 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import type { AddonWithManifest } from "../types/stremio";
+import type { AddonWithManifest, PlayerSettings } from "../types/stremio";
 
 interface AddonsViewProps {
   addons: AddonWithManifest[];
   usesPrimaryAddons: boolean;
+  settings: PlayerSettings;
   onAddonsChanged: () => void;
+  onSettingsChanged: (next: PlayerSettings) => void;
+}
+
+interface HomeCatalogRowItem {
+  key: string;
+  addonName: string;
+  mediaType: string;
+  title: string;
 }
 
 export function AddonsView({
   addons,
   usesPrimaryAddons,
+  settings,
   onAddonsChanged,
+  onSettingsChanged,
 }: AddonsViewProps) {
   const [urlInput, setUrlInput] = useState("");
   const [installing, setInstalling] = useState(false);
+  const [reordering, setReordering] = useState(false);
+  const [savingCatalogs, setSavingCatalogs] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const homeCatalogs = useMemo<HomeCatalogRowItem[]>(() => {
+    const items: HomeCatalogRowItem[] = [];
+    for (const entry of addons) {
+      if (!entry.addon.enabled || !entry.manifest) continue;
+      if (Array.isArray(entry.home_catalogs)) {
+        for (const cat of entry.home_catalogs) {
+          if (!cat.isHomeCatalog) continue;
+          items.push({
+            key: `${entry.manifest.id}:${cat.mediaType}:${cat.catalogId}`,
+            addonName: entry.manifest.name,
+            mediaType: cat.mediaType,
+            title: cat.name && cat.name.trim() ? cat.name : cat.catalogId,
+          });
+        }
+      }
+    }
+    const order = settings.custom_home_catalog_order ?? [];
+    if (order.length > 0) {
+      const rank = new Map(order.map((k, idx) => [k, idx]));
+      items.sort((a, b) => {
+        const ra = rank.get(a.key);
+        const rb = rank.get(b.key);
+        if (ra !== undefined && rb !== undefined) return ra - rb;
+        if (ra !== undefined) return -1;
+        if (rb !== undefined) return 1;
+        return 0;
+      });
+    }
+    return items;
+  }, [addons, settings.custom_home_catalog_order]);
 
   const handleInstall = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -42,6 +86,62 @@ export function AddonsView({
   const handleRemove = async (manifestUrl: string) => {
     await invoke("addon_remove", { url: manifestUrl });
     onAddonsChanged();
+  };
+
+  const handleMoveAddon = async (index: number, direction: -1 | 1) => {
+    const targetIndex = index + direction;
+    if (targetIndex < 0 || targetIndex >= addons.length || usesPrimaryAddons) return;
+    setReordering(true);
+    setError(null);
+    try {
+      const urls = addons.map((a) => a.addon.manifest_url);
+      const [moved] = urls.splice(index, 1);
+      urls.splice(targetIndex, 0, moved);
+      await invoke("addon_reorder", { orderedUrls: urls });
+      onAddonsChanged();
+    } catch (err) {
+      setError(typeof err === "string" ? err : "Failed to reorder addons");
+    } finally {
+      setReordering(false);
+    }
+  };
+
+  const saveCatalogSettings = async (next: PlayerSettings) => {
+    setSavingCatalogs(true);
+    setError(null);
+    try {
+      const saved = await invoke<PlayerSettings>("settings_save", { settings: next });
+      onSettingsChanged(saved);
+    } catch (err) {
+      setError(typeof err === "string" ? err : "Failed to save Home catalog preferences");
+    } finally {
+      setSavingCatalogs(false);
+    }
+  };
+
+  const handleToggleCatalogVisible = async (catalogKey: string) => {
+    const current = new Set(settings.hidden_home_catalogs ?? []);
+    if (current.has(catalogKey)) {
+      current.delete(catalogKey);
+    } else {
+      current.add(catalogKey);
+    }
+    await saveCatalogSettings({
+      ...settings,
+      hidden_home_catalogs: Array.from(current),
+    });
+  };
+
+  const handleMoveCatalog = async (index: number, direction: -1 | 1) => {
+    const targetIndex = index + direction;
+    if (targetIndex < 0 || targetIndex >= homeCatalogs.length) return;
+    const keys = homeCatalogs.map((c) => c.key);
+    const [moved] = keys.splice(index, 1);
+    keys.splice(targetIndex, 0, moved);
+    await saveCatalogSettings({
+      ...settings,
+      custom_home_catalog_order: keys,
+    });
   };
 
   return (
@@ -84,7 +184,7 @@ export function AddonsView({
       )}
 
       <div className="overflow-hidden rounded-2xl bg-white/[0.04] ring-1 ring-white/[0.08] divide-y divide-white/[0.06]">
-        {addons.map(({ addon, manifest, error: manifestError }) => {
+        {addons.map(({ addon, manifest, error: manifestError }, index) => {
           const resources = manifest?.resources ?? [];
           return (
             <div
@@ -92,6 +192,29 @@ export function AddonsView({
               className="flex flex-wrap items-center justify-between gap-4 px-5 py-4"
             >
               <div className="flex min-w-0 flex-1 items-center gap-4">
+                <div className="flex shrink-0 flex-col items-center gap-1">
+                  <button
+                    type="button"
+                    disabled={reordering || usesPrimaryAddons || index === 0}
+                    onClick={() => void handleMoveAddon(index, -1)}
+                    title="Move addon up (higher priority)"
+                    aria-label="Move addon up"
+                    className="rounded-md bg-white/[0.07] px-2 py-0.5 text-[10px] text-white/75 transition hover:bg-white/[0.16] disabled:opacity-30"
+                  >
+                    ↑
+                  </button>
+                  <span className="font-mono text-[10px] text-white/40">#{index + 1}</span>
+                  <button
+                    type="button"
+                    disabled={reordering || usesPrimaryAddons || index === addons.length - 1}
+                    onClick={() => void handleMoveAddon(index, 1)}
+                    title="Move addon down (lower priority)"
+                    aria-label="Move addon down"
+                    className="rounded-md bg-white/[0.07] px-2 py-0.5 text-[10px] text-white/75 transition hover:bg-white/[0.16] disabled:opacity-30"
+                  >
+                    ↓
+                  </button>
+                </div>
                 {manifest?.logo ? (
                   <img
                     src={manifest.logo}
@@ -166,6 +289,76 @@ export function AddonsView({
           );
         })}
       </div>
+
+      {/* Home Catalog Visibility & Shelf Order */}
+      {homeCatalogs.length > 0 && (
+        <section className="space-y-3">
+          <div>
+            <h2 className="text-lg font-semibold text-white">Home Catalogs</h2>
+            <p className="text-xs text-white/50">
+              Show or hide Home shelves and customize row order for this profile.
+            </p>
+          </div>
+          <div className="overflow-hidden rounded-2xl bg-white/[0.04] ring-1 ring-white/[0.08] divide-y divide-white/[0.06]">
+            {homeCatalogs.map((cat, index) => {
+              const hidden = (settings.hidden_home_catalogs ?? []).includes(cat.key);
+              return (
+                <div
+                  key={cat.key}
+                  className="flex items-center justify-between gap-4 px-5 py-3.5"
+                >
+                  <div className="flex min-w-0 items-center gap-3">
+                    <div className="flex shrink-0 items-center gap-1">
+                      <button
+                        type="button"
+                        disabled={savingCatalogs || index === 0}
+                        onClick={() => void handleMoveCatalog(index, -1)}
+                        aria-label="Move catalog row up"
+                        className="rounded-md bg-white/[0.07] px-2 py-0.5 text-[10px] text-white/75 hover:bg-white/[0.16] disabled:opacity-30"
+                      >
+                        ↑
+                      </button>
+                      <button
+                        type="button"
+                        disabled={savingCatalogs || index === homeCatalogs.length - 1}
+                        onClick={() => void handleMoveCatalog(index, 1)}
+                        aria-label="Move catalog row down"
+                        className="rounded-md bg-white/[0.07] px-2 py-0.5 text-[10px] text-white/75 hover:bg-white/[0.16] disabled:opacity-30"
+                      >
+                        ↓
+                      </button>
+                    </div>
+                    <div className="min-w-0">
+                      <p
+                        className={`truncate text-xs font-semibold ${
+                          hidden ? "text-white/40 line-through" : "text-white"
+                        }`}
+                      >
+                        {cat.title}
+                      </p>
+                      <p className="truncate text-[11px] text-white/45">
+                        {cat.addonName} · {cat.mediaType}
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={savingCatalogs}
+                    onClick={() => void handleToggleCatalogVisible(cat.key)}
+                    className={`shrink-0 rounded-full px-3.5 py-1 text-xs font-medium transition ${
+                      hidden
+                        ? "bg-white/[0.08] text-white/55 hover:bg-white/[0.14] hover:text-white"
+                        : "bg-white text-[#08090C] font-semibold hover:bg-white/90"
+                    }`}
+                  >
+                    {hidden ? "Hidden" : "Visible"}
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
     </div>
   );
 }

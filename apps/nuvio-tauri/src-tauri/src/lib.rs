@@ -4,12 +4,13 @@ mod app_state;
 mod player_adapter;
 
 use app_state::{
-    addon_install, addon_remove, addon_toggle, bootstrap_app, catalog_fetch, engine_cache_stats,
-    engine_clear_cache, engine_session_stats, engine_start_p2p, engine_stop_session,
-    introdb_segments, library_list, library_toggle, meta_fetch, profile_create, profile_switch,
-    search_addons, settings_get, settings_save, streams_fetch, subtitles_fetch, track_pref_get,
-    track_pref_save, trakt_device_poll, trakt_device_start, trakt_disconnect, trakt_scrobble,
-    trakt_status, watch_progress_list, watch_progress_upsert, AppState,
+    addon_install, addon_remove, addon_reorder, addon_toggle, backup_export, backup_import,
+    bootstrap_app, catalog_fetch, engine_cache_stats, engine_clear_cache, engine_session_stats,
+    engine_start_p2p, engine_stop_session, introdb_segments, library_list, library_toggle,
+    meta_fetch, profile_create, profile_switch, search_addons, settings_get, settings_save,
+    streams_fetch, subtitles_fetch, track_pref_get, track_pref_save, trakt_device_poll,
+    trakt_device_start, trakt_disconnect, trakt_scrobble, trakt_status, watch_progress_list,
+    watch_progress_mark_watched, watch_progress_remove, watch_progress_upsert, AppState,
 };
 use nuvio_core::addon::AddonClient;
 use player_adapter::{
@@ -63,6 +64,7 @@ pub fn run() {
             profile_create,
             addon_install,
             addon_toggle,
+            addon_reorder,
             addon_remove,
             catalog_fetch,
             search_addons,
@@ -73,6 +75,10 @@ pub fn run() {
             library_list,
             watch_progress_upsert,
             watch_progress_list,
+            watch_progress_remove,
+            watch_progress_mark_watched,
+            backup_export,
+            backup_import,
             engine_start_p2p,
             engine_stop_session,
             engine_session_stats,
