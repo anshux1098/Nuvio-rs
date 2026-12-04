@@ -134,6 +134,11 @@ export interface P2pStartResponse {
   file_len: number;
 }
 
+export interface TorrentCacheStats {
+  size_bytes: number;
+  cache_dir: string;
+}
+
 export interface TorrentStats {
   download_speed_bps: number;
   upload_speed_bps: number;
@@ -212,6 +217,7 @@ export interface WatchProgressEntry {
   video_id: string;
   title: string;
   poster: string | null;
+  backdrop: string | null;
   season_number: number | null;
   episode_number: number | null;
   episode_title: string | null;
@@ -228,6 +234,7 @@ export interface UpsertWatchProgress {
   video_id: string;
   title: string;
   poster: string | null;
+  backdrop: string | null;
   season_number: number | null;
   episode_number: number | null;
   episode_title: string | null;
@@ -370,6 +377,7 @@ export interface PlayerLaunchTarget {
   imdbId?: string | null;
   p2pSessionId?: string | null;
   poster: string | null;
+  backdrop?: string | null;
   seasonNumber: number | null;
   episodeNumber: number | null;
   episodeTitle: string | null;

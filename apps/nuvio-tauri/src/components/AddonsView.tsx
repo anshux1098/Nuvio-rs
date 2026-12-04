@@ -45,17 +45,17 @@ export function AddonsView({
   };
 
   return (
-    <div className="space-y-6 pb-12">
+    <div className="mx-auto max-w-4xl space-y-8 px-10 pt-16 pb-16">
       <div>
-        <h1 className="text-2xl font-bold text-white">Addons</h1>
-        <p className="mt-1 text-xs text-neutral-400">
+        <h1 className="text-3xl font-bold tracking-tight text-white">Addons</h1>
+        <p className="mt-1 text-xs text-white/55">
           Install any Stremio-compatible addon via <span className="font-mono">https://</span> or{" "}
           <span className="font-mono">stremio://</span> manifest URL.
         </p>
       </div>
 
       {usesPrimaryAddons && (
-        <div className="rounded-xl border border-amber-500/30 bg-amber-950/30 px-4 py-3 text-xs text-amber-200">
+        <div className="rounded-2xl border border-amber-400/25 bg-amber-950/25 px-5 py-3.5 text-xs text-amber-200">
           This profile inherits its addon list from Profile 1. Switch to Profile 1 to edit inherited addons.
         </div>
       )}
@@ -66,40 +66,42 @@ export function AddonsView({
           value={urlInput}
           onChange={(e) => setUrlInput(e.target.value)}
           placeholder="https://v3-cinemeta.strem.io/manifest.json or stremio://..."
-          className="min-w-[280px] flex-1 rounded-xl border border-white/15 bg-white/[0.04] px-4 py-2.5 text-sm text-white placeholder-neutral-500 outline-none focus:border-sky-400"
+          className="min-w-[280px] flex-1 rounded-full border border-white/[0.12] bg-white/[0.06] px-5 py-2.5 text-sm text-white placeholder-white/40 outline-none transition focus:border-[#0A84FF] focus:bg-white/[0.09]"
         />
         <button
           type="submit"
           disabled={installing || !urlInput.trim()}
-          className="rounded-xl bg-sky-500 px-5 py-2.5 text-sm font-semibold text-neutral-950 transition hover:bg-sky-400 disabled:opacity-50"
+          className="apple-pill-cta rounded-full px-5 py-2.5 text-sm font-semibold disabled:opacity-50"
         >
           {installing ? "Installing..." : "Install Addon"}
         </button>
       </form>
 
       {error && (
-        <p className="rounded-lg border border-red-500/40 bg-red-950/40 px-4 py-2 text-xs text-red-200">
+        <p className="rounded-2xl border border-red-500/30 bg-red-950/25 px-5 py-3 text-xs text-red-200">
           {error}
         </p>
       )}
 
-      <div className="space-y-3">
+      <div className="overflow-hidden rounded-2xl bg-white/[0.04] ring-1 ring-white/[0.08] divide-y divide-white/[0.06]">
         {addons.map(({ addon, manifest, error: manifestError }) => {
           const resources = manifest?.resources ?? [];
           return (
             <div
               key={addon.manifest_url}
-              className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-white/10 bg-white/[0.03] p-4"
+              className="flex flex-wrap items-center justify-between gap-4 px-5 py-4"
             >
               <div className="flex min-w-0 flex-1 items-center gap-4">
                 {manifest?.logo ? (
                   <img
                     src={manifest.logo}
                     alt={manifest.name}
-                    className="h-12 w-12 shrink-0 rounded-lg border border-white/10 bg-black/40 object-contain p-1"
+                    loading="lazy"
+                    decoding="async"
+                    className="h-12 w-12 shrink-0 rounded-xl bg-black/40 object-contain p-1.5 ring-1 ring-white/10"
                   />
                 ) : (
-                  <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-lg border border-white/10 bg-white/5 text-xs font-bold text-neutral-400">
+                  <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-xl bg-white/[0.07] text-[10px] font-bold text-white/50">
                     ADDON
                   </div>
                 )}
@@ -109,16 +111,16 @@ export function AddonsView({
                       {manifest?.name ?? addon.manifest_url}
                     </h3>
                     {manifest?.version && (
-                      <span className="rounded bg-white/10 px-1.5 py-0.5 text-[10px] text-neutral-300">
+                      <span className="rounded-full bg-white/10 px-2 py-0.5 text-[10px] text-white/70">
                         v{manifest.version}
                       </span>
                     )}
                   </div>
-                  <p className="mt-0.5 truncate font-mono text-[11px] text-neutral-500">
+                  <p className="mt-0.5 truncate font-mono text-[11px] text-white/45">
                     {addon.manifest_url}
                   </p>
                   {manifest?.description && (
-                    <p className="mt-1 line-clamp-1 text-xs text-neutral-400">
+                    <p className="mt-1 line-clamp-1 text-xs text-white/60">
                       {manifest.description}
                     </p>
                   )}
@@ -130,7 +132,7 @@ export function AddonsView({
                       {resources.map((res) => (
                         <span
                           key={res.name}
-                          className="rounded-md border border-sky-500/30 bg-sky-500/10 px-2 py-0.5 text-[10px] font-medium uppercase tracking-wider text-sky-300"
+                          className="rounded-full bg-white/[0.08] px-2.5 py-0.5 text-[10px] font-medium uppercase tracking-wider text-white/75"
                         >
                           {res.name}
                         </span>
@@ -144,10 +146,10 @@ export function AddonsView({
                 <button
                   type="button"
                   onClick={() => void handleToggle(addon.manifest_url, addon.enabled)}
-                  className={`rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+                  className={`rounded-full px-3.5 py-1.5 text-xs font-medium transition ${
                     addon.enabled
                       ? "bg-emerald-500/20 text-emerald-300 hover:bg-emerald-500/30"
-                      : "border border-white/15 bg-white/5 text-neutral-400 hover:bg-white/10"
+                      : "bg-white/[0.08] text-white/55 hover:bg-white/[0.14] hover:text-white"
                   }`}
                 >
                   {addon.enabled ? "Enabled" : "Disabled"}
@@ -155,7 +157,7 @@ export function AddonsView({
                 <button
                   type="button"
                   onClick={() => void handleRemove(addon.manifest_url)}
-                  className="rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-1.5 text-xs font-medium text-red-300 hover:bg-red-500/20"
+                  className="rounded-full bg-red-500/10 px-3.5 py-1.5 text-xs font-medium text-red-300 transition hover:bg-red-500/20"
                 >
                   Remove
                 </button>

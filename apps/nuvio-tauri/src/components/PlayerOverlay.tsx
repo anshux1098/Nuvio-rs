@@ -27,6 +27,14 @@ const SAMPLE_HLS_URL = "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8";
 const HUD_IDLE_HIDE_MS = 3500;
 const SKIP_AUTO_HIDE_MS = 10000;
 const PROGRESS_SAVE_INTERVAL_MS = 15000;
+const SPEED_PRESETS = [0.5, 0.75, 1, 1.25, 1.5, 2];
+const ASPECT_OPTIONS: { mode: AspectMode; label: string; desc: string }[] = [
+  { mode: "fit", label: "Fit", desc: "Preserve original aspect ratio" },
+  { mode: "zoom", label: "Zoom", desc: "Fill screen without distortion" },
+  { mode: "stretch", label: "Stretch", desc: "Stretch to fill window" },
+];
+
+type ActivePopover = "audio" | "subtitles" | "speed" | "aspect" | null;
 
 function formatSpeed(bps: number): string {
   if (!Number.isFinite(bps) || bps <= 0) return "0 KB/s";
@@ -80,17 +88,6 @@ function matchesLanguage(trackLang: string | null, preferred: string | null): bo
   const b = preferred.trim().toLowerCase();
   if (!a || !b) return false;
   return a === b || a.startsWith(b) || b.startsWith(a);
-}
-
-function nextAspectMode(mode: AspectMode): AspectMode {
-  switch (mode) {
-    case "fit":
-      return "zoom";
-    case "zoom":
-      return "stretch";
-    case "stretch":
-      return "fit";
-  }
 }
 
 function formatAspectLabel(mode: AspectMode): string {
@@ -156,6 +153,7 @@ export function PlayerOverlay({
   const [snapshot, setSnapshot] = useState<PlayerSnapshot>(INITIAL_SNAPSHOT);
   const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
   const [hudVisible, setHudVisible] = useState<boolean>(true);
+  const [activePopover, setActivePopover] = useState<ActivePopover>(null);
   const [playerError, setPlayerError] = useState<PlayerErrorPayload | null>(null);
   const [scrubSec, setScrubSec] = useState<number | null>(null);
   const [addonSubtitles, setAddonSubtitles] = useState<AddonSubOption[]>([]);
@@ -177,6 +175,29 @@ export function PlayerOverlay({
   const snapshotRef = useRef<PlayerSnapshot>(INITIAL_SNAPSHOT);
   const activeUrlRef = useRef<string>(target.url);
   const closedExplicitlyRef = useRef<boolean>(false);
+  const mountedRef = useRef<boolean>(false);
+  const unmountCleanupTimerRef = useRef<number | null>(null);
+  const activePopoverRef = useRef<ActivePopover>(null);
+
+  const hasDuration = snapshot.duration_sec > 0;
+  const isPaused = snapshot.paused;
+  const targetUrl = target.url;
+  const targetVideoId = target.videoId;
+  const targetContentId = target.contentId;
+  const targetContentType = target.contentType;
+  const targetImdbId = target.imdbId ?? null;
+  const targetSeason = target.seasonNumber;
+  const targetEpisode = target.episodeNumber;
+  const targetEpisodeTitle = target.episodeTitle;
+  const targetTitle = target.title;
+  const targetPoster = target.poster;
+  const targetBackdrop = target.backdrop ?? null;
+  const targetP2pSessionId = target.p2pSessionId ?? null;
+  const targetResumeMs = target.resumePositionMs;
+
+  useEffect(() => {
+    activePopoverRef.current = activePopover;
+  }, [activePopover]);
 
   const showToast = useCallback((msg: string) => {
     setToastMessage(msg);
@@ -202,32 +223,26 @@ export function PlayerOverlay({
 
   const sendTraktScrobble = useCallback(
     async (action: TraktScrobbleAction, snap: PlayerSnapshot) => {
-      if (!traktConnected || !target.imdbId) return;
+      if (!traktConnected || !targetImdbId) return;
       try {
         await invoke("trakt_scrobble", {
           action,
-          mediaType: target.contentType,
-          imdbId: target.imdbId,
-          season: target.seasonNumber,
-          episode: target.episodeNumber,
+          mediaType: targetContentType,
+          imdbId: targetImdbId,
+          season: targetSeason,
+          episode: targetEpisode,
           progress: computeProgressPercent(snap),
         });
       } catch {
         // Best-effort scrobble
       }
     },
-    [
-      target.contentType,
-      target.episodeNumber,
-      target.imdbId,
-      target.seasonNumber,
-      traktConnected,
-    ]
+    [targetContentType, targetEpisode, targetImdbId, targetSeason, traktConnected]
   );
 
   const saveTrackPreference = useCallback(
     async (patch: Partial<TrackPreference>, snap: PlayerSnapshot, addonUrl: string) => {
-      if (!target.contentId) return;
+      if (!targetContentId) return;
       const audioId =
         patch.audio_track_id !== undefined ? patch.audio_track_id : snap.active_audio_id;
       const audioTrack = snap.audio_tracks.find((t) => t.id === audioId);
@@ -245,7 +260,7 @@ export function PlayerOverlay({
       const subTrack = snap.subtitle_tracks.find((t) => t.id === subId);
 
       const pref: TrackPreference = {
-        content_id: target.contentId,
+        content_id: targetContentId,
         audio_track_id: audioId ?? null,
         audio_lang: patch.audio_lang ?? audioTrack?.language ?? null,
         subtitle_mode: subMode,
@@ -271,25 +286,26 @@ export function PlayerOverlay({
         // Best-effort track memory persistence
       }
     },
-    [target.contentId]
+    [targetContentId]
   );
 
   const persistProgress = useCallback(
     async (snap: PlayerSnapshot, ended = false) => {
-      if (!target.contentId || !activeUrlRef.current) return;
+      if (!targetContentId || !activeUrlRef.current) return;
       const positionMs = Math.round(Math.max(0, snap.position_sec) * 1000);
       const durationMs = Math.round(Math.max(0, snap.duration_sec) * 1000);
       if (positionMs < 1000) return;
 
       const payload: UpsertWatchProgress = {
-        content_id: target.contentId,
-        content_type: target.contentType,
-        video_id: target.videoId,
-        title: target.title,
-        poster: target.poster,
-        season_number: target.seasonNumber,
-        episode_number: target.episodeNumber,
-        episode_title: target.episodeTitle,
+        content_id: targetContentId,
+        content_type: targetContentType,
+        video_id: targetVideoId,
+        title: targetTitle,
+        poster: targetPoster,
+        backdrop: targetBackdrop,
+        season_number: targetSeason,
+        episode_number: targetEpisode,
+        episode_title: targetEpisodeTitle,
         position_ms: positionMs,
         duration_ms: durationMs,
         is_ended: ended,
@@ -301,7 +317,17 @@ export function PlayerOverlay({
         // Best-effort background persistence
       }
     },
-    [target]
+    [
+      targetBackdrop,
+      targetContentId,
+      targetContentType,
+      targetEpisode,
+      targetEpisodeTitle,
+      targetPoster,
+      targetSeason,
+      targetTitle,
+      targetVideoId,
+    ]
   );
 
   const resetIdleTimer = useCallback(() => {
@@ -310,7 +336,9 @@ export function PlayerOverlay({
       window.clearTimeout(idleTimerRef.current);
     }
     idleTimerRef.current = window.setTimeout(() => {
-      setHudVisible(false);
+      if (activePopoverRef.current === null) {
+        setHudVisible(false);
+      }
     }, HUD_IDLE_HIDE_MS);
   }, []);
 
@@ -338,9 +366,14 @@ export function PlayerOverlay({
     }
   }, []);
 
-  // Initialize mpv, load target URL, listen to 250ms snapshots, and fetch addon subtitles
+  // Initialize mpv, load target URL, listen to throttled snapshots, and fetch addon subtitles
   useEffect(() => {
     let mounted = true;
+    mountedRef.current = true;
+    if (unmountCleanupTimerRef.current !== null) {
+      window.clearTimeout(unmountCleanupTimerRef.current);
+      unmountCleanupTimerRef.current = null;
+    }
     let unlisten: (() => void) | undefined;
     resumeSoughtRef.current = false;
     initialPrefsAppliedRef.current = false;
@@ -350,12 +383,10 @@ export function PlayerOverlay({
     traktStartedRef.current = false;
     closedExplicitlyRef.current = false;
 
-    if (target.contentId) {
-      invoke<TrackPreference | null>("track_pref_get", { contentId: target.contentId })
+    if (targetContentId) {
+      invoke<TrackPreference | null>("track_pref_get", { contentId: targetContentId })
         .then((pref) => {
-          if (mounted) {
-            savedTrackPrefRef.current = pref;
-          }
+          if (mounted) savedTrackPrefRef.current = pref;
         })
         .catch(() => {});
     }
@@ -373,6 +404,10 @@ export function PlayerOverlay({
       }
     })
       .then((fn) => {
+        if (!mounted) {
+          fn();
+          return;
+        }
         unlisten = fn;
       })
       .catch(() => {});
@@ -381,20 +416,18 @@ export function PlayerOverlay({
       try {
         await invoke<PlayerInitStatus>("player_init", { config: null });
         if (!mounted) return;
-        if (target.url) {
-          await sendCommand({ type: "load_url", url: target.url });
+        if (targetUrl) {
+          await sendCommand({ type: "load_url", url: targetUrl });
         }
       } catch (err) {
-        if (mounted) {
-          setPlayerError(normalizeError(err));
-        }
+        if (mounted) setPlayerError(normalizeError(err));
       }
     })();
 
-    if (target.videoId) {
+    if (targetVideoId) {
       invoke<AddonSubtitleGroup[]>("subtitles_fetch", {
-        mediaType: target.contentType,
-        videoId: target.videoId,
+        mediaType: targetContentType,
+        videoId: targetVideoId,
         videoHash: null,
         videoSize: null,
         filename: null,
@@ -412,44 +445,69 @@ export function PlayerOverlay({
         .catch(() => {});
     }
 
-    if (target.imdbId && settings.skip_intro_enabled) {
+    return () => {
+      mounted = false;
+      mountedRef.current = false;
+      unlisten?.();
+      if (!closedExplicitlyRef.current) {
+        unmountCleanupTimerRef.current = window.setTimeout(() => {
+          unmountCleanupTimerRef.current = null;
+          if (!mountedRef.current && !closedExplicitlyRef.current) {
+            void invoke("player_destroy").catch(() => {});
+            if (targetP2pSessionId) {
+              void invoke("engine_stop_session", { sessionId: targetP2pSessionId }).catch(() => {});
+            }
+          }
+        }, 50);
+      }
+    };
+  }, [
+    sendCommand,
+    targetContentId,
+    targetContentType,
+    targetP2pSessionId,
+    targetUrl,
+    targetVideoId,
+  ]);
+
+  // Fetch IntroDB skip segments independently so setting hydration never restarts player_init
+  useEffect(() => {
+    let active = true;
+    if (targetImdbId && settings.skip_intro_enabled) {
       invoke<SkipSegment[]>("introdb_segments", {
-        imdbId: target.imdbId,
-        season: target.seasonNumber,
-        episode: target.episodeNumber,
-        isMovie: target.contentType.toLowerCase() === "movie",
+        imdbId: targetImdbId,
+        season: targetSeason,
+        episode: targetEpisode,
+        isMovie: targetContentType.toLowerCase() === "movie",
       })
         .then((segs) => {
-          if (mounted) setSkipSegments(segs);
+          if (active) setSkipSegments(segs);
         })
         .catch(() => {});
     } else {
       setSkipSegments([]);
     }
-
     return () => {
-      mounted = false;
-      unlisten?.();
-      if (!closedExplicitlyRef.current) {
-        void invoke("player_destroy").catch(() => {});
-        if (target.p2pSessionId) {
-          void invoke("engine_stop_session", { sessionId: target.p2pSessionId }).catch(() => {});
-        }
-      }
+      active = false;
     };
-  }, [sendCommand, settings.skip_intro_enabled, target]);
+  }, [
+    settings.skip_intro_enabled,
+    targetContentType,
+    targetEpisode,
+    targetImdbId,
+    targetSeason,
+  ]);
 
   // Poll P2P stats while playing a torrent session
   useEffect(() => {
-    const sessionId = target.p2pSessionId;
-    if (!sessionId) {
+    if (!targetP2pSessionId) {
       setP2pStats(null);
       return;
     }
 
     let cancelled = false;
     const poll = () => {
-      invoke<TorrentStats | null>("engine_session_stats", { sessionId })
+      invoke<TorrentStats | null>("engine_session_stats", { sessionId: targetP2pSessionId })
         .then((stats) => {
           if (!cancelled) setP2pStats(stats);
         })
@@ -461,23 +519,24 @@ export function PlayerOverlay({
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [target.p2pSessionId]);
+  }, [targetP2pSessionId]);
 
-  // Seek to saved resume position and apply profile style/track preferences once duration is known
+  // Seek to saved resume position and apply profile style/track preferences once duration resolves
   useEffect(() => {
-    if (snapshot.duration_sec <= 0) return;
+    if (!hasDuration) return;
 
-    if (!resumeSoughtRef.current && target.resumePositionMs > 1000) {
+    if (!resumeSoughtRef.current && targetResumeMs > 1000) {
       resumeSoughtRef.current = true;
       void sendCommand({
         type: "seek_absolute",
-        position_sec: target.resumePositionMs / 1000,
+        position_sec: targetResumeMs / 1000,
       });
     }
 
     if (!initialPrefsAppliedRef.current) {
       initialPrefsAppliedRef.current = true;
       const pref = savedTrackPrefRef.current;
+      const snap = snapshotRef.current;
 
       void (async () => {
         await sendCommand({ type: "apply_subtitle_style", style: settings.subtitle_style });
@@ -490,44 +549,42 @@ export function PlayerOverlay({
           });
         }
 
-        // Audio track selection: content preference (id -> lang) -> profile preferred language
         const desiredAudio =
           (pref?.audio_track_id != null
-            ? snapshot.audio_tracks.find((t) => t.id === pref.audio_track_id)
+            ? snap.audio_tracks.find((t) => t.id === pref.audio_track_id)
             : undefined) ??
           (pref?.audio_lang
-            ? snapshot.audio_tracks.find((t) => matchesLanguage(t.language, pref.audio_lang))
+            ? snap.audio_tracks.find((t) => matchesLanguage(t.language, pref.audio_lang))
             : undefined) ??
           (settings.preferred_audio_lang
-            ? snapshot.audio_tracks.find((t) =>
+            ? snap.audio_tracks.find((t) =>
                 matchesLanguage(t.language, settings.preferred_audio_lang)
               )
             : undefined);
 
-        if (desiredAudio && desiredAudio.id !== snapshot.active_audio_id) {
+        if (desiredAudio && desiredAudio.id !== snap.active_audio_id) {
           await sendCommand({ type: "select_audio_track", track_id: desiredAudio.id });
         }
 
-        // Subtitle track selection
         if (pref?.subtitle_mode === "disabled") {
           setSelectedAddonSubUrl("");
           await sendCommand({ type: "select_subtitle_track", track_id: null });
         } else if (pref?.subtitle_mode !== "addon") {
           const desiredSub =
             (pref?.subtitle_track_id != null
-              ? snapshot.subtitle_tracks.find((t) => t.id === pref.subtitle_track_id)
+              ? snap.subtitle_tracks.find((t) => t.id === pref.subtitle_track_id)
               : undefined) ??
             (pref?.subtitle_lang
-              ? snapshot.subtitle_tracks.find((t) =>
+              ? snap.subtitle_tracks.find((t) =>
                   matchesLanguage(t.language, pref.subtitle_lang)
                 )
               : undefined) ??
             (settings.preferred_subtitle_lang
-              ? snapshot.subtitle_tracks.find((t) =>
+              ? snap.subtitle_tracks.find((t) =>
                   matchesLanguage(t.language, settings.preferred_subtitle_lang)
                 )
               : undefined);
-          if (desiredSub && desiredSub.id !== snapshot.active_sub_id) {
+          if (desiredSub && desiredSub.id !== snap.active_sub_id) {
             setSelectedAddonSubUrl("");
             await sendCommand({ type: "select_subtitle_track", track_id: desiredSub.id });
           }
@@ -535,22 +592,18 @@ export function PlayerOverlay({
       })();
     }
   }, [
+    hasDuration,
     sendCommand,
     settings.default_aspect_mode,
     settings.preferred_audio_lang,
     settings.preferred_subtitle_lang,
     settings.subtitle_style,
-    snapshot.active_audio_id,
-    snapshot.active_sub_id,
-    snapshot.audio_tracks,
-    snapshot.duration_sec,
-    snapshot.subtitle_tracks,
-    target.resumePositionMs,
+    targetResumeMs,
   ]);
 
   // Restore saved addon subtitle once addon subtitles finish fetching
   useEffect(() => {
-    if (addonSubRestoredRef.current || snapshot.duration_sec <= 0) return;
+    if (addonSubRestoredRef.current || !hasDuration) return;
     const pref = savedTrackPrefRef.current;
     if (pref?.subtitle_mode === "addon" && pref.addon_subtitle_url) {
       const matched = addonSubtitles.find((a) => a.sub.url === pref.addon_subtitle_url);
@@ -565,27 +618,31 @@ export function PlayerOverlay({
         });
       }
     }
-  }, [addonSubtitles, sendCommand, snapshot.duration_sec]);
+  }, [addonSubtitles, hasDuration, sendCommand]);
 
-  // Send initial Trakt "start" scrobble once playback is active
+  // Send initial Trakt "start" scrobble once playback becomes active
   useEffect(() => {
-    if (!traktStartedRef.current && snapshot.duration_sec > 0 && !snapshot.paused) {
+    if (!traktStartedRef.current && hasDuration && !isPaused) {
       traktStartedRef.current = true;
-      void sendTraktScrobble("start", snapshot);
+      void sendTraktScrobble("start", snapshotRef.current);
     }
-  }, [sendTraktScrobble, snapshot]);
+  }, [hasDuration, isPaused, sendTraktScrobble]);
 
   // Auto-save watch progress every 15s while playing
   useEffect(() => {
-    if (snapshot.paused || snapshot.duration_sec <= 0) return;
+    if (isPaused || !hasDuration) return;
     const timer = window.setInterval(() => {
       void persistProgress(snapshotRef.current, false);
     }, PROGRESS_SAVE_INTERVAL_MS);
     return () => window.clearInterval(timer);
-  }, [persistProgress, snapshot.duration_sec, snapshot.paused]);
+  }, [hasDuration, isPaused, persistProgress]);
 
   const handleClose = useCallback(async () => {
     closedExplicitlyRef.current = true;
+    if (unmountCleanupTimerRef.current !== null) {
+      window.clearTimeout(unmountCleanupTimerRef.current);
+      unmountCleanupTimerRef.current = null;
+    }
     await persistProgress(snapshotRef.current, false);
     await sendTraktScrobble("stop", snapshotRef.current);
     try {
@@ -598,9 +655,9 @@ export function PlayerOverlay({
     } catch {
       // Ignore
     }
-    if (target.p2pSessionId) {
+    if (targetP2pSessionId) {
       try {
-        await invoke("engine_stop_session", { sessionId: target.p2pSessionId });
+        await invoke("engine_stop_session", { sessionId: targetP2pSessionId });
       } catch {
         // Ignore
       }
@@ -614,7 +671,7 @@ export function PlayerOverlay({
       // Ignore outside Tauri
     }
     onClose();
-  }, [onClose, persistProgress, sendTraktScrobble, target.p2pSessionId]);
+  }, [onClose, persistProgress, sendTraktScrobble, targetP2pSessionId]);
 
   const handleTogglePause = useCallback(async () => {
     const next = await sendCommand({ type: "toggle_pause" });
@@ -649,7 +706,6 @@ export function PlayerOverlay({
     : undefined;
   const activeSkipKey = activeSkipSegment ? skipKey(activeSkipSegment) : null;
 
-  // Auto-skip segments configured in settings (once per segment)
   useEffect(() => {
     if (!activeSkipSegment || !settings.skip_intro_enabled) return;
     if (!settings.auto_skip_types.includes(activeSkipSegment.kind)) return;
@@ -720,6 +776,14 @@ export function PlayerOverlay({
     [saveTrackPreference, selectedAddonSubUrl, sendCommand, showToast]
   );
 
+  const togglePopover = useCallback(
+    (which: ActivePopover) => {
+      resetIdleTimer();
+      setActivePopover((prev) => (prev === which ? null : which));
+    },
+    [resetIdleTimer]
+  );
+
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       const el = event.target as HTMLElement | null;
@@ -731,7 +795,11 @@ export function PlayerOverlay({
       }
       if (event.code === "Escape") {
         event.preventDefault();
-        void handleClose();
+        if (activePopoverRef.current !== null) {
+          setActivePopover(null);
+        } else {
+          void handleClose();
+        }
       } else if (event.code === "Enter" && activeSkipSegment && !skipAutoHidden) {
         event.preventDefault();
         handleSkipSegment();
@@ -755,6 +823,12 @@ export function PlayerOverlay({
         event.preventDefault();
         resetIdleTimer();
         void handleToggleFullscreen();
+      } else if (event.key === "a" || event.key === "A") {
+        event.preventDefault();
+        togglePopover("audio");
+      } else if (event.key === "s" || event.key === "S") {
+        event.preventDefault();
+        togglePopover("subtitles");
       } else if (event.key === "g" || event.key === "G") {
         event.preventDefault();
         resetIdleTimer();
@@ -778,10 +852,13 @@ export function PlayerOverlay({
     resetIdleTimer,
     sendCommand,
     skipAutoHidden,
+    togglePopover,
   ]);
 
   const effectivePosition = scrubSec ?? snapshot.position_sec;
   const maxDuration = snapshot.duration_sec > 0 ? snapshot.duration_sec : 1;
+  const bufferedPct = Math.min(100, Math.max(0, (snapshot.buffered_sec / maxDuration) * 100));
+  const playedPct = Math.min(100, Math.max(0, (effectivePosition / maxDuration) * 100));
 
   return (
     <div
@@ -791,42 +868,45 @@ export function PlayerOverlay({
         !hudVisible ? "cursor-none" : "cursor-default"
       }`}
     >
-      {/* Top Bar */}
+      {/* Top Vignette Bar */}
       <header
-        className={`z-20 flex flex-wrap items-center gap-3 bg-gradient-to-b from-black/85 via-black/55 to-transparent px-5 py-4 transition-opacity duration-300 ${
+        className={`z-20 flex flex-wrap items-center gap-4 bg-gradient-to-b from-black/80 via-black/40 to-transparent px-6 py-5 transition-opacity duration-300 ${
           hudVisible ? "opacity-100" : "pointer-events-none opacity-0"
         }`}
       >
         <button
           type="button"
           onClick={() => void handleClose()}
-          className="rounded-lg border border-white/20 bg-black/50 px-3 py-1.5 text-xs font-medium text-white hover:bg-white/20"
+          className="apple-glass flex items-center gap-1.5 rounded-full px-4 py-1.5 text-xs font-medium text-white transition hover:bg-white/20"
         >
-          ← Back
+          <span aria-hidden="true">←</span>
+          <span>Back</span>
         </button>
 
         <div className="min-w-0 flex-1">
-          <p className="truncate text-sm font-semibold text-white">{target.title}</p>
+          <p className="truncate text-base font-semibold tracking-tight text-white drop-shadow">
+            {target.title}
+          </p>
           {target.subtitle && (
-            <p className="truncate text-xs text-neutral-300">{target.subtitle}</p>
+            <p className="truncate text-xs text-white/70">{target.subtitle}</p>
           )}
         </div>
 
         {p2pStats && (
-          <div className="rounded-lg border border-sky-400/30 bg-black/60 px-3 py-1.5 font-mono text-[11px] text-sky-200">
+          <div className="apple-glass rounded-full px-3.5 py-1.5 font-mono text-[11px] text-[#8CC8FF]">
             {p2pStats.peers} peers · {formatSpeed(p2pStats.download_speed_bps)} ·{" "}
             {Math.round(p2pStats.progress_percent)}%
           </div>
         )}
 
         {target.showTestBar && (
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="apple-glass flex flex-wrap items-center gap-2 rounded-full p-1.5 pl-4">
             <input
               type="text"
               value={streamUrl}
               onChange={(e) => setStreamUrl(e.target.value)}
-              placeholder="Local file path or HTTP/HLS URL..."
-              className="w-72 rounded-md border border-white/15 bg-black/60 px-3 py-1.5 text-xs text-neutral-100 placeholder-neutral-500 outline-none focus:border-sky-400"
+              placeholder="HTTP / HLS URL..."
+              className="w-64 bg-transparent text-xs text-white placeholder-white/40 outline-none"
             />
             <button
               type="button"
@@ -834,9 +914,9 @@ export function PlayerOverlay({
                 setStreamUrl(SAMPLE_HLS_URL);
                 void sendCommand({ type: "load_url", url: SAMPLE_HLS_URL });
               }}
-              className="rounded-md border border-white/15 bg-white/10 px-3 py-1.5 text-xs font-medium text-neutral-100 hover:bg-white/20"
+              className="rounded-full bg-white/10 px-3 py-1 text-xs font-medium text-white/85 hover:bg-white/20"
             >
-              Load Sample Stream
+              Sample
             </button>
             <button
               type="button"
@@ -844,7 +924,7 @@ export function PlayerOverlay({
                 const u = streamUrl.trim();
                 if (u) void sendCommand({ type: "load_url", url: u });
               }}
-              className="rounded-md bg-sky-500 px-3 py-1.5 text-xs font-semibold text-neutral-950 hover:bg-sky-400"
+              className="apple-pill-cta rounded-full px-3.5 py-1 text-xs font-semibold"
             >
               Play
             </button>
@@ -852,12 +932,18 @@ export function PlayerOverlay({
         )}
       </header>
 
-      {/* Center Error Banner */}
-      <div className="pointer-events-none z-10 flex flex-1 flex-col items-center justify-center px-6">
+      {/* Center Click-to-Close Popover Area + Error Banner */}
+      <div
+        onClick={() => {
+          if (activePopover !== null) setActivePopover(null);
+        }}
+        className="z-10 flex flex-1 flex-col items-center justify-center px-6"
+      >
         {playerError && (
           <div
             role="alert"
-            className="pointer-events-auto max-w-2xl rounded-lg border border-red-500/40 bg-neutral-950/90 p-4 text-sm text-red-100 shadow-2xl backdrop-blur-md"
+            onClick={(e) => e.stopPropagation()}
+            className="apple-glass max-w-2xl rounded-2xl border-red-500/40 p-5 text-sm text-red-100 shadow-2xl"
           >
             <div className="flex items-start justify-between gap-4">
               <div>
@@ -870,8 +956,8 @@ export function PlayerOverlay({
                   </p>
                 )}
                 {playerError.dll_search_paths.length > 0 && (
-                  <div className="mt-2 text-xs text-neutral-300">
-                    <span className="font-medium text-neutral-200">Runtime DLL paths: </span>
+                  <div className="mt-2 text-xs text-white/70">
+                    <span className="font-medium text-white/90">Runtime DLL paths: </span>
                     <span className="font-mono">
                       {playerError.dll_search_paths.join(" | ")}
                     </span>
@@ -881,7 +967,7 @@ export function PlayerOverlay({
               <button
                 type="button"
                 onClick={() => setPlayerError(null)}
-                className="rounded border border-white/15 px-2 py-0.5 text-xs text-neutral-300 hover:bg-white/10"
+                className="rounded-full bg-white/10 px-3 py-1 text-xs text-white/80 hover:bg-white/20"
               >
                 Dismiss
               </button>
@@ -890,183 +976,161 @@ export function PlayerOverlay({
         )}
       </div>
 
-      {/* Compact Toast Notice (Subtitle Delay / Auto-Skip) */}
+      {/* Compact Floating Toast */}
       {toastMessage && (
-        <div className="pointer-events-none fixed top-20 left-1/2 z-30 -translate-x-1/2 rounded-full border border-white/20 bg-black/80 px-4 py-1.5 text-xs font-medium text-white shadow-lg backdrop-blur-md">
+        <div className="apple-glass pointer-events-none fixed top-20 left-1/2 z-30 -translate-x-1/2 rounded-full px-4 py-1.5 text-xs font-medium text-white shadow-xl">
           {toastMessage}
         </div>
       )}
 
-      {/* P2P Buffering Pill when HUD is hidden and duration is still resolving */}
-      {!hudVisible && p2pStats && snapshot.duration_sec <= 0 && (
-        <div className="pointer-events-none fixed top-5 right-5 z-20 rounded-lg border border-sky-400/30 bg-black/75 px-3 py-1.5 font-mono text-xs text-sky-200 backdrop-blur-sm">
+      {/* P2P Buffering Pill when HUD hidden */}
+      {!hudVisible && p2pStats && !hasDuration && (
+        <div className="apple-glass pointer-events-none fixed top-5 right-5 z-20 rounded-full px-3.5 py-1.5 font-mono text-xs text-[#8CC8FF]">
           Buffering P2P: {p2pStats.peers} peers · {formatSpeed(p2pStats.download_speed_bps)}
         </div>
       )}
 
-      {/* IntroDB #skipPrompt Button */}
+      {/* IntroDB Skip Pill */}
       {activeSkipSegment && !skipAutoHidden && (
         <div
-          className={`fixed right-6 z-30 transition-all duration-200 ${
-            hudVisible ? "bottom-28" : "bottom-8"
+          className={`fixed right-8 z-30 transition-all duration-200 ${
+            hudVisible ? "bottom-32" : "bottom-8"
           }`}
         >
           <button
             id="skipPrompt"
             type="button"
             onClick={handleSkipSegment}
-            className="rounded-xl border border-white/25 bg-black/80 px-4 py-2 text-xs font-semibold text-white shadow-xl backdrop-blur-md transition hover:border-sky-400 hover:bg-sky-500 hover:text-neutral-950"
+            className="apple-pill-cta rounded-full px-5 py-2 text-xs font-semibold shadow-2xl"
           >
             {skipLabel(activeSkipSegment.kind)} →
           </button>
         </div>
       )}
 
-      {/* Bottom Transparent HUD Controls */}
-      <footer
-        className={`z-20 bg-gradient-to-t from-black/90 via-black/65 to-transparent px-5 pt-6 pb-4 transition-opacity duration-300 ${
-          hudVisible ? "opacity-100" : "pointer-events-none opacity-0"
-        }`}
-      >
-        {/* Scrubber */}
-        <div className="mb-3 flex items-center gap-3">
-          <span className="w-14 text-right font-mono text-xs text-neutral-300">
-            {formatTime(effectivePosition)}
-          </span>
-          <input
-            type="range"
-            min={0}
-            max={maxDuration}
-            step={0.25}
-            value={Math.min(effectivePosition, maxDuration)}
-            onChange={(e) => setScrubSec(Number(e.target.value))}
-            onMouseUp={(e) => {
-              const pos = Number((e.target as HTMLInputElement).value);
-              setScrubSec(null);
-              void sendCommand({ type: "seek_absolute", position_sec: pos });
-            }}
-            onKeyUp={(e) => {
-              const pos = Number((e.target as HTMLInputElement).value);
-              setScrubSec(null);
-              void sendCommand({ type: "seek_absolute", position_sec: pos });
-            }}
-            aria-label="Seek position"
-            className="h-1.5 flex-1 cursor-pointer accent-sky-400"
-          />
-          <span className="w-14 font-mono text-xs text-neutral-400">
-            {formatTime(snapshot.duration_sec)}
-          </span>
-        </div>
-
-        {/* Control Row */}
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() => void handleTogglePause()}
-              className="rounded-md bg-white/15 px-3 py-1.5 text-xs font-semibold text-white hover:bg-white/25"
-              title="Play / Pause (Space)"
-            >
-              {snapshot.paused ? "Play" : "Pause"}
-            </button>
-
-            <button
-              type="button"
-              onClick={() => void sendCommand({ type: "seek_relative", delta_sec: -10 })}
-              className="rounded-md border border-white/15 bg-white/5 px-2.5 py-1.5 text-xs text-neutral-200 hover:bg-white/15"
-              title="Seek -10s (ArrowLeft)"
-            >
-              -10s
-            </button>
-
-            <button
-              type="button"
-              onClick={() => void sendCommand({ type: "seek_relative", delta_sec: 10 })}
-              className="rounded-md border border-white/15 bg-white/5 px-2.5 py-1.5 text-xs text-neutral-200 hover:bg-white/15"
-              title="Seek +10s (ArrowRight)"
-            >
-              +10s
-            </button>
-
-            {/* Volume 0-200% + Mute */}
-            <div className="ml-2 flex items-center gap-2 rounded-md border border-white/10 bg-black/40 px-2.5 py-1">
-              <button
-                type="button"
-                onClick={() => void sendCommand({ type: "toggle_mute" })}
-                className="text-xs font-medium text-neutral-200 hover:text-white"
-                title="Mute (M)"
-              >
-                {snapshot.muted ? "Muted" : "Vol"}
-              </button>
-              <input
-                type="range"
-                min={0}
-                max={200}
-                step={5}
-                value={snapshot.muted ? 0 : Math.round(snapshot.volume)}
-                onChange={(e) =>
-                  void sendCommand({ type: "set_volume", volume: Number(e.target.value) })
-                }
-                aria-label="Volume"
-                className="h-1 w-24 cursor-pointer accent-sky-400"
-              />
-              <span className="w-9 text-right font-mono text-[11px] text-neutral-300">
-                {snapshot.muted ? "0%" : `${Math.round(snapshot.volume)}%`}
-              </span>
+      {/* Floating Frosted-Glass Popover Drawers */}
+      {hudVisible && activePopover && (
+        <div className="fixed right-8 bottom-32 z-30 w-80 max-w-[90vw]">
+          {activePopover === "audio" && (
+            <div className="apple-glass rounded-2xl p-3 shadow-2xl">
+              <div className="mb-2 flex items-center justify-between px-2">
+                <span className="text-xs font-semibold text-white">Audio Tracks (A)</span>
+                <button
+                  type="button"
+                  onClick={() => setActivePopover(null)}
+                  className="text-xs text-white/50 hover:text-white"
+                >
+                  ✕
+                </button>
+              </div>
+              <div className="max-h-60 space-y-1 overflow-y-auto">
+                <button
+                  type="button"
+                  onClick={() => {
+                    void sendCommand({ type: "select_audio_track", track_id: null }).then(
+                      (next) => {
+                        if (next) {
+                          void saveTrackPreference(
+                            { audio_track_id: null, audio_lang: null },
+                            next,
+                            selectedAddonSubUrl
+                          );
+                        }
+                      }
+                    );
+                    setActivePopover(null);
+                  }}
+                  className={`flex w-full items-center justify-between rounded-xl px-3 py-2 text-left text-xs transition ${
+                    snapshot.active_audio_id === null
+                      ? "bg-white text-[#08090C] font-semibold"
+                      : "text-white/80 hover:bg-white/10"
+                  }`}
+                >
+                  <span>Off</span>
+                </button>
+                {snapshot.audio_tracks.map((t) => {
+                  const selected = snapshot.active_audio_id === t.id;
+                  return (
+                    <button
+                      key={t.id}
+                      type="button"
+                      onClick={() => {
+                        void sendCommand({ type: "select_audio_track", track_id: t.id }).then(
+                          (next) => {
+                            if (next) {
+                              void saveTrackPreference(
+                                { audio_track_id: t.id, audio_lang: t.language ?? null },
+                                next,
+                                selectedAddonSubUrl
+                              );
+                            }
+                          }
+                        );
+                        setActivePopover(null);
+                      }}
+                      className={`flex w-full items-center justify-between rounded-xl px-3 py-2 text-left text-xs transition ${
+                        selected
+                          ? "bg-white text-[#08090C] font-semibold"
+                          : "text-white/80 hover:bg-white/10"
+                      }`}
+                    >
+                      <span className="truncate">
+                        {t.title ?? t.language ?? `Audio #${t.id}`}
+                      </span>
+                      {t.title && t.language && (
+                        <span className="ml-2 shrink-0 text-[10px] uppercase opacity-65">
+                          {t.language}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
             </div>
-          </div>
+          )}
 
-          <div className="flex flex-wrap items-center gap-2">
-            {/* Audio Track Selector */}
-            <label className="flex items-center gap-1.5 text-xs text-neutral-300">
-              <span>Audio</span>
-              <select
-                value={snapshot.active_audio_id ?? ""}
-                onChange={(e) => {
-                  const val = e.target.value;
-                  const trackId = val === "" ? null : Number(val);
-                  void sendCommand({
-                    type: "select_audio_track",
-                    track_id: trackId,
-                  }).then((next) => {
-                    if (next) {
-                      const matched = next.audio_tracks.find((t) => t.id === trackId);
-                      void saveTrackPreference(
-                        {
-                          audio_track_id: trackId,
-                          audio_lang: matched?.language ?? null,
-                        },
-                        next,
-                        selectedAddonSubUrl
-                      );
-                    }
-                  });
-                }}
-                className="rounded border border-white/15 bg-neutral-900/90 px-2 py-1 text-xs text-neutral-100 outline-none"
-              >
-                <option value="">Off</option>
-                {snapshot.audio_tracks.map((t) => (
-                  <option key={t.id} value={t.id}>
-                    {t.title ?? t.language ?? `Audio #${t.id}`}
-                  </option>
-                ))}
-              </select>
-            </label>
+          {activePopover === "subtitles" && (
+            <div className="apple-glass rounded-2xl p-3 shadow-2xl">
+              <div className="mb-2 flex items-center justify-between px-2">
+                <span className="text-xs font-semibold text-white">Subtitles (S)</span>
+                <button
+                  type="button"
+                  onClick={() => setActivePopover(null)}
+                  className="text-xs text-white/50 hover:text-white"
+                >
+                  ✕
+                </button>
+              </div>
 
-            {/* Subtitle Track + Addon Subtitles Selector */}
-            <label className="flex items-center gap-1.5 text-xs text-neutral-300">
-              <span>Subs</span>
-              <select
-                value={
-                  selectedAddonSubUrl
-                    ? `addon:${selectedAddonSubUrl}`
-                    : snapshot.active_sub_id != null
-                      ? `track:${snapshot.active_sub_id}`
-                      : ""
-                }
-                onChange={(e) => {
-                  const val = e.target.value;
-                  if (val === "") {
+              {/* Inline Delay Controls */}
+              <div className="mb-2.5 flex items-center justify-between rounded-xl bg-white/[0.06] px-3 py-2 text-xs">
+                <span className="text-white/70">Sync Delay (G / H)</span>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => void handleAdjustSubtitleDelay(-0.1)}
+                    className="rounded-full bg-white/10 px-2 py-0.5 text-[11px] text-white hover:bg-white/20"
+                  >
+                    -0.1s
+                  </button>
+                  <span className="w-12 text-center font-mono text-[11px] text-white">
+                    {snapshot.subtitle_delay_sec >= 0 ? "+" : ""}
+                    {snapshot.subtitle_delay_sec.toFixed(1)}s
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void handleAdjustSubtitleDelay(0.1)}
+                    className="rounded-full bg-white/10 px-2 py-0.5 text-[11px] text-white hover:bg-white/20"
+                  >
+                    +0.1s
+                  </button>
+                </div>
+              </div>
+
+              <div className="max-h-60 space-y-1 overflow-y-auto">
+                <button
+                  type="button"
+                  onClick={() => {
                     setSelectedAddonSubUrl("");
                     void sendCommand({ type: "select_subtitle_track", track_id: null }).then(
                       (next) => {
@@ -1084,125 +1148,359 @@ export function PlayerOverlay({
                         }
                       }
                     );
-                  } else if (val.startsWith("track:")) {
-                    const trackId = Number(val.slice("track:".length));
-                    setSelectedAddonSubUrl("");
-                    void sendCommand({
-                      type: "select_subtitle_track",
-                      track_id: trackId,
-                    }).then((next) => {
-                      if (next) {
-                        const matched = next.subtitle_tracks.find((t) => t.id === trackId);
-                        void saveTrackPreference(
-                          {
-                            subtitle_mode: "internal",
-                            subtitle_track_id: trackId,
-                            subtitle_lang: matched?.language ?? null,
-                            addon_subtitle_url: null,
-                          },
-                          next,
-                          ""
-                        );
-                      }
-                    });
-                  } else if (val.startsWith("addon:")) {
-                    const url = val.slice("addon:".length);
-                    const matched = addonSubtitles.find((a) => a.sub.url === url);
-                    setSelectedAddonSubUrl(url);
-                    if (matched) {
-                      void sendCommand({
-                        type: "add_external_subtitle",
-                        url: matched.sub.url,
-                        title: matched.sub.label ?? matched.addonName,
-                        language: matched.sub.lang,
-                      }).then((next) => {
-                        if (next) {
-                          void saveTrackPreference(
-                            {
-                              subtitle_mode: "addon",
-                              subtitle_track_id: null,
-                              subtitle_lang: matched.sub.lang,
-                              addon_subtitle_url: matched.sub.url,
-                            },
-                            next,
-                            matched.sub.url
-                          );
-                        }
-                      });
-                    }
-                  }
-                }}
-                className="max-w-[200px] rounded border border-white/15 bg-neutral-900/90 px-2 py-1 text-xs text-neutral-100 outline-none"
-              >
-                <option value="">Off</option>
-                {snapshot.subtitle_tracks.map((t) => (
-                  <option key={`track-${t.id}`} value={`track:${t.id}`}>
-                    {t.title ?? t.language ?? `Track #${t.id}`}
-                  </option>
-                ))}
-                {addonSubtitles.length > 0 && (
-                  <optgroup label="Addon Subtitles">
-                    {addonSubtitles.map((entry, idx) => (
-                      <option key={`addon-${idx}`} value={`addon:${entry.sub.url}`}>
-                        [{entry.sub.lang}] {entry.sub.label ?? entry.addonName}
-                      </option>
-                    ))}
-                  </optgroup>
-                )}
-              </select>
-            </label>
+                    setActivePopover(null);
+                  }}
+                  className={`flex w-full items-center justify-between rounded-xl px-3 py-2 text-left text-xs transition ${
+                    !selectedAddonSubUrl && snapshot.active_sub_id === null
+                      ? "bg-white text-[#08090C] font-semibold"
+                      : "text-white/80 hover:bg-white/10"
+                  }`}
+                >
+                  <span>Off</span>
+                </button>
 
-            {/* Subtitle Delay Controls (G / H) */}
-            <div
-              className="flex items-center gap-1 rounded border border-white/15 bg-white/5 px-1.5 py-1 text-[11px] text-neutral-200"
-              title="Subtitle delay (G: -0.1s, H: +0.1s)"
-            >
+                {snapshot.subtitle_tracks.map((t) => {
+                  const selected = !selectedAddonSubUrl && snapshot.active_sub_id === t.id;
+                  return (
+                    <button
+                      key={`track-${t.id}`}
+                      type="button"
+                      onClick={() => {
+                        setSelectedAddonSubUrl("");
+                        void sendCommand({ type: "select_subtitle_track", track_id: t.id }).then(
+                          (next) => {
+                            if (next) {
+                              void saveTrackPreference(
+                                {
+                                  subtitle_mode: "internal",
+                                  subtitle_track_id: t.id,
+                                  subtitle_lang: t.language ?? null,
+                                  addon_subtitle_url: null,
+                                },
+                                next,
+                                ""
+                              );
+                            }
+                          }
+                        );
+                        setActivePopover(null);
+                      }}
+                      className={`flex w-full items-center justify-between rounded-xl px-3 py-2 text-left text-xs transition ${
+                        selected
+                          ? "bg-white text-[#08090C] font-semibold"
+                          : "text-white/80 hover:bg-white/10"
+                      }`}
+                    >
+                      <span className="truncate">
+                        {t.title ?? t.language ?? `Track #${t.id}`}
+                      </span>
+                      <span className="ml-2 shrink-0 text-[10px] uppercase opacity-60">
+                        Internal
+                      </span>
+                    </button>
+                  );
+                })}
+
+                {addonSubtitles.length > 0 && (
+                  <>
+                    <p className="px-2 pt-2 pb-1 text-[10px] font-semibold uppercase tracking-wider text-white/45">
+                      Addon Subtitles
+                    </p>
+                    {addonSubtitles.map((entry, idx) => {
+                      const selected = selectedAddonSubUrl === entry.sub.url;
+                      return (
+                        <button
+                          key={`addon-${idx}`}
+                          type="button"
+                          onClick={() => {
+                            setSelectedAddonSubUrl(entry.sub.url);
+                            void sendCommand({
+                              type: "add_external_subtitle",
+                              url: entry.sub.url,
+                              title: entry.sub.label ?? entry.addonName,
+                              language: entry.sub.lang,
+                            }).then((next) => {
+                              if (next) {
+                                void saveTrackPreference(
+                                  {
+                                    subtitle_mode: "addon",
+                                    subtitle_track_id: null,
+                                    subtitle_lang: entry.sub.lang,
+                                    addon_subtitle_url: entry.sub.url,
+                                  },
+                                  next,
+                                  entry.sub.url
+                                );
+                              }
+                            });
+                            setActivePopover(null);
+                          }}
+                          className={`flex w-full items-center justify-between rounded-xl px-3 py-2 text-left text-xs transition ${
+                            selected
+                              ? "bg-white text-[#08090C] font-semibold"
+                              : "text-white/80 hover:bg-white/10"
+                          }`}
+                        >
+                          <span className="truncate">
+                            [{entry.sub.lang}] {entry.sub.label ?? entry.addonName}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </>
+                )}
+              </div>
+            </div>
+          )}
+
+          {activePopover === "speed" && (
+            <div className="apple-glass rounded-2xl p-3 shadow-2xl">
+              <div className="mb-2 flex items-center justify-between px-2">
+                <span className="text-xs font-semibold text-white">Playback Speed</span>
+                <button
+                  type="button"
+                  onClick={() => setActivePopover(null)}
+                  className="text-xs text-white/50 hover:text-white"
+                >
+                  ✕
+                </button>
+              </div>
+              <div className="grid grid-cols-3 gap-1.5">
+                {SPEED_PRESETS.map((rate) => {
+                  const selected = Math.abs(snapshot.speed - rate) < 0.01;
+                  return (
+                    <button
+                      key={rate}
+                      type="button"
+                      onClick={() => {
+                        void sendCommand({ type: "set_speed", speed: rate });
+                        setActivePopover(null);
+                      }}
+                      className={`rounded-xl py-2 text-xs font-medium transition ${
+                        selected
+                          ? "bg-white text-[#08090C] font-semibold"
+                          : "bg-white/[0.06] text-white/80 hover:bg-white/[0.14]"
+                      }`}
+                    >
+                      {rate}x
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {activePopover === "aspect" && (
+            <div className="apple-glass rounded-2xl p-3 shadow-2xl">
+              <div className="mb-2 flex items-center justify-between px-2">
+                <span className="text-xs font-semibold text-white">Aspect Ratio</span>
+                <button
+                  type="button"
+                  onClick={() => setActivePopover(null)}
+                  className="text-xs text-white/50 hover:text-white"
+                >
+                  ✕
+                </button>
+              </div>
+              <div className="space-y-1">
+                {ASPECT_OPTIONS.map((opt) => {
+                  const selected = snapshot.aspect_mode === opt.mode;
+                  return (
+                    <button
+                      key={opt.mode}
+                      type="button"
+                      onClick={() => {
+                        void sendCommand({ type: "set_aspect_mode", mode: opt.mode });
+                        setActivePopover(null);
+                      }}
+                      className={`flex w-full flex-col rounded-xl px-3 py-2 text-left transition ${
+                        selected
+                          ? "bg-white text-[#08090C]"
+                          : "text-white/80 hover:bg-white/10"
+                      }`}
+                    >
+                      <span className="text-xs font-semibold">{opt.label}</span>
+                      <span className="text-[10px] opacity-65">{opt.desc}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Bottom Floating Frosted-Glass Capsule Dock */}
+      <footer
+        className={`z-20 px-6 pb-6 pt-4 transition-opacity duration-300 ${
+          hudVisible ? "opacity-100" : "pointer-events-none opacity-0"
+        }`}
+      >
+        <div className="apple-glass mx-auto max-w-5xl rounded-2xl px-5 py-3.5 shadow-2xl">
+          {/* Custom Scrubber with Buffered Track Fill */}
+          <div className="mb-3 flex items-center gap-3">
+            <span className="w-12 text-right font-mono text-[11px] text-white/80">
+              {formatTime(effectivePosition)}
+            </span>
+            <div className="relative flex flex-1 items-center">
+              <div className="pointer-events-none h-1 w-full overflow-hidden rounded-full bg-white/20">
+                <div
+                  className="h-full bg-white/35 transition-all"
+                  style={{ width: `${bufferedPct}%` }}
+                />
+              </div>
+              <div
+                className="pointer-events-none absolute left-0 h-1 rounded-full bg-white"
+                style={{ width: `${playedPct}%` }}
+              />
+              <input
+                type="range"
+                min={0}
+                max={maxDuration}
+                step={0.25}
+                value={Math.min(effectivePosition, maxDuration)}
+                onChange={(e) => setScrubSec(Number(e.target.value))}
+                onMouseUp={(e) => {
+                  const pos = Number((e.target as HTMLInputElement).value);
+                  setScrubSec(null);
+                  void sendCommand({ type: "seek_absolute", position_sec: pos });
+                }}
+                onKeyUp={(e) => {
+                  const pos = Number((e.target as HTMLInputElement).value);
+                  setScrubSec(null);
+                  void sendCommand({ type: "seek_absolute", position_sec: pos });
+                }}
+                aria-label="Seek position"
+                className="absolute inset-0 h-4 w-full cursor-pointer opacity-0"
+              />
+            </div>
+            <span className="w-12 font-mono text-[11px] text-white/55">
+              {formatTime(snapshot.duration_sec)}
+            </span>
+          </div>
+
+          {/* Transport & Popover Pill Row */}
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2">
               <button
                 type="button"
-                onClick={() => void handleAdjustSubtitleDelay(-0.1)}
-                className="rounded px-1 hover:bg-white/15"
+                onClick={() => void handleTogglePause()}
+                className="apple-pill-cta rounded-full px-4 py-1.5 text-xs font-semibold"
+                title="Play / Pause (Space)"
               >
-                -0.1s
+                {snapshot.paused ? "▶ Play" : "❚❚ Pause"}
               </button>
-              <span className="font-mono text-neutral-300">
-                {snapshot.subtitle_delay_sec >= 0 ? "+" : ""}
-                {snapshot.subtitle_delay_sec.toFixed(1)}s
-              </span>
+
               <button
                 type="button"
-                onClick={() => void handleAdjustSubtitleDelay(0.1)}
-                className="rounded px-1 hover:bg-white/15"
+                onClick={() => void sendCommand({ type: "seek_relative", delta_sec: -10 })}
+                className="rounded-full bg-white/[0.08] px-3 py-1.5 text-xs font-medium text-white/85 transition hover:bg-white/[0.16]"
+                title="Seek -10s (ArrowLeft)"
               >
-                +0.1s
+                -10s
               </button>
+
+              <button
+                type="button"
+                onClick={() => void sendCommand({ type: "seek_relative", delta_sec: 10 })}
+                className="rounded-full bg-white/[0.08] px-3 py-1.5 text-xs font-medium text-white/85 transition hover:bg-white/[0.16]"
+                title="Seek +10s (ArrowRight)"
+              >
+                +10s
+              </button>
+
+              <div className="ml-1 flex items-center gap-2 rounded-full bg-white/[0.08] px-3 py-1">
+                <button
+                  type="button"
+                  onClick={() => void sendCommand({ type: "toggle_mute" })}
+                  className="text-xs font-medium text-white/85 hover:text-white"
+                  title="Mute (M)"
+                >
+                  {snapshot.muted ? "Muted" : "Vol"}
+                </button>
+                <input
+                  type="range"
+                  min={0}
+                  max={200}
+                  step={5}
+                  value={snapshot.muted ? 0 : Math.round(snapshot.volume)}
+                  onChange={(e) =>
+                    void sendCommand({ type: "set_volume", volume: Number(e.target.value) })
+                  }
+                  aria-label="Volume"
+                  className="h-1 w-20 cursor-pointer accent-white"
+                />
+                <span className="w-8 text-right font-mono text-[10px] text-white/65">
+                  {snapshot.muted ? "0%" : `${Math.round(snapshot.volume)}%`}
+                </span>
+              </div>
             </div>
 
-            {/* Aspect Ratio Cycle */}
-            <button
-              type="button"
-              onClick={() =>
-                void sendCommand({
-                  type: "set_aspect_mode",
-                  mode: nextAspectMode(snapshot.aspect_mode),
-                })
-              }
-              className="rounded-md border border-white/15 bg-white/10 px-2.5 py-1.5 text-xs font-medium text-neutral-100 hover:bg-white/20"
-            >
-              Aspect: {formatAspectLabel(snapshot.aspect_mode)}
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => togglePopover("audio")}
+                className={`rounded-full px-3.5 py-1.5 text-xs font-medium transition ${
+                  activePopover === "audio"
+                    ? "bg-white text-[#08090C]"
+                    : "bg-white/[0.08] text-white/85 hover:bg-white/[0.16]"
+                }`}
+                title="Audio Tracks (A)"
+              >
+                Audio
+              </button>
 
-            {/* Fullscreen Toggle */}
-            <button
-              type="button"
-              onClick={() => void handleToggleFullscreen()}
-              className="rounded-md border border-white/15 bg-white/10 px-2.5 py-1.5 text-xs font-medium text-neutral-100 hover:bg-white/20"
-              title="Toggle Fullscreen (F)"
-            >
-              {isFullscreen ? "Exit Fullscreen" : "Fullscreen"}
-            </button>
+              <button
+                type="button"
+                onClick={() => togglePopover("subtitles")}
+                className={`rounded-full px-3.5 py-1.5 text-xs font-medium transition ${
+                  activePopover === "subtitles"
+                    ? "bg-white text-[#08090C]"
+                    : "bg-white/[0.08] text-white/85 hover:bg-white/[0.16]"
+                }`}
+                title="Subtitles & Delay (S)"
+              >
+                Subtitles
+              </button>
+
+              <button
+                type="button"
+                onClick={() => togglePopover("speed")}
+                className={`rounded-full px-3.5 py-1.5 text-xs font-medium transition ${
+                  activePopover === "speed"
+                    ? "bg-white text-[#08090C]"
+                    : "bg-white/[0.08] text-white/85 hover:bg-white/[0.16]"
+                }`}
+              >
+                {snapshot.speed}x
+              </button>
+
+              <button
+                type="button"
+                onClick={() => togglePopover("aspect")}
+                className={`rounded-full px-3.5 py-1.5 text-xs font-medium transition ${
+                  activePopover === "aspect"
+                    ? "bg-white text-[#08090C]"
+                    : "bg-white/[0.08] text-white/85 hover:bg-white/[0.16]"
+                }`}
+              >
+                {formatAspectLabel(snapshot.aspect_mode)}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => void handleToggleFullscreen()}
+                className="rounded-full bg-white/[0.08] px-3.5 py-1.5 text-xs font-medium text-white/85 transition hover:bg-white/[0.16]"
+                title="Toggle Fullscreen (F)"
+              >
+                {isFullscreen ? "Exit Fullscreen" : "Fullscreen"}
+              </button>
+            </div>
           </div>
         </div>
       </footer>
     </div>
   );
 }
+
+export default PlayerOverlay;

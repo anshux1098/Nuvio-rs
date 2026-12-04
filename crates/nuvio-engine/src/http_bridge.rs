@@ -53,6 +53,9 @@ fn validate_loopback_host(headers: &HeaderMap, expected_port: Option<u16>) -> Re
         return Ok(());
     };
     let Some(host) = headers.get(HOST).and_then(|v| v.to_str().ok()) else {
+        eprintln!(
+            "[http-bridge] 403 Forbidden: missing or non-ASCII Host header (expected port {port})"
+        );
         return Err(StatusCode::FORBIDDEN);
     };
     let expected_ip = format!("127.0.0.1:{port}");
@@ -60,6 +63,9 @@ fn validate_loopback_host(headers: &HeaderMap, expected_port: Option<u16>) -> Re
     if host.eq_ignore_ascii_case(&expected_ip) || host.eq_ignore_ascii_case(&expected_localhost) {
         Ok(())
     } else {
+        eprintln!(
+            "[http-bridge] 403 Forbidden: rejected Host '{host}' (expected '{expected_ip}' or '{expected_localhost}')"
+        );
         Err(StatusCode::FORBIDDEN)
     }
 }
@@ -236,7 +242,13 @@ async fn handle_stream(
     let (mut reader, total_len, content_type) = match open_session_reader(&state, &session_id).await
     {
         Ok(res) => res,
-        Err(status) => return status.into_response(),
+        Err(status) => {
+            if status == StatusCode::NOT_FOUND {
+                let prefix: String = session_id.chars().take(8).collect();
+                eprintln!("[http-bridge] 404 Not Found: GET /stream/{prefix}...");
+            }
+            return status.into_response();
+        }
     };
 
     let mut resp_headers = HeaderMap::new();
@@ -302,6 +314,8 @@ async fn handle_stats(
             return (StatusCode::OK, Json(stats)).into_response();
         }
     }
+    let prefix: String = session_id.chars().take(8).collect();
+    eprintln!("[http-bridge] 404 Not Found: GET /stats/{prefix}...");
     StatusCode::NOT_FOUND.into_response()
 }
 

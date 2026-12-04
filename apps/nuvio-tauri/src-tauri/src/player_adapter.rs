@@ -583,15 +583,28 @@ pub async fn player_command<R: Runtime>(
         let mpv = app_clone.mpv();
         match command {
             PlayerCommand::LoadUrl { url } => {
+                let sanitized_target = Url::parse(&url)
+                    .map(|parsed| {
+                        let host = parsed.host_str().unwrap_or("<unknown>");
+                        match parsed.port() {
+                            Some(port) => format!("{}://{host}:{port}", parsed.scheme()),
+                            None => format!("{}://{host}", parsed.scheme()),
+                        }
+                    })
+                    .unwrap_or_else(|_| "<invalid-url>".to_string());
+                eprintln!("[nuvio-player] LoadUrl target={sanitized_target}");
                 let (keepaspect, panscan) = current_aspect.mpv_properties();
                 mpv.set_property("keepaspect", &json!(keepaspect), MAIN_WINDOW_LABEL)?;
                 mpv.set_property("panscan", &json!(panscan), MAIN_WINDOW_LABEL)?;
                 mpv.set_property("video-unscaled", &json!("no"), MAIN_WINDOW_LABEL)?;
-                mpv.command(
+                if let Err(err) = mpv.command(
                     "loadfile",
                     &vec![json!(url), json!("replace")],
                     MAIN_WINDOW_LABEL,
-                )?;
+                ) {
+                    eprintln!("[nuvio-player] mpv loadfile failed for {sanitized_target}: {err:?}");
+                    return Err(err);
+                }
                 mpv.set_property("pause", &json!(false), MAIN_WINDOW_LABEL)?;
             }
             PlayerCommand::TogglePause => {
@@ -708,6 +721,7 @@ pub async fn destroy_player_if_initialized<R: Runtime>(
     app: &AppHandle<R>,
 ) -> Result<(), PlayerErrorPayload> {
     let state = app.state::<PlayerSessionState>();
+    let _init_guard = state.init_lock.lock().await;
     state.cancel_emitter();
     if !state.is_initialized() {
         return Ok(());

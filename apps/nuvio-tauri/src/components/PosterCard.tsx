@@ -10,31 +10,32 @@ export function PosterCard({ item, onSelect }: PosterCardProps) {
     <button
       type="button"
       onClick={() => onSelect(item.type, item.id)}
-      className="group flex w-36 shrink-0 flex-col text-left focus:outline-none sm:w-40"
+      className="group flex w-[168px] shrink-0 flex-col text-left focus:outline-none"
     >
-      <div className="relative aspect-[2/3] w-full overflow-hidden rounded-xl border border-white/10 bg-white/5 transition duration-200 group-hover:-translate-y-0.5 group-hover:border-sky-400/60 group-hover:shadow-lg group-hover:shadow-sky-950/40">
+      <div className="apple-card-hover relative aspect-[2/3] w-full overflow-hidden rounded-2xl bg-white/[0.06] ring-1 ring-white/[0.08] group-hover:ring-white/25 group-focus-visible:ring-2 group-focus-visible:ring-[#0A84FF]">
         {item.poster ? (
           <img
             src={item.poster}
             alt={item.name}
             loading="lazy"
-            className="h-full w-full object-cover transition duration-300 group-hover:scale-105"
+            decoding="async"
+            className="h-full w-full object-cover"
           />
         ) : (
-          <div className="flex h-full w-full items-center justify-center p-3 text-center text-xs text-neutral-500">
+          <div className="flex h-full w-full items-center justify-center p-4 text-center text-xs font-medium text-white/45">
             {item.name}
           </div>
         )}
         {item.imdbRating && (
-          <span className="absolute top-2 right-2 rounded bg-black/75 px-1.5 py-0.5 text-[10px] font-semibold text-amber-300 backdrop-blur-sm">
+          <span className="absolute top-2.5 right-2.5 rounded-full bg-black/65 px-2 py-0.5 text-[10px] font-semibold text-white/95 backdrop-blur-md">
             ★ {item.imdbRating}
           </span>
         )}
       </div>
-      <p className="mt-2 truncate text-xs font-medium text-neutral-100 group-hover:text-white">
+      <p className="mt-2.5 truncate text-[13px] font-medium text-[#F5F5F7] transition group-hover:text-white">
         {item.name}
       </p>
-      <p className="truncate text-[11px] text-neutral-500">
+      <p className="truncate text-[12px] text-white/50">
         {[item.releaseInfo, item.type].filter(Boolean).join(" · ")}
       </p>
     </button>

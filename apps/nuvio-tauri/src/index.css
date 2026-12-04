@@ -1,1 +1,85 @@
 @import "tailwindcss";
+
+:root {
+  --bg-canvas: #08090C;
+  --bg-elevated: rgba(255, 255, 255, 0.06);
+  --bg-glass: rgba(18, 20, 26, 0.72);
+  --border-specular: rgba(255, 255, 255, 0.12);
+  --accent-primary: #FFFFFF;
+  --accent-blue: #0A84FF;
+  --text-primary: #F5F5F7;
+  --text-secondary: rgba(235, 235, 245, 0.62);
+  --ease-apple: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  font-family: "Segoe UI Variable Display", "Segoe UI", -apple-system, BlinkMacSystemFont, sans-serif;
+  color: var(--text-primary);
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+}
+
+input,
+textarea,
+select {
+  user-select: text;
+}
+
+.apple-glass {
+  background-color: var(--bg-glass);
+  backdrop-filter: blur(28px) saturate(180%);
+  -webkit-backdrop-filter: blur(28px) saturate(180%);
+  border: 1px solid var(--border-specular);
+}
+
+.apple-pill-cta {
+  background-color: var(--accent-primary);
+  color: var(--bg-canvas);
+  transition: transform 220ms var(--ease-apple), background-color 180ms ease;
+}
+
+.apple-pill-cta:hover {
+  background-color: #E8E8ED;
+  transform: scale(1.03);
+}
+
+.apple-card-hover {
+  transition: transform 240ms var(--ease-apple), box-shadow 240ms var(--ease-apple), border-color 240ms var(--ease-apple);
+}
+
+.apple-card-hover:hover,
+.apple-card-hover:focus-visible {
+  transform: scale(1.04);
+  box-shadow: 0 20px 40px -12px rgba(0, 0, 0, 0.7);
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.14);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.28);
+}

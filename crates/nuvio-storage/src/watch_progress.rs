@@ -21,6 +21,8 @@ pub struct WatchProgressEntry {
     pub video_id: String,
     pub title: String,
     pub poster: Option<String>,
+    #[serde(default)]
+    pub backdrop: Option<String>,
     pub season_number: Option<i32>,
     pub episode_number: Option<i32>,
     pub episode_title: Option<String>,
@@ -39,6 +41,8 @@ pub struct UpsertWatchProgress {
     pub video_id: String,
     pub title: String,
     pub poster: Option<String>,
+    #[serde(default)]
+    pub backdrop: Option<String>,
     pub season_number: Option<i32>,
     pub episode_number: Option<i32>,
     pub episode_title: Option<String>,
@@ -93,14 +97,15 @@ fn map_progress_row(row: &Row<'_>) -> rusqlite::Result<WatchProgressEntry> {
         video_id: row.get(4)?,
         title: row.get(5)?,
         poster: row.get(6)?,
-        season_number: row.get(7)?,
-        episode_number: row.get(8)?,
-        episode_title: row.get(9)?,
-        position_ms: row.get(10)?,
-        duration_ms: row.get(11)?,
-        progress_percent: row.get(12)?,
-        is_completed: row.get::<_, i64>(13)? != 0,
-        last_updated_epoch_ms: row.get(14)?,
+        backdrop: row.get(7)?,
+        season_number: row.get(8)?,
+        episode_number: row.get(9)?,
+        episode_title: row.get(10)?,
+        position_ms: row.get(11)?,
+        duration_ms: row.get(12)?,
+        progress_percent: row.get(13)?,
+        is_completed: row.get::<_, i64>(14)? != 0,
+        last_updated_epoch_ms: row.get(15)?,
     })
 }
 
@@ -140,14 +145,15 @@ impl WatchProgressRepository {
                     "
                     INSERT INTO watch_progress (
                         profile_id, progress_key, content_id, content_type, video_id,
-                        title, poster, season_number, episode_number, episode_title,
+                        title, poster, backdrop, season_number, episode_number, episode_title,
                         position_ms, duration_ms, progress_percent, is_completed,
                         last_updated_epoch_ms
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
                     ON CONFLICT(profile_id, progress_key) DO UPDATE SET
                         video_id = excluded.video_id,
                         title = excluded.title,
                         poster = excluded.poster,
+                        backdrop = COALESCE(excluded.backdrop, watch_progress.backdrop),
                         episode_title = excluded.episode_title,
                         position_ms = excluded.position_ms,
                         duration_ms = excluded.duration_ms,
@@ -163,6 +169,7 @@ impl WatchProgressRepository {
                         input.video_id,
                         input.title,
                         input.poster,
+                        input.backdrop,
                         input.season_number,
                         input.episode_number,
                         input.episode_title,
@@ -182,6 +189,7 @@ impl WatchProgressRepository {
                     video_id: input.video_id,
                     title: input.title,
                     poster: input.poster,
+                    backdrop: input.backdrop,
                     season_number: input.season_number,
                     episode_number: input.episode_number,
                     episode_title: input.episode_title,
@@ -206,7 +214,7 @@ impl WatchProgressRepository {
                 conn.query_row(
                     "
                     SELECT profile_id, progress_key, content_id, content_type, video_id,
-                           title, poster, season_number, episode_number, episode_title,
+                           title, poster, backdrop, season_number, episode_number, episode_title,
                            position_ms, duration_ms, progress_percent, is_completed,
                            last_updated_epoch_ms
                     FROM watch_progress
@@ -231,7 +239,7 @@ impl WatchProgressRepository {
                 let mut stmt = conn.prepare(
                     "
                     SELECT profile_id, progress_key, content_id, content_type, video_id,
-                           title, poster, season_number, episode_number, episode_title,
+                           title, poster, backdrop, season_number, episode_number, episode_title,
                            position_ms, duration_ms, progress_percent, is_completed,
                            last_updated_epoch_ms
                     FROM watch_progress
@@ -254,7 +262,7 @@ impl WatchProgressRepository {
                 let mut stmt = conn.prepare(
                     "
                     SELECT profile_id, progress_key, content_id, content_type, video_id,
-                           title, poster, season_number, episode_number, episode_title,
+                           title, poster, backdrop, season_number, episode_number, episode_title,
                            position_ms, duration_ms, progress_percent, is_completed,
                            last_updated_epoch_ms
                     FROM watch_progress

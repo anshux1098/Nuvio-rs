@@ -1,12 +1,11 @@
-import { useCallback, useEffect, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { AddonsView } from "./components/AddonsView";
 import { DetailView } from "./components/DetailView";
 import { HomeView } from "./components/HomeView";
 import { LibraryView } from "./components/LibraryView";
-import { PlayerOverlay } from "./components/PlayerOverlay";
 import { SearchView } from "./components/SearchView";
-import { SettingsView } from "./components/SettingsView";
+import { Titlebar, type NavTab } from "./components/Titlebar";
 import { DEFAULT_SUBTITLE_STYLE } from "./types/player";
 import type {
   BootstrapPayload,
@@ -15,7 +14,8 @@ import type {
   WatchProgressEntry,
 } from "./types/stremio";
 
-type NavTab = "home" | "search" | "library" | "addons" | "settings";
+const PlayerOverlay = lazy(() => import("./components/PlayerOverlay"));
+const SettingsView = lazy(() => import("./components/SettingsView"));
 
 const DEFAULT_PLAYER_SETTINGS: PlayerSettings = {
   default_aspect_mode: "fit",
@@ -33,6 +33,7 @@ interface DetailRoute {
 }
 
 const SAMPLE_HLS_URL = "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8";
+const TAB_ORDER: NavTab[] = ["home", "search", "library", "addons", "settings"];
 
 export function App() {
   const [bootstrap, setBootstrap] = useState<BootstrapPayload | null>(null);
@@ -42,13 +43,13 @@ export function App() {
   const [activeTab, setActiveTab] = useState<NavTab>("home");
   const [detailRoute, setDetailRoute] = useState<DetailRoute | null>(null);
   const [playerTarget, setPlayerTarget] = useState<PlayerLaunchTarget | null>(null);
+  const [scrolled, setScrolled] = useState(false);
 
-  const [creatingProfile, setCreatingProfile] = useState(false);
-  const [newProfileName, setNewProfileName] = useState("");
+  const scrollContainerRef = useRef<HTMLElement | null>(null);
 
-  // Window background rule: opaque #0B0D12 while browsing, transparent ONLY when PlayerOverlay is open.
+  // Strict transparent-root rule: opaque #08090C while browsing, transparent ONLY when PlayerOverlay is open.
   useEffect(() => {
-    const bg = playerTarget ? "transparent" : "#0B0D12";
+    const bg = playerTarget ? "transparent" : "#08090C";
     document.documentElement.style.backgroundColor = bg;
     document.body.style.backgroundColor = bg;
   }, [playerTarget]);
@@ -69,6 +70,52 @@ export function App() {
     void refreshBootstrap();
   }, [refreshBootstrap]);
 
+  // Reset scroll state on route/tab switch
+  useEffect(() => {
+    const el = scrollContainerRef.current;
+    if (el) {
+      el.scrollTop = 0;
+      setScrolled(false);
+    }
+  }, [activeTab, detailRoute]);
+
+  // Global keyboard shortcuts while browsing (ignored inside inputs or when PlayerOverlay is open)
+  useEffect(() => {
+    if (playerTarget) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      const el = event.target as HTMLElement | null;
+      if (
+        el &&
+        (el.tagName === "INPUT" ||
+          el.tagName === "TEXTAREA" ||
+          el.tagName === "SELECT" ||
+          el.isContentEditable)
+      ) {
+        return;
+      }
+      if (event.metaKey || event.ctrlKey || event.altKey) return;
+
+      if (event.key === "/") {
+        event.preventDefault();
+        setDetailRoute(null);
+        setActiveTab("search");
+      } else if (event.key === "Escape" && detailRoute) {
+        event.preventDefault();
+        setDetailRoute(null);
+      } else if (event.key >= "1" && event.key <= "5") {
+        const nextTab = TAB_ORDER[Number(event.key) - 1];
+        if (nextTab) {
+          event.preventDefault();
+          setDetailRoute(null);
+          setActiveTab(nextTab);
+        }
+      }
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [detailRoute, playerTarget]);
+
   const handleProfileSwitch = async (profileIndex: number) => {
     try {
       const next = await invoke<BootstrapPayload>("profile_switch", { profileIndex });
@@ -79,25 +126,19 @@ export function App() {
     }
   };
 
-  const handleCreateProfile = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const trimmed = newProfileName.trim();
-    if (!trimmed) return;
+  const handleCreateProfile = async (name: string) => {
     try {
       const next = await invoke<BootstrapPayload>("profile_create", {
-        name: trimmed,
+        name,
         usesPrimaryAddons: true,
       });
       setBootstrap(next);
-      setNewProfileName("");
-      setCreatingProfile(false);
     } catch (err) {
       setBootError(typeof err === "string" ? err : "Failed to create profile");
     }
   };
 
   const handleResumeProgress = async (entry: WatchProgressEntry) => {
-    // Open Detail screen so user can pick a stream, or resolve stream directly if HTTP stream is available
     try {
       const groups = await invoke<{ streams: { url: string | null }[] }[]>("streams_fetch", {
         mediaType: entry.content_type,
@@ -123,6 +164,7 @@ export function App() {
           videoId: entry.video_id,
           imdbId: entry.content_id.startsWith("tt") ? entry.content_id : null,
           poster: entry.poster,
+          backdrop: entry.backdrop,
           seasonNumber: entry.season_number,
           episodeNumber: entry.episode_number,
           episodeTitle: entry.episode_title,
@@ -137,145 +179,67 @@ export function App() {
     setDetailRoute({ mediaType: entry.content_type, id: entry.content_id });
   };
 
+  const handleLaunchTestPlayer = useCallback(() => {
+    setPlayerTarget({
+      url: SAMPLE_HLS_URL,
+      title: "Test Player",
+      subtitle: "Direct URL / HLS Diagnostics",
+      contentId: "",
+      contentType: "movie",
+      videoId: "",
+      poster: null,
+      backdrop: null,
+      seasonNumber: null,
+      episodeNumber: null,
+      episodeTitle: null,
+      resumePositionMs: 0,
+      showTestBar: true,
+    });
+  }, []);
+
   const handleClosePlayer = useCallback(() => {
     setPlayerTarget(null);
     void refreshBootstrap();
   }, [refreshBootstrap]);
 
+  // Transparent native libmpv mode: hide titlebar & browse views completely.
   if (playerTarget) {
     return (
-      <PlayerOverlay
-        target={playerTarget}
-        settings={bootstrap?.settings ?? DEFAULT_PLAYER_SETTINGS}
-        traktConnected={bootstrap?.trakt_connected ?? false}
-        onClose={handleClosePlayer}
-      />
+      <Suspense fallback={null}>
+        <PlayerOverlay
+          target={playerTarget}
+          settings={bootstrap?.settings ?? DEFAULT_PLAYER_SETTINGS}
+          traktConnected={bootstrap?.trakt_connected ?? false}
+          onClose={handleClosePlayer}
+        />
+      </Suspense>
     );
   }
 
-  const navItems: { id: NavTab; label: string }[] = [
-    { id: "home", label: "Home" },
-    { id: "search", label: "Search" },
-    { id: "library", label: "Library" },
-    { id: "addons", label: "Addons" },
-    { id: "settings", label: "Settings" },
-  ];
-
   return (
-    <div className="flex h-screen w-screen overflow-hidden bg-[#0B0D12] text-neutral-100">
-      {/* Sidebar Rail */}
-      <aside className="flex w-56 shrink-0 flex-col justify-between border-r border-white/10 bg-[#0F1219] p-4">
-        <div className="space-y-6">
-          <div className="px-2 pt-1">
-            <p className="text-lg font-bold tracking-tight text-white">nuvio</p>
-            <p className="text-[11px] text-neutral-500">Rust + Tauri v2</p>
-          </div>
+    <div className="relative flex h-screen w-screen flex-col overflow-hidden bg-[#08090C] text-[#F5F5F7]">
+      <Titlebar
+        activeTab={activeTab}
+        inDetail={detailRoute !== null}
+        scrolled={scrolled}
+        profiles={bootstrap?.profiles ?? []}
+        activeProfile={bootstrap?.active_profile ?? null}
+        onSelectTab={(tab) => {
+          setDetailRoute(null);
+          setActiveTab(tab);
+        }}
+        onBack={() => setDetailRoute(null)}
+        onSwitchProfile={(idx) => void handleProfileSwitch(idx)}
+        onCreateProfile={handleCreateProfile}
+      />
 
-          <nav className="space-y-1">
-            {navItems.map((item) => {
-              const active = !detailRoute && activeTab === item.id;
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => {
-                    setDetailRoute(null);
-                    setActiveTab(item.id);
-                  }}
-                  className={`flex w-full items-center rounded-xl px-3 py-2.5 text-sm font-medium transition ${
-                    active
-                      ? "bg-sky-500/15 text-sky-300"
-                      : "text-neutral-400 hover:bg-white/5 hover:text-neutral-100"
-                  }`}
-                >
-                  {item.label}
-                </button>
-              );
-            })}
-          </nav>
-        </div>
-
-        {/* Profile Switcher & Test Player */}
-        <div className="space-y-3 border-t border-white/10 pt-4">
-          {bootstrap && (
-            <div className="space-y-2">
-              <div className="flex items-center justify-between">
-                <span className="text-[11px] font-semibold uppercase tracking-wider text-neutral-500">
-                  Profile
-                </span>
-                {bootstrap.profiles.length < 6 && (
-                  <button
-                    type="button"
-                    onClick={() => setCreatingProfile((v) => !v)}
-                    className="text-[11px] text-sky-400 hover:text-sky-300"
-                  >
-                    {creatingProfile ? "Cancel" : "+ New"}
-                  </button>
-                )}
-              </div>
-
-              <select
-                value={bootstrap.active_profile.profile_index}
-                onChange={(e) => void handleProfileSwitch(Number(e.target.value))}
-                aria-label="Active profile"
-                className="w-full rounded-lg border border-white/10 bg-[#0B0D12] px-2.5 py-1.5 text-xs text-neutral-200 outline-none focus:border-sky-400"
-              >
-                {bootstrap.profiles.map((p) => (
-                  <option key={p.profile_index} value={p.profile_index}>
-                    {p.name}
-                  </option>
-                ))}
-              </select>
-
-              {creatingProfile && (
-                <form onSubmit={(e) => void handleCreateProfile(e)} className="flex gap-1.5">
-                  <input
-                    type="text"
-                    value={newProfileName}
-                    onChange={(e) => setNewProfileName(e.target.value)}
-                    placeholder="Profile name"
-                    className="min-w-0 flex-1 rounded border border-white/15 bg-[#0B0D12] px-2 py-1 text-xs text-white outline-none"
-                  />
-                  <button
-                    type="submit"
-                    className="rounded bg-sky-500 px-2 py-1 text-xs font-semibold text-neutral-950"
-                  >
-                    Add
-                  </button>
-                </form>
-              )}
-            </div>
-          )}
-
-          <button
-            type="button"
-            onClick={() =>
-              setPlayerTarget({
-                url: SAMPLE_HLS_URL,
-                title: "Test Player",
-                subtitle: "Direct URL / HLS Spike",
-                contentId: "",
-                contentType: "movie",
-                videoId: "",
-                poster: null,
-                seasonNumber: null,
-                episodeNumber: null,
-                episodeTitle: null,
-                resumePositionMs: 0,
-                showTestBar: true,
-              })
-            }
-            className="w-full rounded-xl border border-white/10 bg-white/[0.04] px-3 py-2 text-xs font-medium text-neutral-300 transition hover:border-sky-400/50 hover:text-white"
-          >
-            Test Player
-          </button>
-        </div>
-      </aside>
-
-      {/* Main Content */}
-      <main className="flex-1 overflow-y-auto px-8 pt-6">
+      <main
+        ref={scrollContainerRef}
+        onScroll={(e) => setScrolled(e.currentTarget.scrollTop > 24)}
+        className="flex-1 overflow-y-auto"
+      >
         {bootError && (
-          <div className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-red-500/40 bg-red-950/40 px-4 py-3 text-xs text-red-200">
+          <div className="mx-10 mt-14 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-red-500/30 bg-red-950/30 px-5 py-3 text-xs text-red-200">
             <span>{bootError}</span>
             <button
               type="button"
@@ -283,7 +247,7 @@ export function App() {
                 setLoading(true);
                 void refreshBootstrap(true);
               }}
-              className="rounded-lg border border-red-400/40 bg-red-500/20 px-3 py-1 font-semibold text-red-100 hover:bg-red-500/30"
+              className="rounded-full bg-red-500/20 px-3.5 py-1 font-semibold text-red-100 hover:bg-red-500/30"
             >
               Retry
             </button>
@@ -291,21 +255,21 @@ export function App() {
         )}
 
         {loading ? (
-          <div className="space-y-6">
-            <div className="h-64 animate-pulse rounded-2xl bg-white/[0.04]" />
-            <div className="flex gap-4">
+          <div className="space-y-8">
+            <div className="h-[56vh] min-h-[440px] w-full animate-pulse bg-white/[0.03]" />
+            <div className="flex gap-5 px-10">
               {Array.from({ length: 6 }).map((_, i) => (
                 <div
                   key={i}
-                  className="aspect-[2/3] w-40 animate-pulse rounded-xl bg-white/[0.04]"
+                  className="aspect-[2/3] w-[168px] shrink-0 animate-pulse rounded-2xl bg-white/[0.05]"
                 />
               ))}
             </div>
           </div>
         ) : !bootstrap ? (
-          <div className="rounded-2xl border border-red-500/30 bg-red-950/20 p-6 text-sm text-neutral-200">
+          <div className="mx-10 mt-20 max-w-xl rounded-2xl border border-red-500/30 bg-red-950/20 p-6 text-sm text-white/85">
             <p className="font-semibold text-red-200">Unable to load Nuvio</p>
-            <p className="mt-1 text-xs text-neutral-400">
+            <p className="mt-1 text-xs text-white/55">
               {bootError ?? "Bootstrap returned no data."}
             </p>
             <button
@@ -314,7 +278,7 @@ export function App() {
                 setLoading(true);
                 void refreshBootstrap(true);
               }}
-              className="mt-4 rounded-lg bg-sky-500 px-4 py-2 text-xs font-semibold text-neutral-950 hover:bg-sky-400"
+              className="apple-pill-cta mt-4 rounded-full px-5 py-2 text-xs font-semibold"
             >
               Retry
             </button>
@@ -334,8 +298,10 @@ export function App() {
           <HomeView
             addons={bootstrap.addons}
             continueWatching={bootstrap.continue_watching}
+            libraryItems={bootstrap.library_items}
             onOpenDetail={(mediaType, id) => setDetailRoute({ mediaType, id })}
             onResumeProgress={(entry) => void handleResumeProgress(entry)}
+            onLibraryChanged={() => void refreshBootstrap()}
             onRetry={() => void refreshBootstrap(true)}
             onOpenAddons={() => {
               setDetailRoute(null);
@@ -359,13 +325,26 @@ export function App() {
             onAddonsChanged={() => void refreshBootstrap()}
           />
         ) : (
-          <SettingsView
-            initialSettings={bootstrap.settings}
-            onSettingsChanged={(next) =>
-              setBootstrap((prev) => (prev ? { ...prev, settings: next } : prev))
+          <Suspense
+            fallback={
+              <div className="mx-auto max-w-5xl px-10 pt-20">
+                <div className="h-64 animate-pulse rounded-2xl bg-white/[0.04]" />
+              </div>
             }
-            onTraktChanged={() => void refreshBootstrap()}
-          />
+          >
+            <SettingsView
+              initialSettings={bootstrap.settings}
+              profiles={bootstrap.profiles}
+              activeProfile={bootstrap.active_profile}
+              onSettingsChanged={(next) =>
+                setBootstrap((prev) => (prev ? { ...prev, settings: next } : prev))
+              }
+              onTraktChanged={() => void refreshBootstrap()}
+              onSwitchProfile={(idx) => void handleProfileSwitch(idx)}
+              onCreateProfile={handleCreateProfile}
+              onLaunchTestPlayer={handleLaunchTestPlayer}
+            />
+          </Suspense>
         )}
       </main>
     </div>

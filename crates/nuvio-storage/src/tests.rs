@@ -138,6 +138,7 @@ async fn watch_progress_enforces_thresholds_and_completion() {
                 video_id: "tt1".into(),
                 title: "Movie".into(),
                 poster: None,
+                backdrop: None,
                 season_number: None,
                 episode_number: None,
                 episode_title: None,
@@ -161,6 +162,7 @@ async fn watch_progress_enforces_thresholds_and_completion() {
                 video_id: "tt2".into(),
                 title: "Placeholder".into(),
                 poster: None,
+                backdrop: None,
                 season_number: None,
                 episode_number: None,
                 episode_title: None,
@@ -184,6 +186,7 @@ async fn watch_progress_enforces_thresholds_and_completion() {
                 video_id: "tt0944947:1:2".into(),
                 title: "Show".into(),
                 poster: None,
+                backdrop: Some("https://img.example/ep2-still.jpg".into()),
                 season_number: Some(1),
                 episode_number: Some(2),
                 episode_title: Some("Ep 2".into()),
@@ -197,8 +200,17 @@ async fn watch_progress_enforces_thresholds_and_completion() {
         .unwrap()
         .expect("stored");
     assert_eq!(ep.progress_key, "tt0944947_s1e2");
+    assert_eq!(
+        ep.backdrop.as_deref(),
+        Some("https://img.example/ep2-still.jpg")
+    );
     assert!(!ep.is_completed);
-    assert_eq!(wp.list_continue_watching(1).await.unwrap().len(), 1);
+    let cw = wp.list_continue_watching(1).await.unwrap();
+    assert_eq!(cw.len(), 1);
+    assert_eq!(
+        cw[0].backdrop.as_deref(),
+        Some("https://img.example/ep2-still.jpg")
+    );
 
     // >= 90% -> auto-completed and excluded from Continue Watching
     let finished = wp
@@ -210,6 +222,7 @@ async fn watch_progress_enforces_thresholds_and_completion() {
                 video_id: "tt0944947:1:2".into(),
                 title: "Show".into(),
                 poster: None,
+                backdrop: None,
                 season_number: Some(1),
                 episode_number: Some(2),
                 episode_title: Some("Ep 2".into()),
@@ -502,4 +515,111 @@ async fn trakt_secrets_encrypt_with_dpapi_and_migrate_plaintext() {
     assert!(migrated_dto.client_secret.starts_with("dpapi:v1:"));
     assert!(migrated_dto.access_token.starts_with("dpapi:v1:"));
     assert!(migrated_dto.refresh_token.starts_with("dpapi:v1:"));
+}
+
+#[tokio::test]
+async fn watch_progress_backdrop_persists_and_migrates_v1_schema() {
+    let dir = std::env::temp_dir().join(format!("nuvio-v1-mig-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("legacy_v1.db");
+    let _ = std::fs::remove_file(&db_path);
+
+    // Seed a legacy v1 SQLite database without the `backdrop` column.
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "
+            CREATE TABLE profiles (
+                profile_index INTEGER PRIMARY KEY,
+                name TEXT NOT NULL,
+                avatar_color_hex TEXT NOT NULL DEFAULT '#1E88E5',
+                avatar_id TEXT,
+                avatar_url TEXT,
+                uses_primary_addons INTEGER NOT NULL DEFAULT 0,
+                pin_enabled INTEGER NOT NULL DEFAULT 0,
+                is_active INTEGER NOT NULL DEFAULT 1,
+                created_at_ms INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL
+            );
+            INSERT INTO profiles (profile_index, name, created_at_ms, updated_at_ms)
+            VALUES (1, 'Default', 1, 1);
+
+            CREATE TABLE watch_progress (
+                profile_id INTEGER NOT NULL,
+                progress_key TEXT NOT NULL,
+                content_id TEXT NOT NULL,
+                content_type TEXT NOT NULL,
+                video_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                poster TEXT,
+                season_number INTEGER,
+                episode_number INTEGER,
+                episode_title TEXT,
+                position_ms INTEGER NOT NULL,
+                duration_ms INTEGER NOT NULL,
+                progress_percent REAL NOT NULL,
+                is_completed INTEGER NOT NULL DEFAULT 0,
+                last_updated_epoch_ms INTEGER NOT NULL,
+                PRIMARY KEY (profile_id, progress_key)
+            );
+            INSERT INTO watch_progress (
+                profile_id, progress_key, content_id, content_type, video_id,
+                title, poster, position_ms, duration_ms, progress_percent,
+                is_completed, last_updated_epoch_ms
+            ) VALUES (
+                1, 'tt0133093', 'tt0133093', 'movie', 'tt0133093',
+                'The Matrix', 'https://img/poster.jpg', 300000, 7200000, 4.16, 0, 500
+            );
+            PRAGMA user_version = 1;
+            ",
+        )
+        .unwrap();
+    }
+
+    // Opening via StorageDatabase should transparently run v2 migration without losing rows.
+    let db = StorageDatabase::open(&db_path).await.expect("open and migrate v1 db");
+    let wp = WatchProgressRepository::new(db);
+    let legacy = wp
+        .get_progress(1, "tt0133093")
+        .await
+        .unwrap()
+        .expect("legacy row preserved");
+    assert_eq!(legacy.poster.as_deref(), Some("https://img/poster.jpg"));
+    assert_eq!(legacy.backdrop, None);
+
+    let updated = wp
+        .upsert_progress(
+            1,
+            UpsertWatchProgress {
+                content_id: "tt0133093".into(),
+                content_type: "movie".into(),
+                video_id: "tt0133093".into(),
+                title: "The Matrix".into(),
+                poster: Some("https://img/poster.jpg".into()),
+                backdrop: Some("https://img/backdrop-16x9.jpg".into()),
+                season_number: None,
+                episode_number: None,
+                episode_title: None,
+                position_ms: 450_000,
+                duration_ms: 7_200_000,
+                is_ended: false,
+                last_updated_epoch_ms: Some(600),
+            },
+        )
+        .await
+        .unwrap()
+        .expect("updated row");
+    assert_eq!(
+        updated.backdrop.as_deref(),
+        Some("https://img/backdrop-16x9.jpg")
+    );
+
+    let cw = wp.list_continue_watching(1).await.unwrap();
+    assert_eq!(cw.len(), 1);
+    assert_eq!(
+        cw[0].backdrop.as_deref(),
+        Some("https://img/backdrop-16x9.jpg")
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

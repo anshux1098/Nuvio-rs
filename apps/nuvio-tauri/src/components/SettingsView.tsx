@@ -1,19 +1,41 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type { AssOverrideMode, AspectMode, SubtitleStyle } from "../types/player";
 import { DEFAULT_SUBTITLE_STYLE } from "../types/player";
 import type {
   PlayerSettings,
+  ProfileRecord,
+  TorrentCacheStats,
   TraktDeviceCode,
   TraktDevicePollResponse,
   TraktStatusResponse,
 } from "../types/stremio";
 
+type SettingsSection =
+  | "playback"
+  | "p2p"
+  | "integrations"
+  | "profiles"
+  | "diagnostics";
+
 interface SettingsViewProps {
   initialSettings: PlayerSettings;
+  profiles: ProfileRecord[];
+  activeProfile: ProfileRecord;
   onSettingsChanged: (next: PlayerSettings) => void;
   onTraktChanged: () => void;
+  onSwitchProfile: (profileIndex: number) => void;
+  onCreateProfile: (name: string) => Promise<void>;
+  onLaunchTestPlayer: () => void;
 }
+
+const SECTION_ITEMS: { id: SettingsSection; label: string }[] = [
+  { id: "playback", label: "Playback & Subtitles" },
+  { id: "p2p", label: "P2P & Cache" },
+  { id: "integrations", label: "Integrations" },
+  { id: "profiles", label: "Profiles" },
+  { id: "diagnostics", label: "Diagnostics" },
+];
 
 const AUTO_SKIP_OPTIONS: { value: string; label: string; desc: string }[] = [
   { value: "intro", label: "Intro", desc: "Opening credits / theme song" },
@@ -21,14 +43,23 @@ const AUTO_SKIP_OPTIONS: { value: string; label: string; desc: string }[] = [
   { value: "outro", label: "Outro", desc: "End credits" },
 ];
 
-/** Converts `#AARRGGBB` or `#RRGGBB` to CSS `rgba(...)` for the live subtitle preview. */
+function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  const units = ["B", "KiB", "MiB", "GiB"];
+  let value = bytes;
+  let idx = 0;
+  while (value >= 1024 && idx < units.length - 1) {
+    value /= 1024;
+    idx += 1;
+  }
+  return `${value.toFixed(idx === 0 ? 0 : 1)} ${units[idx]}`;
+}
+
 function argbHexToCss(hex: string, fallback: string): string {
   const clean = hex.trim();
   if (!clean.startsWith("#")) return fallback;
   const body = clean.slice(1);
-  if (body.length === 6) {
-    return `#${body}`;
-  }
+  if (body.length === 6) return `#${body}`;
   if (body.length === 8) {
     const a = parseInt(body.slice(0, 2), 16) / 255;
     const r = parseInt(body.slice(2, 4), 16);
@@ -41,7 +72,6 @@ function argbHexToCss(hex: string, fallback: string): string {
   return fallback;
 }
 
-/** Extracts `#RRGGBB` from `#AARRGGBB` or `#RRGGBB` for HTML color inputs. */
 function toRgbColorPicker(hex: string): string {
   const clean = hex.trim();
   if (clean.startsWith("#")) {
@@ -51,7 +81,6 @@ function toRgbColorPicker(hex: string): string {
   return "#ffffff";
 }
 
-/** Preserves existing alpha prefix when picking a new RGB hex color. */
 function mergeAlphaWithRgb(existingArgb: string, rgbHex: string): string {
   const cleanRgb = rgbHex.replace(/^#/, "");
   const cleanExisting = existingArgb.trim();
@@ -64,13 +93,28 @@ function mergeAlphaWithRgb(existingArgb: string, rgbHex: string): string {
 
 export function SettingsView({
   initialSettings,
+  profiles,
+  activeProfile,
   onSettingsChanged,
   onTraktChanged,
+  onSwitchProfile,
+  onCreateProfile,
+  onLaunchTestPlayer,
 }: SettingsViewProps) {
+  const [section, setSection] = useState<SettingsSection>("playback");
   const [draft, setDraft] = useState<PlayerSettings>(initialSettings);
   const [saving, setSaving] = useState(false);
   const [saveMessage, setSaveMessage] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
+
+  // P2P Cache stats
+  const [cacheStats, setCacheStats] = useState<TorrentCacheStats | null>(null);
+  const [clearingCache, setClearingCache] = useState(false);
+  const [cacheMsg, setCacheMsg] = useState<string | null>(null);
+
+  // Profiles form
+  const [newProfileName, setNewProfileName] = useState("");
+  const [creatingProfile, setCreatingProfile] = useState(false);
 
   // Trakt state
   const [traktStatus, setTraktStatus] = useState<TraktStatusResponse | null>(null);
@@ -86,29 +130,37 @@ export function SettingsView({
     setDraft(initialSettings);
   }, [initialSettings]);
 
-  const loadTraktStatus = async () => {
+  const loadCacheStats = useCallback(async () => {
+    try {
+      const stats = await invoke<TorrentCacheStats>("engine_cache_stats");
+      setCacheStats(stats);
+    } catch {
+      // Ignore if P2P engine is not initialized
+    }
+  }, []);
+
+  const loadTraktStatus = useCallback(async () => {
     try {
       const status = await invoke<TraktStatusResponse>("trakt_status");
       setTraktStatus(status);
-      if (status.client_id && !clientId) {
-        setClientId(status.client_id);
+      if (status.client_id) {
+        setClientId((prev) => prev || status.client_id);
       }
     } catch (err) {
       setTraktError(typeof err === "string" ? err : "Failed to load Trakt status");
     }
-  };
+  }, []);
 
   useEffect(() => {
     void loadTraktStatus();
+    void loadCacheStats();
     return () => {
       if (pollTimerRef.current !== null) {
         window.clearTimeout(pollTimerRef.current);
       }
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [loadCacheStats, loadTraktStatus]);
 
-  // Poll Trakt device token endpoint while a device code is active
   useEffect(() => {
     if (!deviceCode) return;
     let cancelled = false;
@@ -179,8 +231,7 @@ export function SettingsView({
         pollTimerRef.current = null;
       }
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [deviceCode]);
+  }, [deviceCode, loadTraktStatus, onTraktChanged]);
 
   const updateStyle = (patch: Partial<SubtitleStyle>) => {
     setDraft((prev) => ({
@@ -215,7 +266,7 @@ export function SettingsView({
       });
       setDraft(saved);
       onSettingsChanged(saved);
-      setSaveMessage("Settings saved for active profile.");
+      setSaveMessage("Saved");
     } catch (err) {
       setSaveError(typeof err === "string" ? err : "Failed to save settings");
     } finally {
@@ -223,8 +274,18 @@ export function SettingsView({
     }
   };
 
-  const handleResetSubtitleDefaults = () => {
-    updateStyle({ ...DEFAULT_SUBTITLE_STYLE });
+  const handleClearCache = async () => {
+    setClearingCache(true);
+    setCacheMsg(null);
+    try {
+      const reclaimed = await invoke<number>("engine_clear_cache");
+      setCacheMsg(`Cleared ${formatBytes(reclaimed)} from torrent cache.`);
+      await loadCacheStats();
+    } catch (err) {
+      setCacheMsg(typeof err === "string" ? err : "Failed to clear torrent cache");
+    } finally {
+      setClearingCache(false);
+    }
   };
 
   const handleStartTrakt = async () => {
@@ -261,6 +322,19 @@ export function SettingsView({
     }
   };
 
+  const handleProfileCreateSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = newProfileName.trim();
+    if (!trimmed) return;
+    setCreatingProfile(true);
+    try {
+      await onCreateProfile(trimmed);
+      setNewProfileName("");
+    } finally {
+      setCreatingProfile(false);
+    }
+  };
+
   const previewStyle = useMemo(() => {
     const s = draft.subtitle_style;
     const outlinePx = Math.max(0, Math.min(8, s.outline_width));
@@ -280,496 +354,675 @@ export function SettingsView({
   }, [draft.subtitle_style]);
 
   return (
-    <div className="mx-auto max-w-4xl space-y-6 pb-12">
-      <div className="flex flex-wrap items-center justify-between gap-4 border-b border-white/10 pb-4">
+    <div className="mx-auto max-w-5xl px-10 pt-16 pb-16">
+      <div className="mb-8 flex flex-wrap items-end justify-between gap-4">
         <div>
-          <h1 className="text-2xl font-bold text-white">Settings</h1>
-          <p className="text-xs text-neutral-400">
-            Per-profile playback preferences, subtitle styling, skip rules, P2P streaming, and Trakt sync.
+          <h1 className="text-3xl font-bold tracking-tight text-white">Settings</h1>
+          <p className="mt-1 text-xs text-white/55">
+            Active profile: <span className="font-medium text-white/85">{activeProfile.name}</span>
           </p>
         </div>
         <div className="flex items-center gap-3">
           {saveMessage && (
             <span className="text-xs font-medium text-emerald-400">{saveMessage}</span>
           )}
-          {saveError && (
-            <span className="text-xs font-medium text-red-400">{saveError}</span>
-          )}
+          {saveError && <span className="text-xs font-medium text-red-400">{saveError}</span>}
           <button
             type="button"
             disabled={saving}
             onClick={() => void handleSave()}
-            className="rounded-xl bg-sky-500 px-4 py-2 text-xs font-semibold text-neutral-950 transition hover:bg-sky-400 disabled:opacity-50"
+            className="apple-pill-cta rounded-full px-5 py-2 text-xs font-semibold disabled:opacity-50"
           >
-            {saving ? "Saving..." : "Save Settings"}
+            {saving ? "Saving..." : "Save Changes"}
           </button>
         </div>
       </div>
 
-      {/* Section 1: Playback & Subtitles */}
-      <section className="space-y-5 rounded-2xl border border-white/10 bg-[#121620] p-6">
-        <div className="flex items-center justify-between">
-          <div>
-            <h2 className="text-base font-semibold text-white">Playback & Subtitles</h2>
-            <p className="text-xs text-neutral-400">
-              Applied automatically when playback starts. Press G / H in the player to adjust delay.
-            </p>
-          </div>
-          <button
-            type="button"
-            onClick={handleResetSubtitleDefaults}
-            className="rounded-lg border border-white/10 bg-white/5 px-3 py-1.5 text-xs text-neutral-300 hover:bg-white/10"
-          >
-            Reset Style
-          </button>
-        </div>
+      <div className="grid grid-cols-1 gap-8 md:grid-cols-12">
+        {/* Left Category Rail */}
+        <aside className="space-y-1 md:col-span-3">
+          {SECTION_ITEMS.map((item) => {
+            const active = section === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => setSection(item.id)}
+                className={`flex w-full items-center rounded-xl px-3.5 py-2.5 text-left text-xs font-medium transition ${
+                  active
+                    ? "bg-white/[0.12] text-white"
+                    : "text-white/60 hover:bg-white/[0.05] hover:text-white"
+                }`}
+              >
+                {item.label}
+              </button>
+            );
+          })}
+        </aside>
 
-        <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
-          <label className="space-y-1.5 text-xs">
-            <span className="block font-medium text-neutral-300">Default Aspect Mode</span>
-            <select
-              value={draft.default_aspect_mode}
-              onChange={(e) => {
-                setDraft((prev) => ({
-                  ...prev,
-                  default_aspect_mode: e.target.value as AspectMode,
-                }));
-                setSaveMessage(null);
-              }}
-              className="w-full rounded-lg border border-white/10 bg-[#0B0D12] px-3 py-2 text-xs text-white outline-none focus:border-sky-400"
-            >
-              <option value="fit">Fit (Letterbox)</option>
-              <option value="zoom">Zoom (Crop)</option>
-              <option value="stretch">Stretch (Fill)</option>
-            </select>
-          </label>
+        {/* Right Grouped-Inset Content Pane */}
+        <div className="space-y-6 md:col-span-9">
+          {section === "playback" && (
+            <>
+              <section className="overflow-hidden rounded-2xl bg-white/[0.04] ring-1 ring-white/[0.08] divide-y divide-white/[0.06]">
+                <div className="flex items-center justify-between px-6 py-4">
+                  <div>
+                    <h2 className="text-sm font-semibold text-white">Playback & Language</h2>
+                    <p className="text-xs text-white/50">
+                      Applied automatically on launch. Press G / H in the player to nudge subtitle delay.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => updateStyle({ ...DEFAULT_SUBTITLE_STYLE })}
+                    className="rounded-full bg-white/[0.08] px-3 py-1 text-[11px] text-white/80 hover:bg-white/[0.15]"
+                  >
+                    Reset Style
+                  </button>
+                </div>
 
-          <label className="space-y-1.5 text-xs">
-            <span className="block font-medium text-neutral-300">Preferred Audio Language</span>
-            <input
-              type="text"
-              value={draft.preferred_audio_lang ?? ""}
-              onChange={(e) => {
-                setDraft((prev) => ({ ...prev, preferred_audio_lang: e.target.value || null }));
-                setSaveMessage(null);
-              }}
-              placeholder="e.g. eng, jpn"
-              className="w-full rounded-lg border border-white/10 bg-[#0B0D12] px-3 py-2 text-xs text-white placeholder-neutral-500 outline-none focus:border-sky-400"
-            />
-          </label>
+                <div className="grid grid-cols-1 gap-4 px-6 py-5 md:grid-cols-3">
+                  <label className="space-y-1.5 text-xs">
+                    <span className="block font-medium text-white/75">Default Aspect</span>
+                    <select
+                      value={draft.default_aspect_mode}
+                      onChange={(e) => {
+                        setDraft((prev) => ({
+                          ...prev,
+                          default_aspect_mode: e.target.value as AspectMode,
+                        }));
+                        setSaveMessage(null);
+                      }}
+                      className="w-full rounded-xl border border-white/[0.1] bg-[#08090C] px-3 py-2 text-xs text-white outline-none focus:border-[#0A84FF]"
+                    >
+                      <option value="fit">Fit (Letterbox)</option>
+                      <option value="zoom">Zoom (Crop)</option>
+                      <option value="stretch">Stretch (Fill)</option>
+                    </select>
+                  </label>
 
-          <label className="space-y-1.5 text-xs">
-            <span className="block font-medium text-neutral-300">Preferred Subtitle Language</span>
-            <input
-              type="text"
-              value={draft.preferred_subtitle_lang ?? ""}
-              onChange={(e) => {
-                setDraft((prev) => ({
-                  ...prev,
-                  preferred_subtitle_lang: e.target.value || null,
-                }));
-                setSaveMessage(null);
-              }}
-              placeholder="e.g. eng, spa"
-              className="w-full rounded-lg border border-white/10 bg-[#0B0D12] px-3 py-2 text-xs text-white placeholder-neutral-500 outline-none focus:border-sky-400"
-            />
-          </label>
-        </div>
+                  <label className="space-y-1.5 text-xs">
+                    <span className="block font-medium text-white/75">Audio Language</span>
+                    <input
+                      type="text"
+                      value={draft.preferred_audio_lang ?? ""}
+                      onChange={(e) => {
+                        setDraft((prev) => ({
+                          ...prev,
+                          preferred_audio_lang: e.target.value || null,
+                        }));
+                        setSaveMessage(null);
+                      }}
+                      placeholder="e.g. eng, jpn"
+                      className="w-full rounded-xl border border-white/[0.1] bg-[#08090C] px-3 py-2 text-xs text-white placeholder-white/35 outline-none focus:border-[#0A84FF]"
+                    />
+                  </label>
 
-        <div className="grid grid-cols-1 gap-4 border-t border-white/10 pt-4 md:grid-cols-2">
-          <label className="space-y-1.5 text-xs">
-            <div className="flex justify-between text-neutral-300">
-              <span>Font Size</span>
-              <span className="font-mono text-neutral-400">{draft.subtitle_style.font_size}</span>
-            </div>
-            <input
-              type="range"
-              min={6}
-              max={40}
-              step={1}
-              value={draft.subtitle_style.font_size}
-              onChange={(e) => updateStyle({ font_size: Number(e.target.value) })}
-              className="w-full accent-sky-400"
-            />
-          </label>
+                  <label className="space-y-1.5 text-xs">
+                    <span className="block font-medium text-white/75">Subtitle Language</span>
+                    <input
+                      type="text"
+                      value={draft.preferred_subtitle_lang ?? ""}
+                      onChange={(e) => {
+                        setDraft((prev) => ({
+                          ...prev,
+                          preferred_subtitle_lang: e.target.value || null,
+                        }));
+                        setSaveMessage(null);
+                      }}
+                      placeholder="e.g. eng, spa"
+                      className="w-full rounded-xl border border-white/[0.1] bg-[#08090C] px-3 py-2 text-xs text-white placeholder-white/35 outline-none focus:border-[#0A84FF]"
+                    />
+                  </label>
+                </div>
 
-          <label className="space-y-1.5 text-xs">
-            <div className="flex justify-between text-neutral-300">
-              <span>Bottom Offset</span>
-              <span className="font-mono text-neutral-400">
-                {draft.subtitle_style.bottom_offset}%
-              </span>
-            </div>
-            <input
-              type="range"
-              min={0}
-              max={100}
-              step={1}
-              value={draft.subtitle_style.bottom_offset}
-              onChange={(e) => updateStyle({ bottom_offset: Number(e.target.value) })}
-              className="w-full accent-sky-400"
-            />
-          </label>
+                <div className="grid grid-cols-1 gap-4 px-6 py-5 md:grid-cols-2">
+                  <label className="space-y-1.5 text-xs">
+                    <div className="flex justify-between text-white/75">
+                      <span>Font Size</span>
+                      <span className="font-mono text-white/50">{draft.subtitle_style.font_size}</span>
+                    </div>
+                    <input
+                      type="range"
+                      min={6}
+                      max={40}
+                      step={1}
+                      value={draft.subtitle_style.font_size}
+                      onChange={(e) => updateStyle({ font_size: Number(e.target.value) })}
+                      className="w-full accent-[#0A84FF]"
+                    />
+                  </label>
 
-          <label className="space-y-1.5 text-xs">
-            <div className="flex justify-between text-neutral-300">
-              <span>Outline Width</span>
-              <span className="font-mono text-neutral-400">
-                {draft.subtitle_style.outline_width.toFixed(1)}
-              </span>
-            </div>
-            <input
-              type="range"
-              min={0}
-              max={8}
-              step={0.5}
-              value={draft.subtitle_style.outline_width}
-              onChange={(e) => updateStyle({ outline_width: Number(e.target.value) })}
-              className="w-full accent-sky-400"
-            />
-          </label>
+                  <label className="space-y-1.5 text-xs">
+                    <div className="flex justify-between text-white/75">
+                      <span>Bottom Offset</span>
+                      <span className="font-mono text-white/50">
+                        {draft.subtitle_style.bottom_offset}%
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={100}
+                      step={1}
+                      value={draft.subtitle_style.bottom_offset}
+                      onChange={(e) => updateStyle({ bottom_offset: Number(e.target.value) })}
+                      className="w-full accent-[#0A84FF]"
+                    />
+                  </label>
 
-          <label className="space-y-1.5 text-xs">
-            <span className="block font-medium text-neutral-300">ASS/SSA Override</span>
-            <select
-              value={draft.subtitle_style.ass_override}
-              onChange={(e) =>
-                updateStyle({ ass_override: e.target.value as AssOverrideMode })
-              }
-              className="w-full rounded-lg border border-white/10 bg-[#0B0D12] px-3 py-2 text-xs text-white outline-none focus:border-sky-400"
-            >
-              <option value="no">Preserve styled ASS (no)</option>
-              <option value="scale">Scale only (scale)</option>
-              <option value="force">Force custom style (force)</option>
-            </select>
-          </label>
-        </div>
+                  <label className="space-y-1.5 text-xs">
+                    <div className="flex justify-between text-white/75">
+                      <span>Outline Width</span>
+                      <span className="font-mono text-white/50">
+                        {draft.subtitle_style.outline_width.toFixed(1)}
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={8}
+                      step={0.5}
+                      value={draft.subtitle_style.outline_width}
+                      onChange={(e) => updateStyle({ outline_width: Number(e.target.value) })}
+                      className="w-full accent-[#0A84FF]"
+                    />
+                  </label>
 
-        <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
-          <label className="space-y-1.5 text-xs">
-            <span className="block font-medium text-neutral-300">Text Color</span>
-            <div className="flex items-center gap-2">
-              <input
-                type="color"
-                value={toRgbColorPicker(draft.subtitle_style.text_color)}
-                onChange={(e) =>
-                  updateStyle({
-                    text_color: mergeAlphaWithRgb(
-                      draft.subtitle_style.text_color,
-                      e.target.value
-                    ),
-                  })
-                }
-                className="h-8 w-10 cursor-pointer rounded border border-white/10 bg-transparent"
-              />
-              <input
-                type="text"
-                value={draft.subtitle_style.text_color}
-                onChange={(e) => updateStyle({ text_color: e.target.value })}
-                className="min-w-0 flex-1 rounded-lg border border-white/10 bg-[#0B0D12] px-2.5 py-1.5 font-mono text-xs text-white outline-none focus:border-sky-400"
-              />
-            </div>
-          </label>
+                  <label className="space-y-1.5 text-xs">
+                    <span className="block font-medium text-white/75">ASS/SSA Override</span>
+                    <select
+                      value={draft.subtitle_style.ass_override}
+                      onChange={(e) =>
+                        updateStyle({ ass_override: e.target.value as AssOverrideMode })
+                      }
+                      className="w-full rounded-xl border border-white/[0.1] bg-[#08090C] px-3 py-2 text-xs text-white outline-none focus:border-[#0A84FF]"
+                    >
+                      <option value="no">Preserve styled ASS (no)</option>
+                      <option value="scale">Scale only (scale)</option>
+                      <option value="force">Force custom style (force)</option>
+                    </select>
+                  </label>
+                </div>
 
-          <label className="space-y-1.5 text-xs">
-            <span className="block font-medium text-neutral-300">Background Box</span>
-            <select
-              value={draft.subtitle_style.background_color}
-              onChange={(e) => updateStyle({ background_color: e.target.value })}
-              className="w-full rounded-lg border border-white/10 bg-[#0B0D12] px-3 py-2 text-xs text-white outline-none focus:border-sky-400"
-            >
-              <option value="#00000000">None (Transparent)</option>
-              <option value="#66000000">Subtle Black (40%)</option>
-              <option value="#99000000">Translucent Black (60%)</option>
-              <option value="#CC000000">Solid Dark (80%)</option>
-            </select>
-          </label>
+                <div className="grid grid-cols-1 gap-4 px-6 py-5 md:grid-cols-3">
+                  <label className="space-y-1.5 text-xs">
+                    <span className="block font-medium text-white/75">Text Color</span>
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="color"
+                        value={toRgbColorPicker(draft.subtitle_style.text_color)}
+                        onChange={(e) =>
+                          updateStyle({
+                            text_color: mergeAlphaWithRgb(
+                              draft.subtitle_style.text_color,
+                              e.target.value
+                            ),
+                          })
+                        }
+                        className="h-8 w-10 cursor-pointer rounded-lg border border-white/10 bg-transparent"
+                      />
+                      <input
+                        type="text"
+                        value={draft.subtitle_style.text_color}
+                        onChange={(e) => updateStyle({ text_color: e.target.value })}
+                        className="min-w-0 flex-1 rounded-xl border border-white/[0.1] bg-[#08090C] px-2.5 py-1.5 font-mono text-xs text-white outline-none focus:border-[#0A84FF]"
+                      />
+                    </div>
+                  </label>
 
-          <label className="space-y-1.5 text-xs">
-            <span className="block font-medium text-neutral-300">Outline Color</span>
-            <div className="flex items-center gap-2">
-              <input
-                type="color"
-                value={toRgbColorPicker(draft.subtitle_style.outline_color)}
-                onChange={(e) =>
-                  updateStyle({
-                    outline_color: mergeAlphaWithRgb(
-                      draft.subtitle_style.outline_color,
-                      e.target.value
-                    ),
-                  })
-                }
-                className="h-8 w-10 cursor-pointer rounded border border-white/10 bg-transparent"
-              />
-              <input
-                type="text"
-                value={draft.subtitle_style.outline_color}
-                onChange={(e) => updateStyle({ outline_color: e.target.value })}
-                className="min-w-0 flex-1 rounded-lg border border-white/10 bg-[#0B0D12] px-2.5 py-1.5 font-mono text-xs text-white outline-none focus:border-sky-400"
-              />
-            </div>
-          </label>
-        </div>
+                  <label className="space-y-1.5 text-xs">
+                    <span className="block font-medium text-white/75">Background Box</span>
+                    <select
+                      value={draft.subtitle_style.background_color}
+                      onChange={(e) => updateStyle({ background_color: e.target.value })}
+                      className="w-full rounded-xl border border-white/[0.1] bg-[#08090C] px-3 py-2 text-xs text-white outline-none focus:border-[#0A84FF]"
+                    >
+                      <option value="#00000000">None (Transparent)</option>
+                      <option value="#66000000">Subtle Black (40%)</option>
+                      <option value="#99000000">Translucent Black (60%)</option>
+                      <option value="#CC000000">Solid Dark (80%)</option>
+                    </select>
+                  </label>
 
-        <div className="flex flex-wrap gap-6 pt-1 text-xs text-neutral-200">
-          <label className="flex cursor-pointer items-center gap-2">
-            <input
-              type="checkbox"
-              checked={draft.subtitle_style.bold}
-              onChange={(e) => updateStyle({ bold: e.target.checked })}
-              className="h-4 w-4 rounded accent-sky-400"
-            />
-            <span>Bold subtitle text</span>
-          </label>
+                  <label className="space-y-1.5 text-xs">
+                    <span className="block font-medium text-white/75">Outline Color</span>
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="color"
+                        value={toRgbColorPicker(draft.subtitle_style.outline_color)}
+                        onChange={(e) =>
+                          updateStyle({
+                            outline_color: mergeAlphaWithRgb(
+                              draft.subtitle_style.outline_color,
+                              e.target.value
+                            ),
+                          })
+                        }
+                        className="h-8 w-10 cursor-pointer rounded-lg border border-white/10 bg-transparent"
+                      />
+                      <input
+                        type="text"
+                        value={draft.subtitle_style.outline_color}
+                        onChange={(e) => updateStyle({ outline_color: e.target.value })}
+                        className="min-w-0 flex-1 rounded-xl border border-white/[0.1] bg-[#08090C] px-2.5 py-1.5 font-mono text-xs text-white outline-none focus:border-[#0A84FF]"
+                      />
+                    </div>
+                  </label>
+                </div>
 
-          <label className="flex cursor-pointer items-center gap-2">
-            <input
-              type="checkbox"
-              checked={draft.subtitle_style.strip_sdh}
-              onChange={(e) => updateStyle({ strip_sdh: e.target.checked })}
-              className="h-4 w-4 rounded accent-sky-400"
-            />
-            <span>Strip SDH annotations</span>
-          </label>
-        </div>
+                <div className="flex flex-wrap gap-6 px-6 py-4 text-xs text-white/85">
+                  <label className="flex cursor-pointer items-center gap-2">
+                    <input
+                      type="checkbox"
+                      checked={draft.subtitle_style.bold}
+                      onChange={(e) => updateStyle({ bold: e.target.checked })}
+                      className="h-4 w-4 rounded accent-[#0A84FF]"
+                    />
+                    <span>Bold subtitle text</span>
+                  </label>
 
-        {/* Live Preview Box */}
-        <div className="relative h-36 overflow-hidden rounded-xl border border-white/10 bg-gradient-to-b from-slate-800/70 via-slate-900 to-black">
-          <div className="absolute left-3 top-2 text-[10px] uppercase tracking-wider text-neutral-400">
-            Live Subtitle Preview
-          </div>
-          <div
-            className="pointer-events-none absolute inset-x-4 flex justify-center text-center"
-            style={{ bottom: previewStyle.bottom }}
-          >
-            <span
-              className="rounded px-2.5 py-0.5 leading-snug"
-              style={{
-                fontSize: previewStyle.fontSize,
-                fontWeight: previewStyle.fontWeight,
-                color: previewStyle.color,
-                backgroundColor: previewStyle.backgroundColor,
-                textShadow: previewStyle.textShadow,
-              }}
-            >
-              The signal is clear. Let&apos;s begin playback.
-            </span>
-          </div>
-        </div>
-      </section>
+                  <label className="flex cursor-pointer items-center gap-2">
+                    <input
+                      type="checkbox"
+                      checked={draft.subtitle_style.strip_sdh}
+                      onChange={(e) => updateStyle({ strip_sdh: e.target.checked })}
+                      className="h-4 w-4 rounded accent-[#0A84FF]"
+                    />
+                    <span>Strip SDH annotations</span>
+                  </label>
+                </div>
 
-      {/* Section 2: Skip & P2P */}
-      <section className="space-y-4 rounded-2xl border border-white/10 bg-[#121620] p-6">
-        <div>
-          <h2 className="text-base font-semibold text-white">Skip Intro & P2P</h2>
-          <p className="text-xs text-neutral-400">
-            Configure IntroDB skip prompts, automatic segment skipping, and local BitTorrent streaming.
-          </p>
-        </div>
+                <div className="p-6">
+                  <div className="relative h-36 overflow-hidden rounded-xl bg-gradient-to-b from-slate-800/70 via-slate-900 to-black ring-1 ring-white/10">
+                    <div className="absolute top-2.5 left-3.5 text-[10px] font-medium uppercase tracking-wider text-white/45">
+                      Live Subtitle Preview
+                    </div>
+                    <div
+                      className="pointer-events-none absolute inset-x-4 flex justify-center text-center"
+                      style={{ bottom: previewStyle.bottom }}
+                    >
+                      <span
+                        className="rounded px-2.5 py-0.5 leading-snug"
+                        style={{
+                          fontSize: previewStyle.fontSize,
+                          fontWeight: previewStyle.fontWeight,
+                          color: previewStyle.color,
+                          backgroundColor: previewStyle.backgroundColor,
+                          textShadow: previewStyle.textShadow,
+                        }}
+                      >
+                        The signal is clear. Let&apos;s begin playback.
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              </section>
 
-        <label className="flex cursor-pointer items-start gap-3 rounded-xl border border-white/10 bg-[#0B0D12] p-3.5 text-xs">
-          <input
-            type="checkbox"
-            checked={draft.skip_intro_enabled}
-            onChange={(e) => {
-              setDraft((prev) => ({ ...prev, skip_intro_enabled: e.target.checked }));
-              setSaveMessage(null);
-            }}
-            className="mt-0.5 h-4 w-4 rounded accent-sky-400"
-          />
-          <div>
-            <p className="font-medium text-white">Enable Skip Intro / Recap / Outro Markers</p>
-            <p className="text-neutral-400">
-              Queries IntroDB when playback starts and shows an on-screen skip button.
-            </p>
-          </div>
-        </label>
+              <section className="overflow-hidden rounded-2xl bg-white/[0.04] ring-1 ring-white/[0.08] divide-y divide-white/[0.06]">
+                <div className="px-6 py-4">
+                  <h2 className="text-sm font-semibold text-white">Skip Intro & Markers</h2>
+                  <p className="text-xs text-white/50">
+                    Configure IntroDB skip prompts and automatic skipping.
+                  </p>
+                </div>
 
-        <div className="space-y-2">
-          <p className="text-xs font-medium text-neutral-300">Auto-Skip Segments</p>
-          <div className="grid grid-cols-1 gap-2.5 md:grid-cols-3">
-            {AUTO_SKIP_OPTIONS.map((opt) => {
-              const checked = draft.auto_skip_types.includes(opt.value);
-              return (
-                <label
-                  key={opt.value}
-                  className={`flex cursor-pointer items-start gap-2.5 rounded-xl border p-3 text-xs transition ${
-                    checked
-                      ? "border-sky-400/50 bg-sky-500/10"
-                      : "border-white/10 bg-[#0B0D12]"
-                  }`}
-                >
+                <label className="flex cursor-pointer items-start gap-3 px-6 py-4 text-xs">
                   <input
                     type="checkbox"
-                    disabled={!draft.skip_intro_enabled}
-                    checked={checked}
-                    onChange={() => toggleAutoSkip(opt.value)}
-                    className="mt-0.5 h-4 w-4 rounded accent-sky-400 disabled:opacity-40"
+                    checked={draft.skip_intro_enabled}
+                    onChange={(e) => {
+                      setDraft((prev) => ({ ...prev, skip_intro_enabled: e.target.checked }));
+                      setSaveMessage(null);
+                    }}
+                    className="mt-0.5 h-4 w-4 rounded accent-[#0A84FF]"
                   />
                   <div>
-                    <p className="font-medium text-white">{opt.label}</p>
-                    <p className="text-[11px] text-neutral-400">{opt.desc}</p>
+                    <p className="font-medium text-white">Enable Skip Intro / Recap / Outro</p>
+                    <p className="text-white/50">
+                      Queries IntroDB when playback starts and shows an on-screen skip pill.
+                    </p>
                   </div>
                 </label>
-              );
-            })}
-          </div>
-        </div>
 
-        <label className="flex cursor-pointer items-start gap-3 rounded-xl border border-white/10 bg-[#0B0D12] p-3.5 text-xs">
-          <input
-            type="checkbox"
-            checked={draft.p2p_enabled}
-            onChange={(e) => {
-              setDraft((prev) => ({ ...prev, p2p_enabled: e.target.checked }));
-              setSaveMessage(null);
-            }}
-            className="mt-0.5 h-4 w-4 rounded accent-sky-400"
-          />
-          <div>
-            <p className="font-medium text-white">Enable P2P Torrent Streaming</p>
-            <p className="text-neutral-400">
-              Allows resolving `infoHash` and `magnet:` streams through the built-in `librqbit` HTTP bridge.
-            </p>
-          </div>
-        </label>
-      </section>
-
-      {/* Section 3: Trakt Sync */}
-      <section className="space-y-4 rounded-2xl border border-white/10 bg-[#121620] p-6">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <h2 className="text-base font-semibold text-white">Trakt Sync</h2>
-            <p className="text-xs text-neutral-400">
-              Scrobble movie & episode playback automatically using Trakt Device Code OAuth.
-            </p>
-          </div>
-          {traktStatus && (
-            <span
-              className={`rounded-full px-3 py-1 text-[11px] font-semibold ${
-                traktStatus.connected
-                  ? "bg-emerald-500/20 text-emerald-300"
-                  : "bg-white/10 text-neutral-300"
-              }`}
-            >
-              {traktStatus.connected ? "Connected" : "Not Connected"}
-            </span>
+                <div className="grid grid-cols-1 gap-3 px-6 py-4 md:grid-cols-3">
+                  {AUTO_SKIP_OPTIONS.map((opt) => {
+                    const checked = draft.auto_skip_types.includes(opt.value);
+                    return (
+                      <label
+                        key={opt.value}
+                        className={`flex cursor-pointer items-start gap-2.5 rounded-xl p-3 text-xs transition ${
+                          checked
+                            ? "bg-[#0A84FF]/15 ring-1 ring-[#0A84FF]/45"
+                            : "bg-white/[0.03] ring-1 ring-white/[0.08]"
+                        }`}
+                      >
+                        <input
+                          type="checkbox"
+                          disabled={!draft.skip_intro_enabled}
+                          checked={checked}
+                          onChange={() => toggleAutoSkip(opt.value)}
+                          className="mt-0.5 h-4 w-4 rounded accent-[#0A84FF] disabled:opacity-40"
+                        />
+                        <div>
+                          <p className="font-medium text-white">{opt.label}</p>
+                          <p className="text-[11px] text-white/50">{opt.desc}</p>
+                        </div>
+                      </label>
+                    );
+                  })}
+                </div>
+              </section>
+            </>
           )}
-        </div>
 
-        <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-          <label className="space-y-1.5 text-xs">
-            <span className="block font-medium text-neutral-300">Trakt Client ID</span>
-            <input
-              type="text"
-              value={clientId}
-              onChange={(e) => setClientId(e.target.value)}
-              placeholder="Paste Trakt app client_id (or set NUVIO_TRAKT_CLIENT_ID)"
-              className="w-full rounded-lg border border-white/10 bg-[#0B0D12] px-3 py-2 font-mono text-xs text-white placeholder-neutral-500 outline-none focus:border-sky-400"
-            />
-          </label>
-
-          <label className="space-y-1.5 text-xs">
-            <span className="block font-medium text-neutral-300">Trakt Client Secret</span>
-            <input
-              type="password"
-              value={clientSecret}
-              onChange={(e) => setClientSecret(e.target.value)}
-              placeholder={
-                traktStatus?.has_client_secret
-                  ? "Stored in profile / env (enter to replace)"
-                  : "Paste Trakt app client_secret"
-              }
-              className="w-full rounded-lg border border-white/10 bg-[#0B0D12] px-3 py-2 font-mono text-xs text-white placeholder-neutral-500 outline-none focus:border-sky-400"
-            />
-          </label>
-        </div>
-
-        {traktError && (
-          <div className="rounded-xl border border-red-500/40 bg-red-950/30 px-4 py-2.5 text-xs text-red-200">
-            {traktError}
-          </div>
-        )}
-
-        {traktPollingMsg && (
-          <div className="rounded-xl border border-sky-500/40 bg-sky-950/30 px-4 py-2.5 text-xs text-sky-200">
-            {traktPollingMsg}
-          </div>
-        )}
-
-        {deviceCode && (
-          <div className="space-y-3 rounded-xl border border-sky-400/40 bg-[#0B0D12] p-4">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div>
-                <p className="text-xs text-neutral-400">
-                  Open Trakt activation page and enter this code:
-                </p>
-                <p className="mt-1 font-mono text-2xl font-bold tracking-widest text-sky-300">
-                  {deviceCode.user_code}
+          {section === "p2p" && (
+            <section className="overflow-hidden rounded-2xl bg-white/[0.04] ring-1 ring-white/[0.08] divide-y divide-white/[0.06]">
+              <div className="px-6 py-4">
+                <h2 className="text-sm font-semibold text-white">P2P Engine & Disk Cache</h2>
+                <p className="text-xs text-white/50">
+                  Manage built-in BitTorrent streaming and temporary cache storage.
                 </p>
               </div>
-              {deviceCode.verification_url.startsWith("https://") ? (
-                <a
-                  href={deviceCode.verification_url}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="rounded-lg bg-sky-500 px-3.5 py-2 text-xs font-semibold text-neutral-950 hover:bg-sky-400"
-                >
-                  Open {deviceCode.verification_url}
-                </a>
-              ) : (
-                <span className="rounded-lg border border-amber-500/40 bg-amber-950/40 px-3 py-1.5 text-xs text-amber-200">
-                  Blocked non-HTTPS activation URL
-                </span>
-              )}
-            </div>
-            <div className="flex items-center justify-between text-[11px] text-neutral-400">
-              <span>Polling automatically every {deviceCode.interval}s...</span>
-              <button
-                type="button"
-                onClick={() => {
-                  setDeviceCode(null);
-                  setTraktPollingMsg(null);
-                }}
-                className="text-neutral-300 hover:text-white"
-              >
-                Cancel
-              </button>
-            </div>
-          </div>
-        )}
 
-        <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-          {traktStatus?.connected ? (
-            <>
-              <span className="text-xs text-neutral-400">
-                {traktStatus.expires_at_epoch_sec
-                  ? `Token expires ${new Date(
-                      traktStatus.expires_at_epoch_sec * 1000
-                    ).toLocaleDateString()}`
-                  : "Active session"}
-              </span>
-              <button
-                type="button"
-                disabled={traktBusy}
-                onClick={() => void handleDisconnectTrakt()}
-                className="rounded-xl border border-red-500/40 bg-red-950/40 px-4 py-2 text-xs font-semibold text-red-200 transition hover:bg-red-900/50 disabled:opacity-50"
-              >
-                Disconnect Trakt
-              </button>
-            </>
-          ) : (
-            <button
-              type="button"
-              disabled={traktBusy || deviceCode !== null}
-              onClick={() => void handleStartTrakt()}
-              className="rounded-xl bg-white/10 px-4 py-2 text-xs font-semibold text-white transition hover:bg-white/20 disabled:opacity-50"
-            >
-              {traktBusy ? "Starting..." : "Connect Trakt"}
-            </button>
+              <label className="flex cursor-pointer items-start gap-3 px-6 py-4 text-xs">
+                <input
+                  type="checkbox"
+                  checked={draft.p2p_enabled}
+                  onChange={(e) => {
+                    setDraft((prev) => ({ ...prev, p2p_enabled: e.target.checked }));
+                    setSaveMessage(null);
+                  }}
+                  className="mt-0.5 h-4 w-4 rounded accent-[#0A84FF]"
+                />
+                <div>
+                  <p className="font-medium text-white">Enable P2P Torrent Streaming</p>
+                  <p className="text-white/50">
+                    Allows resolving infoHash and magnet streams through the local loopback bridge.
+                  </p>
+                </div>
+              </label>
+
+              <div className="flex flex-wrap items-center justify-between gap-4 px-6 py-5">
+                <div className="min-w-0 space-y-1">
+                  <p className="text-xs font-medium text-white">
+                    Torrent Cache Usage:{" "}
+                    <span className="font-mono text-[#64B5FF]">
+                      {cacheStats ? formatBytes(cacheStats.size_bytes) : "0 B"}
+                    </span>
+                  </p>
+                  {cacheStats?.cache_dir && (
+                    <p className="truncate font-mono text-[11px] text-white/45">
+                      {cacheStats.cache_dir}
+                    </p>
+                  )}
+                  {cacheMsg && <p className="text-xs text-emerald-300">{cacheMsg}</p>}
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void loadCacheStats()}
+                    className="rounded-full bg-white/[0.08] px-3.5 py-1.5 text-xs font-medium text-white/80 hover:bg-white/[0.15]"
+                  >
+                    Refresh
+                  </button>
+                  <button
+                    type="button"
+                    disabled={clearingCache}
+                    onClick={() => void handleClearCache()}
+                    className="rounded-full bg-red-500/15 px-4 py-1.5 text-xs font-semibold text-red-300 transition hover:bg-red-500/25 disabled:opacity-50"
+                  >
+                    {clearingCache ? "Clearing..." : "Clear Torrent Cache"}
+                  </button>
+                </div>
+              </div>
+            </section>
+          )}
+
+          {section === "integrations" && (
+            <section className="overflow-hidden rounded-2xl bg-white/[0.04] ring-1 ring-white/[0.08] divide-y divide-white/[0.06]">
+              <div className="flex flex-wrap items-center justify-between gap-2 px-6 py-4">
+                <div>
+                  <h2 className="text-sm font-semibold text-white">Trakt Sync</h2>
+                  <p className="text-xs text-white/50">
+                    Scrobble movie & episode playback via Device Code OAuth (secrets encrypted with Windows DPAPI).
+                  </p>
+                </div>
+                {traktStatus && (
+                  <span
+                    className={`rounded-full px-3 py-1 text-[11px] font-semibold ${
+                      traktStatus.connected
+                        ? "bg-emerald-500/20 text-emerald-300"
+                        : "bg-white/10 text-white/65"
+                    }`}
+                  >
+                    {traktStatus.connected ? "Connected" : "Not Connected"}
+                  </span>
+                )}
+              </div>
+
+              <div className="space-y-4 px-6 py-5">
+                <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+                  <label className="space-y-1.5 text-xs">
+                    <span className="block font-medium text-white/75">Trakt Client ID</span>
+                    <input
+                      type="text"
+                      value={clientId}
+                      onChange={(e) => setClientId(e.target.value)}
+                      placeholder="Paste client_id or set NUVIO_TRAKT_CLIENT_ID"
+                      className="w-full rounded-xl border border-white/[0.1] bg-[#08090C] px-3 py-2 font-mono text-xs text-white placeholder-white/35 outline-none focus:border-[#0A84FF]"
+                    />
+                  </label>
+
+                  <label className="space-y-1.5 text-xs">
+                    <span className="block font-medium text-white/75">Trakt Client Secret</span>
+                    <input
+                      type="password"
+                      value={clientSecret}
+                      onChange={(e) => setClientSecret(e.target.value)}
+                      placeholder={
+                        traktStatus?.has_client_secret
+                          ? "Encrypted in profile / env (enter to replace)"
+                          : "Paste Trakt app client_secret"
+                      }
+                      className="w-full rounded-xl border border-white/[0.1] bg-[#08090C] px-3 py-2 font-mono text-xs text-white placeholder-white/35 outline-none focus:border-[#0A84FF]"
+                    />
+                  </label>
+                </div>
+
+                {traktError && (
+                  <div className="rounded-xl border border-red-500/30 bg-red-950/25 px-4 py-2.5 text-xs text-red-200">
+                    {traktError}
+                  </div>
+                )}
+
+                {traktPollingMsg && (
+                  <div className="rounded-xl border border-[#0A84FF]/35 bg-[#0A84FF]/10 px-4 py-2.5 text-xs text-[#8CC8FF]">
+                    {traktPollingMsg}
+                  </div>
+                )}
+
+                {deviceCode && (
+                  <div className="space-y-3 rounded-xl bg-[#08090C] p-4 ring-1 ring-[#0A84FF]/35">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div>
+                        <p className="text-xs text-white/55">
+                          Open Trakt activation page and enter this code:
+                        </p>
+                        <p className="mt-1 font-mono text-2xl font-bold tracking-widest text-white">
+                          {deviceCode.user_code}
+                        </p>
+                      </div>
+                      {deviceCode.verification_url.startsWith("https://") ? (
+                        <a
+                          href={deviceCode.verification_url}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="apple-pill-cta rounded-full px-4 py-2 text-xs font-semibold"
+                        >
+                          Open {deviceCode.verification_url}
+                        </a>
+                      ) : (
+                        <span className="rounded-xl border border-amber-500/35 bg-amber-950/35 px-3 py-1.5 text-xs text-amber-200">
+                          Blocked non-HTTPS activation URL
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex items-center justify-between text-[11px] text-white/50">
+                      <span>Polling automatically every {deviceCode.interval}s...</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setDeviceCode(null);
+                          setTraktPollingMsg(null);
+                        }}
+                        className="text-white/75 hover:text-white"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                  {traktStatus?.connected ? (
+                    <>
+                      <span className="text-xs text-white/50">
+                        {traktStatus.expires_at_epoch_sec
+                          ? `Token expires ${new Date(
+                              traktStatus.expires_at_epoch_sec * 1000
+                            ).toLocaleDateString()}`
+                          : "Active session"}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={traktBusy}
+                        onClick={() => void handleDisconnectTrakt()}
+                        className="rounded-full bg-red-500/15 px-4 py-2 text-xs font-semibold text-red-300 transition hover:bg-red-500/25 disabled:opacity-50"
+                      >
+                        Disconnect Trakt
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={traktBusy || deviceCode !== null}
+                      onClick={() => void handleStartTrakt()}
+                      className="rounded-full bg-white/[0.12] px-4 py-2 text-xs font-semibold text-white transition hover:bg-white/[0.2] disabled:opacity-50"
+                    >
+                      {traktBusy ? "Starting..." : "Connect Trakt"}
+                    </button>
+                  )}
+                </div>
+              </div>
+            </section>
+          )}
+
+          {section === "profiles" && (
+            <section className="overflow-hidden rounded-2xl bg-white/[0.04] ring-1 ring-white/[0.08] divide-y divide-white/[0.06]">
+              <div className="px-6 py-4">
+                <h2 className="text-sm font-semibold text-white">Profiles ({profiles.length} / 6)</h2>
+                <p className="text-xs text-white/50">
+                  Each profile maintains separate watch progress, library items, subtitle styling, and Trakt tokens.
+                </p>
+              </div>
+
+              <div className="space-y-2 px-6 py-4">
+                {profiles.map((p) => {
+                  const current = p.profile_index === activeProfile.profile_index;
+                  return (
+                    <div
+                      key={p.profile_index}
+                      className="flex items-center justify-between rounded-xl bg-white/[0.03] px-4 py-3"
+                    >
+                      <div className="flex items-center gap-3">
+                        <span
+                          className="flex h-8 w-8 items-center justify-center rounded-full text-xs font-bold text-white"
+                          style={{ backgroundColor: p.avatar_color_hex || "#0A84FF" }}
+                        >
+                          {p.name.slice(0, 1).toUpperCase()}
+                        </span>
+                        <div>
+                          <p className="text-xs font-semibold text-white">{p.name}</p>
+                          <p className="text-[11px] text-white/45">
+                            Profile #{p.profile_index}
+                            {p.uses_primary_addons ? " · Inherits Primary Addons" : ""}
+                          </p>
+                        </div>
+                      </div>
+                      {current ? (
+                        <span className="rounded-full bg-[#0A84FF]/20 px-3 py-1 text-[11px] font-semibold text-[#64B5FF]">
+                          Active
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => onSwitchProfile(p.profile_index)}
+                          className="rounded-full bg-white/[0.1] px-3.5 py-1 text-xs font-medium text-white hover:bg-white/[0.18]"
+                        >
+                          Switch
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+
+              {profiles.length < 6 && (
+                <form
+                  onSubmit={(e) => void handleProfileCreateSubmit(e)}
+                  className="flex flex-wrap gap-3 px-6 py-4"
+                >
+                  <input
+                    type="text"
+                    value={newProfileName}
+                    onChange={(e) => setNewProfileName(e.target.value)}
+                    placeholder="New profile name"
+                    className="min-w-[200px] flex-1 rounded-full border border-white/[0.1] bg-[#08090C] px-4 py-2 text-xs text-white placeholder-white/35 outline-none focus:border-[#0A84FF]"
+                  />
+                  <button
+                    type="submit"
+                    disabled={creatingProfile || !newProfileName.trim()}
+                    className="apple-pill-cta rounded-full px-4 py-2 text-xs font-semibold disabled:opacity-50"
+                  >
+                    {creatingProfile ? "Creating..." : "Create Profile"}
+                  </button>
+                </form>
+              )}
+            </section>
+          )}
+
+          {section === "diagnostics" && (
+            <section className="overflow-hidden rounded-2xl bg-white/[0.04] ring-1 ring-white/[0.08] divide-y divide-white/[0.06]">
+              <div className="px-6 py-4">
+                <h2 className="text-sm font-semibold text-white">Diagnostics & Test Tools</h2>
+                <p className="text-xs text-white/50">
+                  Verify native libmpv hardware decoding and transparent HUD rendering with a direct HLS test stream.
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-4 px-6 py-5">
+                <div>
+                  <p className="text-xs font-semibold text-white">Embedded Test Player</p>
+                  <p className="mt-0.5 text-xs text-white/50">
+                    Launches the sample 1080p Mux HLS stream with a custom URL input bar.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={onLaunchTestPlayer}
+                  className="apple-pill-cta rounded-full px-5 py-2 text-xs font-semibold"
+                >
+                  Launch Test Player
+                </button>
+              </div>
+            </section>
           )}
         </div>
-      </section>
+      </div>
     </div>
   );
 }
+
+export default SettingsView;

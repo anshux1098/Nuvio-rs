@@ -8,7 +8,7 @@ use rusqlite::Connection;
 
 use crate::error::{StorageError, StorageResult};
 
-pub const CURRENT_SCHEMA_VERSION: i32 = 1;
+pub const CURRENT_SCHEMA_VERSION: i32 = 2;
 
 pub(crate) fn now_epoch_ms() -> i64 {
     SystemTime::now()
@@ -110,7 +110,24 @@ fn configure_and_migrate(conn: &mut Connection, enable_wal: bool) -> StorageResu
     if version < 1 {
         migrate_v1(conn)?;
     }
+    if version < 2 {
+        migrate_v2(conn)?;
+    }
 
+    Ok(())
+}
+
+fn migrate_v2(conn: &mut Connection) -> StorageResult<()> {
+    let tx = conn.transaction()?;
+    // Safely add `backdrop` column for existing v1 databases; ignore duplicate column error if already present.
+    if let Err(err) = tx.execute("ALTER TABLE watch_progress ADD COLUMN backdrop TEXT", []) {
+        let msg = err.to_string().to_ascii_lowercase();
+        if !msg.contains("duplicate column") {
+            return Err(err.into());
+        }
+    }
+    tx.pragma_update(None, "user_version", 2)?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -223,7 +240,7 @@ fn migrate_v1(conn: &mut Connection) -> StorageResult<()> {
         [now],
     )?;
 
-    tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)?;
+    tx.pragma_update(None, "user_version", 1)?;
     tx.commit()?;
     Ok(())
 }
