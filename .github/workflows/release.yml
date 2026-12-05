@@ -190,14 +190,20 @@ jobs:
           $zipInfo = Get-Item -LiteralPath $zipPath
           Write-Host ("Staged portable archive: {0} ({1:N0} bytes)" -f $zipInfo.FullName, $zipInfo.Length)
 
+          $distDir = "target/$target/release/bundle/dist"
+          if (Test-Path -LiteralPath $distDir) { Remove-Item -LiteralPath $distDir -Recurse -Force }
+          New-Item -ItemType Directory -Path $distDir -Force | Out-Null
+          Copy-Item -Path "$bundleDir\Nuvio_*_${arch}-setup.exe" -Destination $distDir -Force
+          if (Test-Path "$bundleDir\Nuvio_*_${arch}-setup.exe.sig") {
+            Copy-Item -Path "$bundleDir\Nuvio_*_${arch}-setup.exe.sig" -Destination $distDir -Force
+          }
+          Copy-Item -Path $zipPath -Destination $distDir -Force
+
       - name: Upload installer, signature, and portable ZIP artifacts
         uses: actions/upload-artifact@v4
         with:
           name: nuvio-windows-${{ matrix.arch }}-artifacts
-          path: |
-            target/${{ matrix.target }}/release/bundle/nsis/Nuvio_*_${{ matrix.arch }}-setup.exe
-            target/${{ matrix.target }}/release/bundle/nsis/Nuvio_*_${{ matrix.arch }}-setup.exe.sig
-            target/${{ matrix.target }}/release/bundle/portable/Nuvio_*_${{ matrix.arch }}-portable.zip
+          path: target/${{ matrix.target }}/release/bundle/dist/*
           if-no-files-found: error
 
   publish-release:
@@ -221,6 +227,7 @@ jobs:
         run: |
           set -euo pipefail
           cd release-artifacts
+          find . -mindepth 2 -type f -exec mv -f -t . {} +
           ls -lh Nuvio_*_x64-setup.exe Nuvio_*_arm64-setup.exe Nuvio_*_x64-portable.zip Nuvio_*_arm64-portable.zip
           sha256sum Nuvio_*-setup.exe Nuvio_*-portable.zip > SHA256SUMS.txt
           cat SHA256SUMS.txt
