@@ -89,11 +89,14 @@ jobs:
       - name: Verify zero ring / aws-lc-sys dependencies (${{ matrix.target }})
         shell: pwsh
         run: |
-          $ErrorActionPreference = "Continue"
+          $ErrorActionPreference = "Stop"
+          $treeOut = cargo tree --target ${{ matrix.target }} --prefix none | Out-String
+          if ($LASTEXITCODE -ne 0) {
+            throw "cargo tree failed for ${{ matrix.target }} (exit code $LASTEXITCODE):`n$treeOut"
+          }
           foreach ($forbidden in @("ring", "aws-lc-sys")) {
-            $treeOut = & cargo tree --target ${{ matrix.target }} -i $forbidden 2>&1 | Out-String
-            if ($LASTEXITCODE -eq 0 -and ($treeOut -match "$forbidden v")) {
-              throw "Forbidden dependency '$forbidden' detected for ${{ matrix.target }}:`n$treeOut"
+            if ($treeOut -match "(?m)^$forbidden v") {
+              throw "Forbidden dependency '$forbidden' detected for ${{ matrix.target }}!"
             }
             Write-Host "Verified zero '$forbidden' dependencies for ${{ matrix.target }}."
           }
