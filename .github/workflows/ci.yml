@@ -33,8 +33,14 @@ jobs:
       - name: Build frontend (TypeScript + Vite)
         run: npm --prefix apps/nuvio-tauri run build
 
+      - name: Fetch x64 libmpv DLLs
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: powershell -ExecutionPolicy Bypass -File .\scripts\fetch-mpv.ps1 -Arch x64
+
       - name: Run cargo clippy
-        run: cargo clippy --workspace --all-targets
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Run cargo test
         run: cargo test --workspace

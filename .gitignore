@@ -9,3 +9,4 @@ apps/nuvio-tauri/dist
 Thumbs.db
 apps/nuvio-tauri/src-tauri/resources/mpv/*.dll
 *.tsbuildinfo
+dist-releases/
