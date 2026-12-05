@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import type { ProfileRecord } from "../types/stremio";
 
-export type NavTab = "home" | "search" | "library" | "addons" | "settings";
+export type NavTab = "home" | "discover" | "search" | "library" | "addons" | "settings";
 
 interface TitlebarProps {
   activeTab: NavTab;
@@ -18,6 +18,7 @@ interface TitlebarProps {
 
 const NAV_ITEMS: { id: NavTab; label: string }[] = [
   { id: "home", label: "Home" },
+  { id: "discover", label: "Discover" },
   { id: "search", label: "Search" },
   { id: "library", label: "Library" },
   { id: "addons", label: "Addons" },

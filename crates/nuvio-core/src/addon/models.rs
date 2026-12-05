@@ -858,7 +858,7 @@ impl MetaResponse {
             &["writer", "writers", "screenplay"],
         );
         let cast = parse_cast_members(meta_obj.get("cast"), app_extras, &links);
-        let trailers = parse_trailers(meta_obj.get("trailers"));
+        let trailers = parse_all_trailers(meta_obj.get("trailers"), meta_obj.get("trailerStreams"));
         let videos = parse_videos(meta_obj.get("videos"));
         let season_posters = parse_season_posters(app_extras, &videos);
 
@@ -1047,10 +1047,12 @@ fn parse_trailers(value: Option<&Value>) -> Vec<MetaTrailer> {
             let key = trimmed_non_empty(item.get("key"))
                 .or_else(|| trimmed_non_empty(item.get("source")))
                 .or_else(|| trimmed_non_empty(item.get("ytId")))
-                .or_else(|| trimmed_non_empty(item.get("ytid")))?;
+                .or_else(|| trimmed_non_empty(item.get("ytid")))
+                .or_else(|| trimmed_non_empty(item.get("url")))?;
             let id = trimmed_non_empty(item.get("id")).unwrap_or_else(|| key.clone());
             let name = trimmed_non_empty(item.get("name"))
                 .or_else(|| trimmed_non_empty(item.get("displayName")))
+                .or_else(|| trimmed_non_empty(item.get("title")))
                 .unwrap_or_else(|| "Trailer".to_string());
             let site = trimmed_non_empty(item.get("site")).unwrap_or_else(|| "YouTube".to_string());
             let trailer_type =
@@ -1073,6 +1075,21 @@ fn parse_trailers(value: Option<&Value>) -> Vec<MetaTrailer> {
             })
         })
         .collect()
+}
+
+fn parse_all_trailers(
+    trailers: Option<&Value>,
+    trailer_streams: Option<&Value>,
+) -> Vec<MetaTrailer> {
+    let mut merged = Vec::new();
+    let mut seen_keys = HashSet::new();
+    for t in parse_trailers(trailers).into_iter().chain(parse_trailers(trailer_streams)) {
+        let dedup_key = t.key.trim().to_ascii_lowercase();
+        if !dedup_key.is_empty() && seen_keys.insert(dedup_key) {
+            merged.push(t);
+        }
+    }
+    merged
 }
 
 fn parse_runtime_minutes(value: Option<&Value>) -> Option<u32> {

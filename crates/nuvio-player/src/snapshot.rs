@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::controller::AspectMode;
-use crate::tracks::MediaTrack;
+use crate::tracks::{ChapterMarker, MediaTrack};
 
 /// Full point-in-time player state snapshot polled/emitted every 250ms.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -21,6 +21,8 @@ pub struct PlayerSnapshot {
     pub active_audio_id: Option<i64>,
     pub active_sub_id: Option<i64>,
     pub subtitle_delay_sec: f64,
+    #[serde(default)]
+    pub chapters: Vec<ChapterMarker>,
     #[serde(default)]
     pub eof_reached: bool,
     pub error: Option<String>,
@@ -42,6 +44,7 @@ impl Default for PlayerSnapshot {
             active_audio_id: None,
             active_sub_id: None,
             subtitle_delay_sec: 0.0,
+            chapters: Vec::new(),
             eof_reached: false,
             error: None,
         }

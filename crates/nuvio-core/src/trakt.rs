@@ -8,7 +8,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::error::{CoreError, CoreResult};
-use crate::http::{build_hardened_client, read_limited_bytes, METADATA_API_MAX_RESPONSE_BYTES};
+use crate::http::{
+    build_hardened_client, read_limited_bytes, ADDON_MAX_RESPONSE_BYTES,
+    METADATA_API_MAX_RESPONSE_BYTES,
+};
 
 pub const DEFAULT_TRAKT_API_BASE: &str = "https://api.trakt.tv";
 pub const TRAKT_API_VERSION: &str = "2";
@@ -60,6 +63,94 @@ pub enum TraktTokenPollResult {
     SlowDown,
     Expired,
     Denied,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TraktIds {
+    pub imdb: Option<String>,
+    pub trakt: Option<i64>,
+    pub tmdb: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TraktMediaRef {
+    pub title: String,
+    pub year: Option<i32>,
+    pub ids: TraktIds,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TraktWatchedEpisode {
+    pub number: i32,
+    pub last_watched_at: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TraktWatchedSeason {
+    pub number: i32,
+    pub episodes: Vec<TraktWatchedEpisode>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TraktWatchedMovie {
+    pub last_watched_at: Option<String>,
+    pub movie: TraktMediaRef,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TraktWatchedShow {
+    pub last_watched_at: Option<String>,
+    pub show: TraktMediaRef,
+    pub seasons: Vec<TraktWatchedSeason>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TraktWatchlistItem {
+    pub listed_at: Option<String>,
+    pub movie: Option<TraktMediaRef>,
+    pub show: Option<TraktMediaRef>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TraktSyncEpisodeTarget {
+    pub season: i32,
+    pub episode: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TraktSyncShowTarget {
+    pub imdb_id: String,
+    pub episodes: Vec<TraktSyncEpisodeTarget>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct TraktHistoryPush {
+    pub movies: Vec<String>,
+    pub shows: Vec<TraktSyncShowTarget>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct TraktWatchlistPush {
+    pub movies: Vec<String>,
+    pub shows: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct TraktSyncReport {
+    pub pulled_watched_movies: usize,
+    pub pulled_watched_episodes: usize,
+    pub pushed_watched_movies: usize,
+    pub pushed_watched_episodes: usize,
+    pub pulled_watchlist: usize,
+    pub pushed_watchlist: usize,
+    pub synced_at_epoch_sec: i64,
 }
 
 /// Scrobble lifecycle action (`start`, `pause`, `stop`).
@@ -363,16 +454,32 @@ impl TraktClient {
         }
 
         let url = format!("{}/scrobble/{}", self.base_url, action.as_path_segment());
+        self.authed_post_json(&url, clean_id, clean_token, &body).await
+    }
+
+    async fn authed_get_json<T: serde::de::DeserializeOwned>(
+        &self,
+        url: &str,
+        client_id: &str,
+        access_token: &str,
+        max_bytes: usize,
+    ) -> CoreResult<T> {
+        let clean_id = client_id.trim();
+        let clean_token = access_token.trim();
+        if clean_id.is_empty() || clean_token.is_empty() {
+            return Err(CoreError::Protocol(
+                "Trakt client_id and access_token are required".into(),
+            ));
+        }
+
         let resp = self
             .http
-            .post(&url)
+            .get(url)
             .timeout(TRAKT_HTTP_TIMEOUT)
             .header(ACCEPT, "application/json")
-            .header(CONTENT_TYPE, "application/json")
             .header("trakt-api-version", TRAKT_API_VERSION)
             .header("trakt-api-key", clean_id)
             .header(AUTHORIZATION, format!("Bearer {clean_token}"))
-            .json(&body)
             .send()
             .await?;
 
@@ -380,11 +487,177 @@ impl TraktClient {
         if !status.is_success() {
             return Err(CoreError::HttpStatus {
                 status: status.as_u16(),
-                url,
+                url: url.to_string(),
             });
         }
-        let bytes = read_limited_bytes(resp, METADATA_API_MAX_RESPONSE_BYTES, &url).await?;
+        let bytes = read_limited_bytes(resp, max_bytes, url).await?;
         Ok(serde_json::from_slice(&bytes)?)
+    }
+
+    async fn authed_post_json(
+        &self,
+        url: &str,
+        client_id: &str,
+        access_token: &str,
+        body: &Value,
+    ) -> CoreResult<Value> {
+        let clean_id = client_id.trim();
+        let clean_token = access_token.trim();
+        if clean_id.is_empty() || clean_token.is_empty() {
+            return Err(CoreError::Protocol(
+                "Trakt client_id and access_token are required".into(),
+            ));
+        }
+
+        let resp = self
+            .http
+            .post(url)
+            .timeout(TRAKT_HTTP_TIMEOUT)
+            .header(ACCEPT, "application/json")
+            .header(CONTENT_TYPE, "application/json")
+            .header("trakt-api-version", TRAKT_API_VERSION)
+            .header("trakt-api-key", clean_id)
+            .header(AUTHORIZATION, format!("Bearer {clean_token}"))
+            .json(body)
+            .send()
+            .await?;
+
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(CoreError::HttpStatus {
+                status: status.as_u16(),
+                url: url.to_string(),
+            });
+        }
+        let bytes = read_limited_bytes(resp, METADATA_API_MAX_RESPONSE_BYTES, url).await?;
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
+    pub async fn get_watched_movies(
+        &self,
+        client_id: &str,
+        access_token: &str,
+    ) -> CoreResult<Vec<TraktWatchedMovie>> {
+        let url = format!("{}/sync/watched/movies", self.base_url);
+        self.authed_get_json(&url, client_id, access_token, ADDON_MAX_RESPONSE_BYTES)
+            .await
+    }
+
+    pub async fn get_watched_shows(
+        &self,
+        client_id: &str,
+        access_token: &str,
+    ) -> CoreResult<Vec<TraktWatchedShow>> {
+        let url = format!("{}/sync/watched/shows", self.base_url);
+        self.authed_get_json(&url, client_id, access_token, ADDON_MAX_RESPONSE_BYTES)
+            .await
+    }
+
+    pub async fn get_watchlist_movies(
+        &self,
+        client_id: &str,
+        access_token: &str,
+    ) -> CoreResult<Vec<TraktWatchlistItem>> {
+        let url = format!("{}/sync/watchlist/movies", self.base_url);
+        self.authed_get_json(&url, client_id, access_token, ADDON_MAX_RESPONSE_BYTES)
+            .await
+    }
+
+    pub async fn get_watchlist_shows(
+        &self,
+        client_id: &str,
+        access_token: &str,
+    ) -> CoreResult<Vec<TraktWatchlistItem>> {
+        let url = format!("{}/sync/watchlist/shows", self.base_url);
+        self.authed_get_json(&url, client_id, access_token, ADDON_MAX_RESPONSE_BYTES)
+            .await
+    }
+
+    pub async fn push_history(
+        &self,
+        client_id: &str,
+        access_token: &str,
+        payload: &TraktHistoryPush,
+    ) -> CoreResult<Value> {
+        let movies: Vec<Value> = payload
+            .movies
+            .iter()
+            .map(|id| id.trim())
+            .filter(|id| !id.is_empty())
+            .map(|id| json!({ "ids": { "imdb": id } }))
+            .collect();
+
+        let shows: Vec<Value> = payload
+            .shows
+            .iter()
+            .filter(|s| !s.imdb_id.trim().is_empty() && !s.episodes.is_empty())
+            .map(|show| {
+                let mut by_season: std::collections::BTreeMap<i32, Vec<Value>> =
+                    std::collections::BTreeMap::new();
+                for ep in &show.episodes {
+                    by_season
+                        .entry(ep.season)
+                        .or_default()
+                        .push(json!({ "number": ep.episode }));
+                }
+                let seasons: Vec<Value> = by_season
+                    .into_iter()
+                    .map(|(num, eps)| json!({ "number": num, "episodes": eps }))
+                    .collect();
+                json!({
+                    "ids": { "imdb": show.imdb_id.trim() },
+                    "seasons": seasons
+                })
+            })
+            .collect();
+
+        if movies.is_empty() && shows.is_empty() {
+            return Ok(json!({ "added": { "movies": 0, "episodes": 0 } }));
+        }
+
+        let url = format!("{}/sync/history", self.base_url);
+        self.authed_post_json(
+            &url,
+            client_id,
+            access_token,
+            &json!({ "movies": movies, "shows": shows }),
+        )
+        .await
+    }
+
+    pub async fn push_watchlist(
+        &self,
+        client_id: &str,
+        access_token: &str,
+        payload: &TraktWatchlistPush,
+    ) -> CoreResult<Value> {
+        let movies: Vec<Value> = payload
+            .movies
+            .iter()
+            .map(|id| id.trim())
+            .filter(|id| !id.is_empty())
+            .map(|id| json!({ "ids": { "imdb": id } }))
+            .collect();
+        let shows: Vec<Value> = payload
+            .shows
+            .iter()
+            .map(|id| id.trim())
+            .filter(|id| !id.is_empty())
+            .map(|id| json!({ "ids": { "imdb": id } }))
+            .collect();
+
+        if movies.is_empty() && shows.is_empty() {
+            return Ok(json!({ "added": { "movies": 0, "shows": 0 } }));
+        }
+
+        let url = format!("{}/sync/watchlist", self.base_url);
+        self.authed_post_json(
+            &url,
+            client_id,
+            access_token,
+            &json!({ "movies": movies, "shows": shows }),
+        )
+        .await
     }
 }
 
@@ -454,18 +727,14 @@ impl TraktScrobbleService {
         }
     }
 
-    /// Refreshes expired tokens if needed, checks scrobble deduplication, and dispatches the scrobble.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn scrobble_with_refresh(
+    /// Refreshes Trakt OAuth tokens when near expiry, returning the active access token and optional refreshed bundle.
+    pub async fn ensure_valid_access_token(
         &self,
         client_id: &str,
         client_secret: &str,
         tokens: &TraktSessionTokens,
-        action: TraktScrobbleAction,
-        item: &TraktScrobbleItem,
-        progress: f64,
         now_sec: i64,
-    ) -> CoreResult<TraktScrobbleOutcome> {
+    ) -> CoreResult<(String, Option<TraktSessionTokens>)> {
         let mut active_access = tokens.access_token.clone();
         let mut refreshed_tokens = None;
 
@@ -490,6 +759,25 @@ impl TraktScrobbleService {
                 expires_at_epoch_sec: expires_at,
             });
         }
+
+        Ok((active_access, refreshed_tokens))
+    }
+
+    /// Refreshes expired tokens if needed, checks scrobble deduplication, and dispatches the scrobble.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn scrobble_with_refresh(
+        &self,
+        client_id: &str,
+        client_secret: &str,
+        tokens: &TraktSessionTokens,
+        action: TraktScrobbleAction,
+        item: &TraktScrobbleItem,
+        progress: f64,
+        now_sec: i64,
+    ) -> CoreResult<TraktScrobbleOutcome> {
+        let (active_access, refreshed_tokens) = self
+            .ensure_valid_access_token(client_id, client_secret, tokens, now_sec)
+            .await?;
 
         let now_ms = now_sec.saturating_mul(1000);
         let allowed = {
@@ -523,15 +811,16 @@ mod tests {
     use axum::extract::Path;
     use axum::http::{HeaderMap, StatusCode};
     use axum::response::IntoResponse;
-    use axum::routing::post;
+    use axum::routing::{get, post};
     use axum::{Json, Router};
     use serde_json::{json, Value};
     use tokio::net::TcpListener;
     use tokio::sync::Mutex;
 
     use super::{
-        ScrobbleDeduplicator, TraktClient, TraktScrobbleAction, TraktScrobbleItem,
-        TraktTokenPollResult,
+        ScrobbleDeduplicator, TraktClient, TraktHistoryPush, TraktScrobbleAction,
+        TraktScrobbleItem, TraktSyncEpisodeTarget, TraktSyncShowTarget, TraktTokenPollResult,
+        TraktWatchlistPush,
     };
 
     #[derive(Default)]
@@ -542,12 +831,16 @@ mod tests {
         last_auth_header: Mutex<Option<String>>,
         last_api_key: Mutex<Option<String>>,
         last_api_version: Mutex<Option<String>>,
+        last_history_push: Mutex<Option<Value>>,
+        last_watchlist_push: Mutex<Option<Value>>,
     }
 
     async fn spawn_mock_trakt() -> (String, Arc<MockTraktState>) {
         let state = Arc::new(MockTraktState::default());
         let s_poll = Arc::clone(&state);
         let s_scrobble = Arc::clone(&state);
+        let s_history_push = Arc::clone(&state);
+        let s_watchlist_push = Arc::clone(&state);
 
         let app = Router::new()
             .route(
@@ -626,6 +919,73 @@ mod tests {
                         }
                     },
                 ),
+            )
+            .route(
+                "/sync/watched/movies",
+                get(|| async {
+                    Json(json!([
+                        {
+                            "last_watched_at": "2026-01-01T00:00:00Z",
+                            "movie": { "title": "The Matrix", "year": 1999, "ids": { "imdb": "tt0133093" } }
+                        }
+                    ]))
+                }),
+            )
+            .route(
+                "/sync/watched/shows",
+                get(|| async {
+                    Json(json!([
+                        {
+                            "last_watched_at": "2026-01-02T00:00:00Z",
+                            "show": { "title": "Dark", "year": 2017, "ids": { "imdb": "tt5753856" } },
+                            "seasons": [
+                                { "number": 1, "episodes": [{ "number": 1 }, { "number": 2 }] }
+                            ]
+                        }
+                    ]))
+                }),
+            )
+            .route(
+                "/sync/watchlist/movies",
+                get(|| async {
+                    Json(json!([
+                        {
+                            "listed_at": "2026-01-03T00:00:00Z",
+                            "movie": { "title": "Inception", "year": 2010, "ids": { "imdb": "tt1375666" } }
+                        }
+                    ]))
+                }),
+            )
+            .route(
+                "/sync/watchlist/shows",
+                get(|| async {
+                    Json(json!([
+                        {
+                            "listed_at": "2026-01-04T00:00:00Z",
+                            "show": { "title": "Severance", "year": 2022, "ids": { "imdb": "tt11280740" } }
+                        }
+                    ]))
+                }),
+            )
+            .route(
+                "/sync/history",
+                post(move |Json(body): Json<Value>| {
+                    let s = Arc::clone(&s_history_push);
+                    async move {
+                        *s.last_history_push.lock().await = Some(body);
+                        Json(json!({ "added": { "movies": 1, "episodes": 1 } }))
+                    }
+                }),
+            )
+            .route(
+                "/sync/watchlist",
+                post(move |Json(body): Json<Value>| {
+                    let s = Arc::clone(&s_watchlist_push);
+                    async move {
+                        *s.last_watchlist_push.lock().await = Some(body);
+                        Json(json!({ "added": { "movies": 1, "shows": 1 } }))
+                    }
+                }),
             );
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -723,5 +1083,71 @@ mod tests {
         assert!(dedup.should_send(TraktScrobbleAction::Start, &movie, 12.8, 24_000));
         // Different action (Start -> Stop) within 8s and 1.5% -> allowed
         assert!(dedup.should_send(TraktScrobbleAction::Stop, &movie, 12.9, 25_000));
+    }
+
+    #[tokio::test]
+    async fn watched_and_watchlist_sync_endpoints_roundtrip_against_mock_server() {
+        let (base_url, state) = spawn_mock_trakt().await;
+        let client = TraktClient::with_base_url(base_url);
+
+        let watched_movies = client.get_watched_movies("cid", "tok").await.unwrap();
+        assert_eq!(watched_movies.len(), 1);
+        assert_eq!(watched_movies[0].movie.ids.imdb.as_deref(), Some("tt0133093"));
+
+        let watched_shows = client.get_watched_shows("cid", "tok").await.unwrap();
+        assert_eq!(watched_shows.len(), 1);
+        assert_eq!(watched_shows[0].seasons[0].episodes.len(), 2);
+
+        let wl_movies = client.get_watchlist_movies("cid", "tok").await.unwrap();
+        assert_eq!(wl_movies.len(), 1);
+        assert_eq!(
+            wl_movies[0].movie.as_ref().and_then(|m| m.ids.imdb.as_deref()),
+            Some("tt1375666")
+        );
+
+        let wl_shows = client.get_watchlist_shows("cid", "tok").await.unwrap();
+        assert_eq!(wl_shows.len(), 1);
+        assert_eq!(
+            wl_shows[0].show.as_ref().and_then(|s| s.ids.imdb.as_deref()),
+            Some("tt11280740")
+        );
+
+        client
+            .push_history(
+                "cid",
+                "tok",
+                &TraktHistoryPush {
+                    movies: vec!["tt0816692".into()],
+                    shows: vec![TraktSyncShowTarget {
+                        imdb_id: "tt0944947".into(),
+                        episodes: vec![TraktSyncEpisodeTarget {
+                            season: 1,
+                            episode: 1,
+                        }],
+                    }],
+                },
+            )
+            .await
+            .unwrap();
+
+        let pushed_hist = state.last_history_push.lock().await.clone().unwrap();
+        assert_eq!(pushed_hist["movies"][0]["ids"]["imdb"], "tt0816692");
+        assert_eq!(pushed_hist["shows"][0]["seasons"][0]["number"], 1);
+        assert_eq!(pushed_hist["shows"][0]["seasons"][0]["episodes"][0]["number"], 1);
+
+        client
+            .push_watchlist(
+                "cid",
+                "tok",
+                &TraktWatchlistPush {
+                    movies: vec!["tt1375666".into()],
+                    shows: vec!["tt11280740".into()],
+                },
+            )
+            .await
+            .unwrap();
+        let pushed_wl = state.last_watchlist_push.lock().await.clone().unwrap();
+        assert_eq!(pushed_wl["movies"][0]["ids"]["imdb"], "tt1375666");
+        assert_eq!(pushed_wl["shows"][0]["ids"]["imdb"], "tt11280740");
     }
 }

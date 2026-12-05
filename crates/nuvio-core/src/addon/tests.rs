@@ -308,6 +308,26 @@ fn meta_root_fallback_and_stream_filtering_work() {
     let streams = StreamResponse::from_json_value(&streams_raw).unwrap();
     assert_eq!(streams.streams.len(), 2);
 
+    let meta_with_trailers = json!({
+        "meta": {
+            "id": "tt0133093",
+            "type": "movie",
+            "name": "The Matrix",
+            "trailers": [
+                { "source": "vKQi3bBA1y8", "type": "Trailer" }
+            ],
+            "trailerStreams": [
+                { "title": "The Matrix Trailer", "ytId": "vKQi3bBA1y8" },
+                { "title": "Theatrical Teaser", "ytId": "m8e-FF8MsqU" }
+            ]
+        }
+    });
+    let parsed_trailers = MetaResponse::from_json_value(&meta_with_trailers).unwrap();
+    assert_eq!(parsed_trailers.meta.trailers.len(), 2);
+    assert_eq!(parsed_trailers.meta.trailers[0].key, "vKQi3bBA1y8");
+    assert_eq!(parsed_trailers.meta.trailers[1].key, "m8e-FF8MsqU");
+    assert_eq!(parsed_trailers.meta.trailers[1].name, "Theatrical Teaser");
+
     let subs_raw = json!({
         "subtitles": [
             { "url": "" },

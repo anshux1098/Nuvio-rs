@@ -209,6 +209,22 @@ impl AddonAggregator {
         media_type: &str,
         video_id: &str,
     ) -> Vec<AddonStreamGroup> {
+        self.fetch_streams_with_callback(targets, media_type, video_id, |_| {})
+            .await
+    }
+
+    /// Streams scored addon groups to `on_group` as soon as each addon finishes, while returning
+    /// the combined list sorted deterministically by `(sort_order, target_index)`.
+    pub async fn fetch_streams_with_callback<F>(
+        &self,
+        targets: &[AddonTarget],
+        media_type: &str,
+        video_id: &str,
+        mut on_group: F,
+    ) -> Vec<AddonStreamGroup>
+    where
+        F: FnMut(AddonStreamGroup),
+    {
         let mut join_set = JoinSet::new();
         for (idx, target) in targets.iter().enumerate() {
             if !target
@@ -231,7 +247,7 @@ impl AddonAggregator {
             });
         }
 
-        let mut groups = Vec::new();
+        let mut buffered: Vec<(i32, usize, AddonStreamGroup)> = Vec::new();
         while let Some(joined) = join_set.join_next().await {
             if let Ok((order, idx, addon_id, addon_name, manifest_url, Ok(stream_res))) = joined {
                 if !stream_res.streams.is_empty() {
@@ -245,22 +261,19 @@ impl AddonAggregator {
                         .collect();
                     scored.sort_by_key(|s| Reverse(s.score.score));
 
-                    groups.push((
-                        order,
-                        idx,
-                        AddonStreamGroup {
-                            addon_id,
-                            addon_name,
-                            manifest_url,
-                            streams: scored,
-                        },
-                    ));
+                    let group = AddonStreamGroup {
+                        addon_id,
+                        addon_name,
+                        manifest_url,
+                        streams: scored,
+                    };
+                    on_group(group.clone());
+                    buffered.push((order, idx, group));
                 }
             }
         }
-
-        groups.sort_by_key(|(order, idx, _)| (*order, *idx));
-        groups.into_iter().map(|(_, _, group)| group).collect()
+        buffered.sort_by_key(|(order, idx, _)| (*order, *idx));
+        buffered.into_iter().map(|(_, _, group)| group).collect()
     }
 
     /// Fetches subtitles concurrently across matching addons, isolating failing addons.

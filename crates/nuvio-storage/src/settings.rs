@@ -250,6 +250,10 @@ pub struct PlayerSettings {
     pub graphics_profile: GraphicsProfile,
     pub hwdec_mode: HwdecMode,
     pub ambient_screensaver_enabled: bool,
+    pub blur_unwatched_episodes: bool,
+    pub map_dv7_to_hevc: bool,
+    pub nvidia_rtx_super_resolution_enabled: bool,
+    pub nvidia_rtx_hdr_enabled: bool,
 }
 
 impl Default for PlayerSettings {
@@ -267,6 +271,10 @@ impl Default for PlayerSettings {
             graphics_profile: GraphicsProfile::LowMemory,
             hwdec_mode: HwdecMode::AutoSafe,
             ambient_screensaver_enabled: true,
+            blur_unwatched_episodes: false,
+            map_dv7_to_hevc: false,
+            nvidia_rtx_super_resolution_enabled: false,
+            nvidia_rtx_hdr_enabled: false,
         }
     }
 }

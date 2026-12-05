@@ -63,6 +63,9 @@ pub struct MpvLaunchConfig {
     pub demuxer_readahead_secs: u32,
     pub cache_secs: u32,
     pub demuxer_seekable_cache: String,
+    pub map_dv7_to_hevc: bool,
+    pub nvidia_rtx_super_resolution_enabled: bool,
+    pub nvidia_rtx_hdr_enabled: bool,
 }
 
 impl Default for MpvLaunchConfig {
@@ -94,6 +97,9 @@ impl Default for MpvLaunchConfig {
             demuxer_readahead_secs: 10,
             cache_secs: 10,
             demuxer_seekable_cache: "yes".to_string(),
+            map_dv7_to_hevc: false,
+            nvidia_rtx_super_resolution_enabled: false,
+            nvidia_rtx_hdr_enabled: false,
         }
     }
 }
@@ -263,6 +269,34 @@ impl MpvLaunchConfig {
                 json!(self.demuxer_readahead_secs),
             );
             opts.insert("cache-secs".to_string(), json!(self.cache_secs));
+        }
+
+        if self.map_dv7_to_hevc {
+            opts.insert("vo".to_string(), json!("gpu-next,gpu"));
+            opts.insert("target-colorspace-hint".to_string(), json!("yes"));
+            opts.insert("hdr-compute-peak".to_string(), json!("yes"));
+        }
+
+        let rtx_sr = self.nvidia_rtx_super_resolution_enabled;
+        let rtx_hdr = self.nvidia_rtx_hdr_enabled;
+        if (rtx_sr || rtx_hdr) && effective_hwdec != "no" {
+            opts.insert("gpu-api".to_string(), json!("d3d11"));
+            opts.insert("hwdec".to_string(), json!("d3d11va"));
+            opts.insert("d3d11-adapter".to_string(), json!("NVIDIA"));
+            opts.insert("target-colorspace-hint".to_string(), json!("yes"));
+            let vf = match (rtx_sr, rtx_hdr) {
+                (true, true) => {
+                    "d3d11vpp=scale=2:scaling-mode=nvidia:format=x2bgr10:nvidia-true-hdr,format=x2bgr10:transfer=pq:primaries=bt.2020"
+                }
+                (true, false) => "d3d11vpp=scale=2:scaling-mode=nvidia",
+                (false, true) => {
+                    "d3d11vpp=format=x2bgr10:nvidia-true-hdr,format=x2bgr10:transfer=pq:primaries=bt.2020"
+                }
+                (false, false) => "",
+            };
+            if !vf.is_empty() {
+                opts.insert("vf".to_string(), json!(vf));
+            }
         }
         opts
     }
@@ -455,5 +489,31 @@ mod tests {
         let fb_opts = fallback.to_mpv_options();
         assert_eq!(fb_opts.get("vo").and_then(|v| v.as_str()), Some("gpu"));
         assert_eq!(fb_opts.get("hwdec").and_then(|v| v.as_str()), Some("no"));
+    }
+
+    #[test]
+    fn maps_dv7_and_rtx_options_when_enabled() {
+        let cfg = MpvLaunchConfig {
+            map_dv7_to_hevc: true,
+            nvidia_rtx_super_resolution_enabled: true,
+            nvidia_rtx_hdr_enabled: true,
+            ..MpvLaunchConfig::default()
+        };
+        let opts = cfg.to_mpv_options();
+        assert_eq!(opts.get("vo").and_then(|v| v.as_str()), Some("gpu-next,gpu"));
+        assert_eq!(opts.get("hwdec").and_then(|v| v.as_str()), Some("d3d11va"));
+        assert_eq!(
+            opts.get("d3d11-adapter").and_then(|v| v.as_str()),
+            Some("NVIDIA")
+        );
+        assert_eq!(
+            opts.get("target-colorspace-hint").and_then(|v| v.as_str()),
+            Some("yes")
+        );
+        assert!(opts
+            .get("vf")
+            .and_then(|v| v.as_str())
+            .unwrap()
+            .contains("nvidia-true-hdr"));
     }
 }

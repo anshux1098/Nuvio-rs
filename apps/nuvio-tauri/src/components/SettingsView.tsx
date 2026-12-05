@@ -13,6 +13,7 @@ import type {
   TraktDeviceCode,
   TraktDevicePollResponse,
   TraktStatusResponse,
+  TraktSyncReport,
   UpdateCheckResult,
 } from "../types/stremio";
 
@@ -139,6 +140,7 @@ export function SettingsView({
   const [diagSummary, setDiagSummary] = useState<DiagnosticsSummary | null>(null);
   const [diagStatusMsg, setDiagStatusMsg] = useState<string | null>(null);
   const [checkingUpdates, setCheckingUpdates] = useState(false);
+  const [installingUpdate, setInstallingUpdate] = useState(false);
   const [updateResult, setUpdateResult] = useState<UpdateCheckResult | null>(null);
   const [updateErr, setUpdateErr] = useState<string | null>(null);
 
@@ -150,6 +152,8 @@ export function SettingsView({
   const [traktPollingMsg, setTraktPollingMsg] = useState<string | null>(null);
   const [traktError, setTraktError] = useState<string | null>(null);
   const [traktBusy, setTraktBusy] = useState(false);
+  const [traktSyncing, setTraktSyncing] = useState(false);
+  const [traktSyncMsg, setTraktSyncMsg] = useState<string | null>(null);
   const pollTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -219,9 +223,17 @@ export function SettingsView({
 
         if (res.status === "authorized") {
           setDeviceCode(null);
-          setTraktPollingMsg("Trakt account connected.");
+          setTraktPollingMsg("Trakt account connected. Running initial two-way sync...");
           setTraktError(null);
           await loadTraktStatus();
+          try {
+            const report = await invoke<TraktSyncReport>("trakt_sync_now");
+            setTraktSyncMsg(
+              `Synced: +${report.pulled_watched_movies} movies, +${report.pulled_watched_episodes} eps, +${report.pulled_watchlist} watchlist pulled · ${report.pushed_watched_movies + report.pushed_watched_episodes + report.pushed_watchlist} pushed`
+            );
+          } catch {
+            // Non-fatal; user can retry sync manually
+          }
           onTraktChanged();
           return;
         }
@@ -346,6 +358,7 @@ export function SettingsView({
     setTraktError(null);
     setDeviceCode(null);
     setTraktPollingMsg(null);
+    setTraktSyncMsg(null);
     try {
       await invoke("trakt_disconnect");
       setClientSecret("");
@@ -355,6 +368,23 @@ export function SettingsView({
       setTraktError(typeof err === "string" ? err : "Failed to disconnect Trakt");
     } finally {
       setTraktBusy(false);
+    }
+  };
+
+  const handleSyncTraktNow = async () => {
+    setTraktSyncing(true);
+    setTraktError(null);
+    setTraktSyncMsg(null);
+    try {
+      const report = await invoke<TraktSyncReport>("trakt_sync_now");
+      setTraktSyncMsg(
+        `Synced: pulled ${report.pulled_watched_movies} movies, ${report.pulled_watched_episodes} episodes, ${report.pulled_watchlist} watchlist · pushed ${report.pushed_watched_movies} movies, ${report.pushed_watched_episodes} episodes, ${report.pushed_watchlist} watchlist.`
+      );
+      onTraktChanged();
+    } catch (err) {
+      setTraktError(typeof err === "string" ? err : "Failed to sync with Trakt");
+    } finally {
+      setTraktSyncing(false);
     }
   };
 
@@ -455,6 +485,18 @@ export function SettingsView({
       setUpdateErr(typeof err === "string" ? err : "Failed to check for updates");
     } finally {
       setCheckingUpdates(false);
+    }
+  };
+
+  const handleInstallUpdate = async () => {
+    setInstallingUpdate(true);
+    setUpdateErr(null);
+    try {
+      await invoke<boolean>("app_install_update");
+    } catch (err) {
+      setUpdateErr(typeof err === "string" ? err : "Failed to install update");
+    } finally {
+      setInstallingUpdate(false);
     }
   };
 
@@ -664,6 +706,104 @@ export function SettingsView({
                     />
                     <span>{draft.ambient_screensaver_enabled ? "Enabled" : "Off"}</span>
                   </label>
+                </div>
+
+                <div className="flex items-center justify-between gap-4 px-6 py-4">
+                  <div>
+                    <p className="text-xs font-medium text-white/90">
+                      Spoiler Protection (Blur Unwatched Episodes)
+                    </p>
+                    <p className="text-[11px] text-white/50">
+                      Blur episode thumbnails and hide synopses until an episode is marked watched.
+                    </p>
+                  </div>
+                  <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-white/80">
+                    <input
+                      type="checkbox"
+                      checked={draft.blur_unwatched_episodes}
+                      onChange={(e) => {
+                        setDraft((prev) => ({
+                          ...prev,
+                          blur_unwatched_episodes: e.target.checked,
+                        }));
+                        setSaveMessage(null);
+                      }}
+                      className="h-4 w-4 accent-[#0A84FF]"
+                    />
+                    <span>{draft.blur_unwatched_episodes ? "Enabled" : "Off"}</span>
+                  </label>
+                </div>
+
+                <div className="flex items-center justify-between gap-4 px-6 py-4">
+                  <div>
+                    <p className="text-xs font-medium text-white/90">
+                      Dolby Vision / HDR Tone-Mapping (`gpu-next`)
+                    </p>
+                    <p className="text-[11px] text-white/50">
+                      Forces `vo=gpu-next` + `target-colorspace-hint=yes` for accurate DV Profile 7 &amp; HDR playback.
+                    </p>
+                  </div>
+                  <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-white/80">
+                    <input
+                      type="checkbox"
+                      checked={draft.map_dv7_to_hevc}
+                      onChange={(e) => {
+                        setDraft((prev) => ({
+                          ...prev,
+                          map_dv7_to_hevc: e.target.checked,
+                        }));
+                        setSaveMessage(null);
+                      }}
+                      className="h-4 w-4 accent-[#0A84FF]"
+                    />
+                    <span>{draft.map_dv7_to_hevc ? "Enabled" : "Off"}</span>
+                  </label>
+                </div>
+
+                <div className="grid grid-cols-1 gap-4 px-6 py-4 md:grid-cols-2">
+                  <div className="flex items-center justify-between gap-4">
+                    <div>
+                      <p className="text-xs font-medium text-white/90">
+                        NVIDIA RTX Video Super Resolution
+                      </p>
+                      <p className="text-[11px] text-white/50">
+                        AI upscaling via D3D11 Video Processor (GeForce RTX GPUs).
+                      </p>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={draft.nvidia_rtx_super_resolution_enabled}
+                      onChange={(e) => {
+                        setDraft((prev) => ({
+                          ...prev,
+                          nvidia_rtx_super_resolution_enabled: e.target.checked,
+                        }));
+                        setSaveMessage(null);
+                      }}
+                      className="h-4 w-4 accent-[#0A84FF]"
+                    />
+                  </div>
+
+                  <div className="flex items-center justify-between gap-4">
+                    <div>
+                      <p className="text-xs font-medium text-white/90">NVIDIA RTX HDR</p>
+                      <p className="text-[11px] text-white/50">
+                        Hardware SDR-to-HDR10 tone mapping on HDR displays.
+                      </p>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={draft.nvidia_rtx_hdr_enabled}
+                      onChange={(e) => {
+                        setDraft((prev) => ({
+                          ...prev,
+                          nvidia_rtx_hdr_enabled: e.target.checked,
+                        }));
+                        setSaveMessage(null);
+                      }}
+                      className="h-4 w-4 accent-[#0A84FF]"
+                    />
+                  </div>
                 </div>
 
                 <div className="grid grid-cols-1 gap-4 px-6 py-5 md:grid-cols-2">
@@ -1033,6 +1173,12 @@ export function SettingsView({
                   </div>
                 )}
 
+                {traktSyncMsg && (
+                  <div className="rounded-xl border border-emerald-500/35 bg-emerald-500/10 px-4 py-2.5 text-xs text-emerald-200">
+                    {traktSyncMsg}
+                  </div>
+                )}
+
                 {deviceCode && (
                   <div className="space-y-3 rounded-xl bg-[#08090C] p-4 ring-1 ring-[#0A84FF]/35">
                     <div className="flex flex-wrap items-center justify-between gap-3">
@@ -1085,14 +1231,24 @@ export function SettingsView({
                             ).toLocaleDateString()}`
                           : "Active session"}
                       </span>
-                      <button
-                        type="button"
-                        disabled={traktBusy}
-                        onClick={() => void handleDisconnectTrakt()}
-                        className="rounded-full bg-red-500/15 px-4 py-2 text-xs font-semibold text-red-300 transition hover:bg-red-500/25 disabled:opacity-50"
-                      >
-                        Disconnect Trakt
-                      </button>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={traktSyncing || traktBusy}
+                          onClick={() => void handleSyncTraktNow()}
+                          className="apple-pill-cta rounded-full px-4 py-2 text-xs font-semibold disabled:opacity-50"
+                        >
+                          {traktSyncing ? "Syncing..." : "Sync Two-Way Now"}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={traktBusy || traktSyncing}
+                          onClick={() => void handleDisconnectTrakt()}
+                          className="rounded-full bg-red-500/15 px-4 py-2 text-xs font-semibold text-red-300 transition hover:bg-red-500/25 disabled:opacity-50"
+                        >
+                          Disconnect Trakt
+                        </button>
+                      </div>
                     </>
                   ) : (
                     <button
@@ -1290,7 +1446,7 @@ export function SettingsView({
                   <div>
                     <p className="text-xs font-semibold text-white">Application Updates</p>
                     <p className="mt-0.5 text-xs text-white/50">
-                      Current version: <span className="font-mono text-white/75">v{diagSummary?.app_version ?? "0.1.0"}</span>
+                      Current version: <span className="font-mono text-white/75">v{diagSummary?.app_version ?? "2.0.0"}</span>
                     </p>
                   </div>
                   <button
@@ -1309,16 +1465,43 @@ export function SettingsView({
                         <span className="font-medium text-emerald-300">
                           Update available: v{updateResult.latest_version}
                         </span>
-                        {(updateResult.download_url ?? updateResult.release_url).startsWith("https://") && (
-                          <a
-                            href={updateResult.download_url ?? updateResult.release_url}
-                            target="_blank"
-                            rel="noreferrer"
-                            className="apple-pill-cta rounded-full px-4 py-1.5 text-xs font-semibold"
-                          >
-                            {updateResult.asset_name ? `Download ${updateResult.asset_name}` : "Open Release"}
-                          </a>
-                        )}
+                        <div className="flex flex-wrap items-center gap-2">
+                          {updateResult.source === "tauri_updater" && (
+                            <button
+                              type="button"
+                              disabled={installingUpdate}
+                              onClick={() => void handleInstallUpdate()}
+                              className="apple-pill-cta rounded-full px-4 py-1.5 text-xs font-semibold disabled:opacity-50"
+                            >
+                              {installingUpdate ? "Installing..." : "Install & Restart"}
+                            </button>
+                          )}
+                          {(updateResult.download_url ?? updateResult.release_url).startsWith("https://") && (
+                            <a
+                              href={updateResult.download_url ?? updateResult.release_url}
+                              target="_blank"
+                              rel="noreferrer"
+                              className={`${
+                                updateResult.source === "tauri_updater"
+                                  ? "rounded-full bg-white/[0.1] text-white hover:bg-white/[0.18]"
+                                  : "apple-pill-cta"
+                              } rounded-full px-4 py-1.5 text-xs font-semibold`}
+                            >
+                              {updateResult.asset_name ? `Download ${updateResult.asset_name}` : "Open Release"}
+                            </a>
+                          )}
+                          {updateResult.portable_url &&
+                            updateResult.portable_url.startsWith("https://") && (
+                              <a
+                                href={updateResult.portable_url}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="rounded-full bg-white/[0.1] px-4 py-1.5 text-xs font-semibold text-white transition hover:bg-white/[0.18]"
+                              >
+                                {updateResult.portable_asset_name ?? "Portable (.zip)"}
+                              </a>
+                            )}
+                        </div>
                       </div>
                     ) : (
                       <span className="text-white/70">

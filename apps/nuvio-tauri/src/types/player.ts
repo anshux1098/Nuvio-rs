@@ -36,6 +36,11 @@ export interface MediaTrack {
   selected: boolean;
 }
 
+export interface ChapterMarker {
+  title: string;
+  time_sec: number;
+}
+
 export interface PlayerSnapshot {
   position_sec: number;
   duration_sec: number;
@@ -50,6 +55,7 @@ export interface PlayerSnapshot {
   subtitle_tracks: MediaTrack[];
   active_audio_id: number | null;
   active_sub_id: number | null;
+  chapters?: ChapterMarker[];
   eof_reached: boolean;
   error: string | null;
 }
@@ -67,7 +73,7 @@ export interface PlayerInitStatus {
 }
 
 export type PlayerCommand =
-  | { type: "load_url"; url: string }
+  | { type: "load_url"; url: string; headers?: Record<string, string> | null }
   | { type: "toggle_pause" }
   | { type: "seek_absolute"; position_sec: number }
   | { type: "seek_relative"; delta_sec: number }

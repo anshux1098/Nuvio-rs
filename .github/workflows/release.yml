@@ -31,6 +31,18 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Read app version from tauri.conf.json
+        id: meta
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $conf = Get-Content -Raw -Path "apps/nuvio-tauri/src-tauri/tauri.conf.json" | ConvertFrom-Json
+          if ([string]::IsNullOrWhiteSpace($conf.version)) {
+            throw "Missing version in apps/nuvio-tauri/src-tauri/tauri.conf.json"
+          }
+          "version=$($conf.version)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Resolved app version: $($conf.version)"
+
       - name: Setup Node.js 22
         uses: actions/setup-node@v4
         with:
@@ -86,7 +98,7 @@ jobs:
             }
           }
 
-      - name: Verify zero ring / aws-lc-sys dependencies (${{ matrix.target }})
+      - name: Verify zero ring / aws-lc-sys / bindgen dependencies (${{ matrix.target }})
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -94,7 +106,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) {
             throw "cargo tree failed for ${{ matrix.target }} (exit code $LASTEXITCODE):`n$treeOut"
           }
-          foreach ($forbidden in @("ring", "aws-lc-sys")) {
+          foreach ($forbidden in @("ring", "aws-lc-sys", "bindgen")) {
             if ($treeOut -match "(?m)^$forbidden v") {
               throw "Forbidden dependency '$forbidden' detected for ${{ matrix.target }}!"
             }
@@ -104,27 +116,88 @@ jobs:
       - name: Install frontend dependencies
         run: npm --prefix apps/nuvio-tauri ci
 
-      - name: Build NSIS installer (${{ matrix.target }})
-        run: npm --prefix apps/nuvio-tauri run tauri build -- --target ${{ matrix.target }} --bundles nsis
+      - name: Build NSIS installer & optional updater signature (${{ matrix.target }})
+        shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          TAURI_SIGNING_PUBLIC_KEY: ${{ secrets.TAURI_SIGNING_PUBLIC_KEY }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $overridePath = Join-Path (Resolve-Path "apps/nuvio-tauri/src-tauri").Path "tauri.updater.override.json"
+          try {
+            if (-not [string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY) -and -not [string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PUBLIC_KEY)) {
+              Write-Host "Signing keys detected: enabling Tauri v2 updater artifact signing."
+              @{
+                bundle = @{
+                  createUpdaterArtifacts = $true
+                }
+                plugins = @{
+                  updater = @{
+                    pubkey = $env:TAURI_SIGNING_PUBLIC_KEY.Trim()
+                  }
+                }
+              } | ConvertTo-Json -Depth 5 | Set-Content -Path $overridePath -Encoding utf8
+              npm --prefix apps/nuvio-tauri run tauri build -- --target ${{ matrix.target }} --bundles nsis --config $overridePath
+            } else {
+              Write-Host "Updater signing keys not configured: building unsigned NSIS installer."
+              npm --prefix apps/nuvio-tauri run tauri build -- --target ${{ matrix.target }} --bundles nsis
+            }
+            if ($LASTEXITCODE -ne 0) {
+              throw "tauri build failed with exit code $LASTEXITCODE"
+            }
+          } finally {
+            if (Test-Path -LiteralPath $overridePath) {
+              Remove-Item -LiteralPath $overridePath -Force
+            }
+          }
 
-      - name: Verify generated NSIS installer
+      - name: Verify NSIS installer and stage portable ZIP (${{ matrix.arch }})
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $bundleDir = "target/${{ matrix.target }}/release/bundle/nsis"
-          $installers = @(Get-ChildItem -Path $bundleDir -Filter "Nuvio_*_${{ matrix.arch }}-setup.exe" -ErrorAction Stop)
+          $version = "${{ steps.meta.outputs.version }}"
+          $arch = "${{ matrix.arch }}"
+          $target = "${{ matrix.target }}"
+
+          $bundleDir = "target/$target/release/bundle/nsis"
+          $installers = @(Get-ChildItem -Path $bundleDir -Filter "Nuvio_*_${arch}-setup.exe" -ErrorAction Stop)
           if ($installers.Count -eq 0) {
-            throw "Expected Nuvio_*_${{ matrix.arch }}-setup.exe in $bundleDir, found none."
+            throw "Expected Nuvio_*_${arch}-setup.exe in $bundleDir, found none."
           }
           foreach ($exe in $installers) {
             Write-Host ("Verified installer: {0} ({1:N0} bytes)" -f $exe.FullName, $exe.Length)
           }
 
-      - name: Upload installer artifact
+          $binPath = "target/$target/release/nuvio-tauri.exe"
+          if (-not (Test-Path -LiteralPath $binPath)) {
+            throw "Missing compiled binary for portable archive: $binPath"
+          }
+
+          $stageDir = "target/$target/release/bundle/portable-stage"
+          $outDir = "target/$target/release/bundle/portable"
+          if (Test-Path -LiteralPath $stageDir) { Remove-Item -LiteralPath $stageDir -Recurse -Force }
+          New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
+          New-Item -ItemType Directory -Path $outDir -Force | Out-Null
+
+          Copy-Item -Path $binPath -Destination (Join-Path $stageDir "Nuvio.exe") -Force
+          Copy-Item -Path "apps/nuvio-tauri/src-tauri/resources/mpv/libmpv-2.dll" -Destination $stageDir -Force
+          Copy-Item -Path "apps/nuvio-tauri/src-tauri/resources/mpv/libmpv-wrapper.dll" -Destination $stageDir -Force
+
+          $zipPath = Join-Path $outDir "Nuvio_${version}_${arch}-portable.zip"
+          if (Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath -Force }
+          Compress-Archive -Path "$stageDir\*" -DestinationPath $zipPath -CompressionLevel Optimal
+          $zipInfo = Get-Item -LiteralPath $zipPath
+          Write-Host ("Staged portable archive: {0} ({1:N0} bytes)" -f $zipInfo.FullName, $zipInfo.Length)
+
+      - name: Upload installer, signature, and portable ZIP artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: nuvio-windows-${{ matrix.arch }}-nsis
-          path: target/${{ matrix.target }}/release/bundle/nsis/Nuvio_*_${{ matrix.arch }}-setup.exe
+          name: nuvio-windows-${{ matrix.arch }}-artifacts
+          path: |
+            target/${{ matrix.target }}/release/bundle/nsis/Nuvio_*_${{ matrix.arch }}-setup.exe
+            target/${{ matrix.target }}/release/bundle/nsis/Nuvio_*_${{ matrix.arch }}-setup.exe.sig
+            target/${{ matrix.target }}/release/bundle/portable/Nuvio_*_${{ matrix.arch }}-portable.zip
           if-no-files-found: error
 
   publish-release:
@@ -134,20 +207,60 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Download x64 & arm64 NSIS installers
+      - name: Download x64 & arm64 artifacts
         uses: actions/download-artifact@v4
         with:
           path: release-artifacts
           merge-multiple: true
 
-      - name: Generate SHA256SUMS.txt
+      - name: Generate SHA256SUMS.txt and signed latest.json
         shell: bash
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
         run: |
           set -euo pipefail
           cd release-artifacts
-          ls -lh Nuvio_*_x64-setup.exe Nuvio_*_arm64-setup.exe
-          sha256sum Nuvio_*-setup.exe > SHA256SUMS.txt
+          ls -lh Nuvio_*_x64-setup.exe Nuvio_*_arm64-setup.exe Nuvio_*_x64-portable.zip Nuvio_*_arm64-portable.zip
+          sha256sum Nuvio_*-setup.exe Nuvio_*-portable.zip > SHA256SUMS.txt
           cat SHA256SUMS.txt
+
+          python3 - <<'PY'
+          import datetime
+          import glob
+          import json
+          import os
+          from pathlib import Path
+
+          tag = os.environ["RELEASE_TAG"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          version = tag.lstrip("vV")
+
+          platforms = {}
+          for arch, tauri_platform in [("x64", "windows-x86_64"), ("arm64", "windows-aarch64")]:
+              sig_files = sorted(glob.glob(f"Nuvio_*_{arch}-setup.exe.sig"))
+              exe_files = sorted(glob.glob(f"Nuvio_*_{arch}-setup.exe"))
+              if sig_files and exe_files:
+                  sig = Path(sig_files[0]).read_text(encoding="utf-8").strip()
+                  exe_name = os.path.basename(exe_files[0])
+                  if sig:
+                      platforms[tauri_platform] = {
+                          "signature": sig,
+                          "url": f"https://github.com/{repo}/releases/download/{tag}/{exe_name}",
+                      }
+
+          if platforms:
+              manifest = {
+                  "version": version,
+                  "notes": f"Nuvio Desktop {tag} for Windows (x64 & ARM64).",
+                  "pub_date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                  "platforms": platforms,
+              }
+              Path("latest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+              print("Generated signed latest.json for platforms:", list(platforms.keys()))
+          else:
+              print("No .sig files found; skipping latest.json generation.")
+          PY
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
@@ -155,4 +268,7 @@ jobs:
           generate_release_notes: true
           files: |
             release-artifacts/Nuvio_*-setup.exe
+            release-artifacts/Nuvio_*-portable.zip
+            release-artifacts/Nuvio_*-setup.exe.sig
+            release-artifacts/latest.json
             release-artifacts/SHA256SUMS.txt

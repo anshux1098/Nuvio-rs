@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-const DEFAULT_RELEASES_REPO: &str = "nuvio-app/nuvio-rs";
+const DEFAULT_RELEASES_REPO: &str = "anshux1098/Nuvio-rs";
 const UPDATE_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Update check result returned to Settings UI.
@@ -17,6 +17,10 @@ pub struct UpdateCheckResult {
     pub release_url: String,
     pub download_url: Option<String>,
     pub asset_name: Option<String>,
+    #[serde(default)]
+    pub portable_url: Option<String>,
+    #[serde(default)]
+    pub portable_asset_name: Option<String>,
     pub notes: Option<String>,
     pub source: String,
 }
@@ -87,6 +91,14 @@ struct GitHubLatestRelease {
     assets: Vec<GitHubReleaseAsset>,
 }
 
+fn matches_target_arch_token(asset_lower: &str, want_arm64: bool) -> bool {
+    if want_arm64 {
+        asset_lower.contains("arm64") || asset_lower.contains("aarch64")
+    } else {
+        asset_lower.contains("x64") || asset_lower.contains("x86_64") || asset_lower.contains("amd64")
+    }
+}
+
 /// Picks the Windows NSIS `.exe` asset matching `target_arch` (`aarch64` vs `x86_64`).
 pub fn select_installer_asset<'a>(
     assets: &'a [GitHubReleaseAsset],
@@ -97,14 +109,23 @@ pub fn select_installer_asset<'a>(
 
     assets.iter().find(|asset| {
         let lower = asset.name.to_ascii_lowercase();
-        if !lower.ends_with(".exe") {
-            return false;
-        }
-        if want_arm64 {
-            lower.contains("arm64") || lower.contains("aarch64")
-        } else {
-            lower.contains("x64") || lower.contains("x86_64") || lower.contains("amd64")
-        }
+        lower.ends_with(".exe") && matches_target_arch_token(&lower, want_arm64)
+    })
+}
+
+/// Picks the Windows portable `.zip` asset matching `target_arch` (`aarch64` vs `x86_64`).
+pub fn select_portable_asset<'a>(
+    assets: &'a [GitHubReleaseAsset],
+    target_arch: &str,
+) -> Option<&'a GitHubReleaseAsset> {
+    let want_arm64 = target_arch.eq_ignore_ascii_case("aarch64")
+        || target_arch.eq_ignore_ascii_case("arm64");
+
+    assets.iter().find(|asset| {
+        let lower = asset.name.to_ascii_lowercase();
+        lower.ends_with(".zip")
+            && lower.contains("portable")
+            && matches_target_arch_token(&lower, want_arm64)
     })
 }
 
@@ -148,6 +169,7 @@ pub async fn check_github_release_update(
     let latest_clean = release.tag_name.trim().trim_start_matches(['v', 'V']);
     let update_available = is_newer_version(current_version, &release.tag_name);
     let matched_asset = select_installer_asset(&release.assets, target_arch);
+    let matched_portable = select_portable_asset(&release.assets, target_arch);
 
     Ok(UpdateCheckResult {
         current_version: current_version.to_string(),
@@ -156,6 +178,8 @@ pub async fn check_github_release_update(
         release_url: release.html_url,
         download_url: matched_asset.map(|a| a.browser_download_url.clone()),
         asset_name: matched_asset.map(|a| a.name.clone()),
+        portable_url: matched_portable.map(|a| a.browser_download_url.clone()),
+        portable_asset_name: matched_portable.map(|a| a.name.clone()),
         notes: release.body,
         source: "github_releases".to_string(),
     })
@@ -163,7 +187,10 @@ pub async fn check_github_release_update(
 
 #[cfg(test)]
 mod tests {
-    use super::{is_newer_version, parse_semver, select_installer_asset, GitHubReleaseAsset};
+    use super::{
+        is_newer_version, parse_semver, select_installer_asset, select_portable_asset,
+        GitHubReleaseAsset,
+    };
 
     #[test]
     fn semver_parsing_and_comparison_handles_prefixes_and_prereleases() {
@@ -183,12 +210,24 @@ mod tests {
     fn selects_architecture_matched_nsis_installer() {
         let assets = vec![
             GitHubReleaseAsset {
+                name: "Nuvio_0.2.0_x64-setup.exe.sig".into(),
+                browser_download_url: "https://example.com/x64.exe.sig".into(),
+            },
+            GitHubReleaseAsset {
                 name: "Nuvio_0.2.0_x64-setup.exe".into(),
                 browser_download_url: "https://example.com/x64.exe".into(),
             },
             GitHubReleaseAsset {
                 name: "Nuvio_0.2.0_arm64-setup.exe".into(),
                 browser_download_url: "https://example.com/arm64.exe".into(),
+            },
+            GitHubReleaseAsset {
+                name: "Nuvio_0.2.0_x64-portable.zip".into(),
+                browser_download_url: "https://example.com/x64-portable.zip".into(),
+            },
+            GitHubReleaseAsset {
+                name: "Nuvio_0.2.0_arm64-portable.zip".into(),
+                browser_download_url: "https://example.com/arm64-portable.zip".into(),
             },
         ];
 
@@ -199,6 +238,14 @@ mod tests {
         assert_eq!(
             select_installer_asset(&assets, "x86_64").map(|a| a.name.as_str()),
             Some("Nuvio_0.2.0_x64-setup.exe")
+        );
+        assert_eq!(
+            select_portable_asset(&assets, "aarch64").map(|a| a.name.as_str()),
+            Some("Nuvio_0.2.0_arm64-portable.zip")
+        );
+        assert_eq!(
+            select_portable_asset(&assets, "x86_64").map(|a| a.name.as_str()),
+            Some("Nuvio_0.2.0_x64-portable.zip")
         );
     }
 }

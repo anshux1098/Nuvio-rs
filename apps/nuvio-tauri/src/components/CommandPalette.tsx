@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import type { MetaPreview, SearchAddonGroup } from "../types/stremio";
+import type { LocalSearchEntry, MetaPreview, SearchAddonGroup } from "../types/stremio";
 import { optimizeImageUrl } from "../utils/imageUrl";
 
 export type CommandPaletteActionId =
   | "nav_home"
+  | "nav_discover"
   | "nav_library"
   | "nav_addons"
   | "nav_settings"
@@ -24,7 +25,14 @@ const QUICK_ACTIONS: QuickAction[] = [
     id: "nav_home",
     label: "Home",
     subtitle: "Featured hero & home catalogs",
-    keywords: "home browse discover featured",
+    keywords: "home browse featured",
+    badge: "View",
+  },
+  {
+    id: "nav_discover",
+    label: "Discover",
+    subtitle: "Browse catalogs by type, genre, and year",
+    keywords: "discover genres catalog browse filter movies series",
     badge: "View",
   },
   {
@@ -83,6 +91,9 @@ export function CommandPalette({
 }: CommandPaletteProps) {
   const [query, setQuery] = useState("");
   const [searching, setSearching] = useState(false);
+  const [localResults, setLocalResults] = useState<{ meta: MetaPreview; addonName: string }[]>(
+    []
+  );
   const [searchResults, setSearchResults] = useState<{ meta: MetaPreview; addonName: string }[]>(
     []
   );
@@ -93,6 +104,7 @@ export function CommandPalette({
   useEffect(() => {
     if (!open) {
       setQuery("");
+      setLocalResults([]);
       setSearchResults([]);
       setSearching(false);
       setSelectedIndex(0);
@@ -105,17 +117,49 @@ export function CommandPalette({
     return () => window.clearTimeout(timer);
   }, [open]);
 
-  // 250ms debounced catalog search via `search_addons`
+  // Instant <5ms SQLite FTS5 local search + 250ms debounced network catalog search
   useEffect(() => {
     if (!open) return;
     const trimmed = query.trim();
     if (trimmed.length < 2) {
+      setLocalResults([]);
       setSearchResults([]);
       setSearching(false);
       return;
     }
 
     let cancelled = false;
+    invoke<LocalSearchEntry[]>("local_search_query", { query: trimmed, limit: 6 })
+      .then((hits) => {
+        if (cancelled) return;
+        setLocalResults(
+          hits.map((h) => ({
+            addonName: h.source_kind === "library" ? "Library" : h.source_kind === "history" ? "History" : "Cached",
+            meta: {
+              id: h.content_id,
+              type: h.media_type,
+              name: h.name,
+              poster: h.poster,
+              banner: null,
+              background: null,
+              landscapePoster: null,
+              logo: null,
+              posterShape: "poster",
+              description: null,
+              releaseInfo: h.release_info,
+              released: null,
+              imdbRating: null,
+              genres: [],
+              runtime: null,
+              status: null,
+            },
+          }))
+        );
+      })
+      .catch(() => {
+        if (!cancelled) setLocalResults([]);
+      });
+
     setSearching(true);
     const timer = window.setTimeout(() => {
       invoke<SearchAddonGroup[]>("search_addons", { query: trimmed })
@@ -164,15 +208,23 @@ export function CommandPalette({
       action,
     }));
 
-    const matchedMetas = searchResults.map<PaletteEntry>((item) => ({
-      kind: "meta",
-      key: `meta:${item.meta.type}:${item.meta.id}`,
-      meta: item.meta,
-      addonName: item.addonName,
-    }));
+    const seenMeta = new Set<string>();
+    const matchedMetas: PaletteEntry[] = [];
+    for (const item of [...localResults, ...searchResults]) {
+      const k = `${item.meta.type}:${item.meta.id}`;
+      if (seenMeta.has(k)) continue;
+      seenMeta.add(k);
+      matchedMetas.push({
+        kind: "meta",
+        key: `meta:${k}`,
+        meta: item.meta,
+        addonName: item.addonName,
+      });
+      if (matchedMetas.length >= 10) break;
+    }
 
     return [...matchedActions, ...matchedMetas];
-  }, [query, searchResults]);
+  }, [localResults, query, searchResults]);
 
   useEffect(() => {
     setSelectedIndex((prev) => {

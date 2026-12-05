@@ -4,6 +4,7 @@
 
 pub mod addons;
 pub mod backup;
+pub mod cache_index;
 pub mod db;
 pub mod error;
 pub mod image_cache;
@@ -18,6 +19,10 @@ mod tests;
 pub use addons::{AddonRepository, InstalledAddon, InstalledAddonInput};
 pub use backup::{
     export_backup, import_backup, BackupProfileEntry, NuvioBackupPayload, NUVIO_BACKUP_VERSION,
+};
+pub use cache_index::{
+    CachedStreamLink, LocalSearchEntry, LocalSearchRepository, StreamLinkCacheRepository,
+    UpsertCachedStreamLink, STREAM_LINK_CACHE_TTL_MS,
 };
 pub use db::{StorageDatabase, CURRENT_SCHEMA_VERSION};
 pub use error::{StorageError, StorageResult};

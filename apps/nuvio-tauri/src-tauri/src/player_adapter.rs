@@ -1,11 +1,12 @@
 //! Thin Tauri v2 IPC adapter bridging `nuvio_player` types to `tauri_plugin_libmpv`.
 
+use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use nuvio_player::{
-    clamp_speed, clamp_subtitle_delay, clamp_volume, parse_mpv_track_list, AspectMode, HwdecMode,
-    MpvLaunchConfig, PlayerCommand, PlayerSnapshot,
+    clamp_speed, clamp_subtitle_delay, clamp_volume, parse_mpv_chapter_list,
+    parse_mpv_track_list, AspectMode, HwdecMode, MpvLaunchConfig, PlayerCommand, PlayerSnapshot,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -74,6 +75,32 @@ pub fn validate_playable_url(raw: &str) -> Result<String, PlayerErrorPayload> {
             dll_search_paths: Vec::new(),
         })
     }
+}
+
+fn sanitize_http_headers(
+    headers: Option<&BTreeMap<String, String>>,
+) -> Result<Vec<String>, PlayerErrorPayload> {
+    let Some(map) = headers else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::with_capacity(map.len());
+    for (k, v) in map {
+        let key = k.trim();
+        let val = v.trim();
+        if key.is_empty() || val.is_empty() {
+            continue;
+        }
+        if key.contains(['\r', '\n', '\0', ':']) || val.contains(['\r', '\n', '\0']) {
+            return Err(PlayerErrorPayload {
+                code: "MPV_INVALID_HEADER".to_string(),
+                message: "Blocked invalid HTTP header passed for media playback.".to_string(),
+                detail: format!("rejected header '{key}'"),
+                dll_search_paths: Vec::new(),
+            });
+        }
+        out.push(format!("{key}: {val}"));
+    }
+    Ok(out)
 }
 
 fn should_emit_snapshot(last: &Option<PlayerSnapshot>, next: &PlayerSnapshot) -> bool {
@@ -245,6 +272,7 @@ pub fn build_mpv_config(launch_config: &MpvLaunchConfig) -> Result<MpvConfig, St
             "mute": "flag",
             "speed": "double",
             "track-list": "string",
+            "chapter-list": "string",
             "aid": "string",
             "sid": "string",
             "sub-delay": "double",
@@ -586,6 +614,18 @@ async fn query_snapshot<R: Runtime>(
             other => other,
         };
         let parsed = parse_mpv_track_list(&raw_tracks);
+        let raw_chapters_val = mpv
+            .get_property(
+                "chapter-list".to_string(),
+                "string".to_string(),
+                MAIN_WINDOW_LABEL,
+            )
+            .unwrap_or(Value::Null);
+        let raw_chapters = match raw_chapters_val {
+            Value::String(ref json_str) => serde_json::from_str(json_str).unwrap_or(Value::Null),
+            other => other,
+        };
+        let chapters = parse_mpv_chapter_list(&raw_chapters);
         let get_str = |name: &str| -> Option<String> {
             mpv.get_property(name.to_string(), "string".to_string(), MAIN_WINDOW_LABEL)
                 .ok()
@@ -616,6 +656,7 @@ async fn query_snapshot<R: Runtime>(
             active_audio_id,
             active_sub_id,
             subtitle_delay_sec,
+            chapters,
             eof_reached,
             error: None,
         })
@@ -651,8 +692,13 @@ pub async fn player_command<R: Runtime>(
         None => None,
     };
 
+    let validated_headers = match &command {
+        PlayerCommand::LoadUrl { headers, .. } => Some(sanitize_http_headers(headers.as_ref())?),
+        _ => None,
+    };
+
     match &mut command {
-        PlayerCommand::LoadUrl { url } => {
+        PlayerCommand::LoadUrl { url, .. } => {
             *url = validate_playable_url(url)?;
             ensure_initialized(&app, &state, None).await?;
         }
@@ -694,7 +740,7 @@ pub async fn player_command<R: Runtime>(
     run_mpv_blocking(move || {
         let mpv = app_clone.mpv();
         match command {
-            PlayerCommand::LoadUrl { url } => {
+            PlayerCommand::LoadUrl { url, .. } => {
                 let sanitized_target = Url::parse(&url)
                     .map(|parsed| {
                         let host = parsed.host_str().unwrap_or("<unknown>");
@@ -706,6 +752,8 @@ pub async fn player_command<R: Runtime>(
                     .unwrap_or_else(|_| "<invalid-url>".to_string());
                 tracing::info!("[nuvio-player] LoadUrl target={sanitized_target}");
                 let (keepaspect, panscan) = current_aspect.mpv_properties();
+                let header_list = validated_headers.unwrap_or_default();
+                mpv.set_property("http-header-fields", &json!(header_list), MAIN_WINDOW_LABEL)?;
                 mpv.set_property("keepaspect", &json!(keepaspect), MAIN_WINDOW_LABEL)?;
                 mpv.set_property("panscan", &json!(panscan), MAIN_WINDOW_LABEL)?;
                 mpv.set_property("video-unscaled", &json!("no"), MAIN_WINDOW_LABEL)?;
@@ -867,7 +915,7 @@ mod tests {
 
     use super::{
         build_mpv_config, map_mpv_error, map_track_selection_command, resolve_active_track_id,
-        should_emit_snapshot, validate_playable_url,
+        sanitize_http_headers, should_emit_snapshot, validate_playable_url,
     };
 
     #[test]
@@ -1035,5 +1083,25 @@ mod tests {
             resolve_active_track_id(Some("auto"), &tracks, Some(1)),
             Some(1)
         );
+    }
+
+    #[test]
+    fn sanitizes_http_headers_and_blocks_crlf_injection() {
+        let mut ok_headers = std::collections::BTreeMap::new();
+        ok_headers.insert("Referer".to_string(), "https://cdn.example/".to_string());
+        ok_headers.insert("User-Agent".to_string(), "Nuvio/2.0".to_string());
+        let formatted = sanitize_http_headers(Some(&ok_headers)).expect("valid headers");
+        assert_eq!(
+            formatted,
+            vec![
+                "Referer: https://cdn.example/".to_string(),
+                "User-Agent: Nuvio/2.0".to_string()
+            ]
+        );
+        assert!(sanitize_http_headers(None).unwrap().is_empty());
+
+        let mut bad_headers = std::collections::BTreeMap::new();
+        bad_headers.insert("Referer".to_string(), "https://evil\r\nX-Injected: 1".to_string());
+        assert!(sanitize_http_headers(Some(&bad_headers)).is_err());
     }
 }

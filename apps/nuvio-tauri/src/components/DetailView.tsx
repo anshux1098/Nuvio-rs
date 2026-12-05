@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import type {
   AddonStreamGroup,
   LibraryItem,
@@ -8,10 +9,12 @@ import type {
   MarkWatchedInput,
   MetaDetail,
   MetaResponse,
+  MetaTrailer,
   NextEpisodeTargetInfo,
   P2pStartResponse,
   PlayerLaunchTarget,
   StreamItem,
+  StreamsChunkPayload,
   VideoItem,
   WatchProgressEntry,
 } from "../types/stremio";
@@ -24,6 +27,7 @@ interface EpisodeCardProps {
   ep: VideoItem;
   isSelected: boolean;
   isWatched: boolean;
+  blurSpoiler?: boolean;
   epProgress: WatchProgressEntry | undefined;
   onSelect: () => void;
   onToggleWatched: (e: React.MouseEvent) => void;
@@ -33,6 +37,7 @@ function EpisodeCard({
   ep,
   isSelected,
   isWatched,
+  blurSpoiler = false,
   epProgress,
   onSelect,
   onToggleWatched,
@@ -40,6 +45,7 @@ function EpisodeCard({
   const { cardRef, onPointerEnter, onPointerMove, onPointerLeave } =
     useParallaxTilt<HTMLDivElement>();
   const thumbUrl = optimizeImageUrl(ep.thumbnail, "still");
+  const hideSpoiler = blurSpoiler && !isWatched;
 
   return (
     <div
@@ -70,12 +76,19 @@ function EpisodeCard({
             alt={ep.title}
             loading="lazy"
             decoding="async"
-            className="h-full w-full object-cover"
+            className={`h-full w-full object-cover transition duration-300 ${
+              hideSpoiler ? "scale-105 blur-lg brightness-75" : ""
+            }`}
           />
         ) : (
           <div className="flex h-full items-center justify-center text-xs text-white/40">
             S{ep.season ?? 0}E{ep.episode ?? 0}
           </div>
+        )}
+        {hideSpoiler && (
+          <span className="pointer-events-none absolute top-2.5 left-2.5 rounded-full bg-black/65 px-2.5 py-0.5 text-[10px] font-medium text-white/75 backdrop-blur-md">
+            Spoiler Hidden
+          </span>
         )}
         <div className="tvos-card-glare pointer-events-none absolute inset-0 rounded-2xl" />
         <div className="absolute inset-0 bg-gradient-to-t from-black/75 via-transparent to-transparent" />
@@ -113,7 +126,9 @@ function EpisodeCard({
         {ep.title}
       </p>
       {ep.overview && (
-        <p className="mt-0.5 line-clamp-2 text-[12px] text-white/50">{ep.overview}</p>
+        <p className="mt-0.5 line-clamp-2 text-[12px] text-white/50">
+          {hideSpoiler ? "Episode synopsis hidden until watched." : ep.overview}
+        </p>
       )}
     </div>
   );
@@ -126,6 +141,7 @@ interface DetailViewProps {
   continueWatching: WatchProgressEntry[];
   watchedKeys: string[];
   p2pEnabled?: boolean;
+  blurUnwatchedEpisodes?: boolean;
   onBack: () => void;
   onLibraryChanged: () => void;
   onProgressChanged: () => void;
@@ -222,6 +238,7 @@ export function DetailView({
   continueWatching,
   watchedKeys,
   p2pEnabled = true,
+  blurUnwatchedEpisodes = false,
   onBack,
   onLibraryChanged,
   onProgressChanged,
@@ -236,16 +253,28 @@ export function DetailView({
 
   const [streamGroups, setStreamGroups] = useState<AddonStreamGroup[]>([]);
   const [loadingStreams, setLoadingStreams] = useState(false);
+  const [fetchingMoreStreams, setFetchingMoreStreams] = useState(false);
   const [streamError, setStreamError] = useState<string | null>(null);
   const [streamNotice, setStreamNotice] = useState<string | null>(null);
   const [p2pStartingTitle, setP2pStartingTitle] = useState<string | null>(null);
   const [streamTab, setStreamTab] = useState<StreamTabFilter>("all");
   const [activeChips, setActiveChips] = useState<StreamChipFilter[]>([]);
   const [logoFailed, setLogoFailed] = useState(false);
+  const [activeTrailer, setActiveTrailer] = useState<MetaTrailer | null>(null);
   const streamsSectionRef = useRef<HTMLElement | null>(null);
   const detailContainerRef = useRef<HTMLDivElement | null>(null);
 
-  useSpatialNav({ enabled: true, containerRef: detailContainerRef, onEscape: onBack });
+  useSpatialNav({
+    enabled: true,
+    containerRef: detailContainerRef,
+    onEscape: () => {
+      if (activeTrailer) {
+        setActiveTrailer(null);
+      } else {
+        onBack();
+      }
+    },
+  });
 
   const isSaved = useMemo(
     () =>
@@ -263,6 +292,7 @@ export function DetailView({
     setMetaError(null);
     setMeta(null);
     setLogoFailed(false);
+    setActiveTrailer(null);
     setSelectedEpisode(null);
     setStreamGroups([]);
     setStreamNotice(null);
@@ -317,33 +347,63 @@ export function DetailView({
         },
       ]);
       setLoadingStreams(false);
+      setFetchingMoreStreams(false);
       setStreamError(null);
       return;
     }
 
     let cancelled = false;
+    let unlisten: (() => void) | undefined;
+    const requestId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    setStreamGroups([]);
     setLoadingStreams(true);
+    setFetchingMoreStreams(true);
     setStreamError(null);
     setStreamNotice(null);
 
-    invoke<AddonStreamGroup[]>("streams_fetch", {
-      mediaType: meta.type,
-      videoId: activeVideoId,
-    })
-      .then((groups) => {
-        if (cancelled) return;
-        setStreamGroups(groups);
-      })
-      .catch((err) => {
-        if (cancelled) return;
-        setStreamError(typeof err === "string" ? err : "Failed to fetch streams");
-      })
-      .finally(() => {
-        if (!cancelled) setLoadingStreams(false);
-      });
+    const startFetch = async () => {
+      try {
+        unlisten = await listen<StreamsChunkPayload>("nuvio://streams-chunk", (event) => {
+          if (cancelled || event.payload.request_id !== requestId) return;
+          const chunk = event.payload.group;
+          setStreamGroups((prev) => {
+            const withoutDup = prev.filter(
+              (g) => !(g.addon_id === chunk.addon_id && g.manifest_url === chunk.manifest_url)
+            );
+            return [...withoutDup, chunk];
+          });
+          setLoadingStreams(false);
+        });
+      } catch {
+        // Ignore event listener errors outside Tauri runtime
+      }
+
+      try {
+        const finalGroups = await invoke<AddonStreamGroup[]>("streams_fetch_progressive", {
+          requestId,
+          mediaType: meta.type,
+          videoId: activeVideoId,
+        });
+        if (!cancelled) {
+          setStreamGroups(finalGroups);
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setStreamError(typeof err === "string" ? err : "Failed to fetch streams");
+        }
+      } finally {
+        if (!cancelled) {
+          setLoadingStreams(false);
+          setFetchingMoreStreams(false);
+        }
+      }
+    };
+
+    void startFetch();
 
     return () => {
       cancelled = true;
+      unlisten?.();
     };
   }, [activeVideoId, meta, selectedEpisode]);
 
@@ -501,6 +561,21 @@ export function DetailView({
     });
     const imdbId = resolvedIdentity.imdbId;
     const backdropUrl = selectedEpisode?.thumbnail ?? meta.background ?? null;
+    const linkCacheKey = buildEpisodeKey(
+      meta.id,
+      resolvedIdentity.season,
+      resolvedIdentity.episode
+    );
+    const requestHeaders = stream.behaviorHints?.proxyHeaders?.request ?? null;
+    const fallbackStreams = streamGroups
+      .flatMap((g) => g.streams)
+      .filter((s) => {
+        if (s === stream) return false;
+        const c = classifyStream(s);
+        return c.kind === "http" || (c.kind === "p2p" && p2pEnabled !== false);
+      })
+      .sort((a, b) => (b.score?.score ?? 0) - (a.score?.score ?? 0))
+      .slice(0, 6);
 
     if (classified.kind === "p2p") {
       if (p2pEnabled === false) {
@@ -526,6 +601,9 @@ export function DetailView({
         setP2pStartingTitle(null);
         onPlayTarget({
           url: p2p.stream_url,
+          headers: null,
+          linkCacheKey,
+          fallbackStreams,
           title: meta.name,
           subtitle: selectedEpisode
             ? `S${selectedEpisode.season ?? 0}E${selectedEpisode.episode ?? 0} · ${selectedEpisode.title}`
@@ -545,6 +623,7 @@ export function DetailView({
           preferredStreamHint: {
             preferP2p: true,
             resolution: stream.score?.resolution ?? null,
+            bingeGroup: stream.behaviorHints?.bingeGroup ?? null,
           },
         });
       } catch (err) {
@@ -564,8 +643,20 @@ export function DetailView({
     }
 
     setStreamNotice(null);
+    void invoke("stream_link_cache_set", {
+      entry: {
+        cache_key: linkCacheKey,
+        url: classified.playableUrl,
+        headers: requestHeaders ?? {},
+        resolution: stream.score?.resolution ?? null,
+      },
+    }).catch(() => {});
+
     onPlayTarget({
       url: classified.playableUrl,
+      headers: requestHeaders,
+      linkCacheKey,
+      fallbackStreams,
       title: meta.name,
       subtitle: selectedEpisode
         ? `S${selectedEpisode.season ?? 0}E${selectedEpisode.episode ?? 0} · ${selectedEpisode.title}`
@@ -577,14 +668,15 @@ export function DetailView({
       p2pSessionId: null,
       poster: meta.poster,
       backdrop: backdropUrl,
-      seasonNumber: selectedEpisode?.season ?? null,
-      episodeNumber: selectedEpisode?.episode ?? null,
+      seasonNumber: resolvedIdentity.season,
+      episodeNumber: resolvedIdentity.episode,
       episodeTitle: selectedEpisode?.title ?? null,
       resumePositionMs: activeProgress ? activeProgress.position_ms : 0,
       episodesQueue: orderedEpisodesQueue.length > 0 ? orderedEpisodesQueue : undefined,
       preferredStreamHint: {
         preferP2p: false,
         resolution: stream.score?.resolution ?? null,
+        bingeGroup: stream.behaviorHints?.bingeGroup ?? null,
       },
     });
   };
@@ -748,6 +840,17 @@ export function DetailView({
             >
               {isSaved ? "✓ In Library" : "+ Add to Library"}
             </button>
+
+            {meta.trailers.length > 0 && (
+              <button
+                type="button"
+                data-focusable="true"
+                onClick={() => setActiveTrailer(meta.trailers[0] ?? null)}
+                className="apple-glass rounded-full px-5 py-2.5 text-sm font-medium text-white transition hover:bg-white/[0.18] focus:outline-none focus-visible:ring-2 focus-visible:ring-white"
+              >
+                ▶ Watch Trailer{meta.trailers.length > 1 ? ` (${meta.trailers.length})` : ""}
+              </button>
+            )}
           </div>
         </div>
       </section>
@@ -799,6 +902,7 @@ export function DetailView({
                   ep={ep}
                   isSelected={isSelected}
                   isWatched={isWatched}
+                  blurSpoiler={blurUnwatchedEpisodes}
                   epProgress={epProgress}
                   onSelect={() => setSelectedEpisode(ep)}
                   onToggleWatched={(e) => void handleToggleEpisodeWatched(e, ep, isWatched)}
@@ -909,6 +1013,13 @@ export function DetailView({
           </div>
         )}
 
+        {fetchingMoreStreams && !loadingStreams && (
+          <div className="flex items-center gap-2 px-1 text-[11px] text-[#8CC8FF]">
+            <span className="h-2.5 w-2.5 animate-spin rounded-full border border-[#8CC8FF] border-t-transparent" />
+            <span>Loading additional stream addons...</span>
+          </div>
+        )}
+
         {loadingStreams ? (
           <div className="space-y-2.5">
             {Array.from({ length: 3 }).map((_, i) => (
@@ -999,6 +1110,98 @@ export function DetailView({
           </div>
         )}
       </section>
+
+      {/* In-App Stremio Meta Trailer Modal */}
+      {activeTrailer && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={`Trailer: ${activeTrailer.name}`}
+          onClick={() => setActiveTrailer(null)}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-6 backdrop-blur-xl"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="apple-glass w-full max-w-4xl overflow-hidden rounded-3xl p-4 shadow-2xl"
+          >
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2 px-1">
+              <div className="min-w-0">
+                <p className="truncate text-sm font-semibold text-white">
+                  {activeTrailer.name}
+                </p>
+                <p className="text-[11px] text-white/55">
+                  {activeTrailer.type}
+                  {activeTrailer.seasonNumber !== null
+                    ? ` · Season ${activeTrailer.seasonNumber}`
+                    : ""}
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                {!/^https?:\/\//i.test(activeTrailer.key) && (
+                  <a
+                    href={`https://www.youtube.com/watch?v=${encodeURIComponent(activeTrailer.key)}`}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="rounded-full bg-white/10 px-3 py-1 text-[11px] font-medium text-white/85 transition hover:bg-white/20"
+                  >
+                    Open on YouTube
+                  </a>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setActiveTrailer(null)}
+                  className="rounded-full bg-white/10 px-3 py-1 text-xs font-medium text-white/80 hover:bg-white/20 hover:text-white"
+                >
+                  Close
+                </button>
+              </div>
+            </div>
+
+            {meta.trailers.length > 1 && (
+              <div className="mb-3 flex flex-wrap gap-1.5 px-1">
+                {meta.trailers.map((tr) => {
+                  const selected = tr.key === activeTrailer.key;
+                  return (
+                    <button
+                      key={`${tr.id}-${tr.key}`}
+                      type="button"
+                      onClick={() => setActiveTrailer(tr)}
+                      className={`rounded-full px-3 py-1 text-[11px] font-medium transition ${
+                        selected
+                          ? "bg-white text-[#08090C] font-semibold"
+                          : "bg-white/[0.08] text-white/75 hover:bg-white/[0.16] hover:text-white"
+                      }`}
+                    >
+                      {tr.name}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
+            <div className="aspect-video w-full overflow-hidden rounded-2xl bg-black">
+              {/^https?:\/\//i.test(activeTrailer.key) ? (
+                <video
+                  key={activeTrailer.key}
+                  src={activeTrailer.key}
+                  controls
+                  autoPlay
+                  className="h-full w-full"
+                />
+              ) : (
+                <iframe
+                  key={activeTrailer.key}
+                  title={activeTrailer.name}
+                  src={`https://www.youtube-nocookie.com/embed/${encodeURIComponent(activeTrailer.key)}?autoplay=1&rel=0`}
+                  allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+                  allowFullScreen
+                  className="h-full w-full border-0"
+                />
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

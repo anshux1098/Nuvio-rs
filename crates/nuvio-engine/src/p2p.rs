@@ -59,6 +59,7 @@ pub struct P2pStartRequest {
 #[derive(Clone)]
 pub struct TorrentSessionHandle {
     pub session_id: String,
+    pub info_hash: String,
     pub torrent_id: usize,
     pub handle: Arc<ManagedTorrent>,
     pub file_idx: usize,
@@ -95,6 +96,28 @@ pub fn normalize_info_hash(raw: &str) -> EngineResult<String> {
     } else {
         Ok(cleaned)
     }
+}
+
+/// Extracts a normalized lowercase `btih` info-hash from `req.info_hash` or `req.magnet_uri`.
+pub fn extract_request_info_hash(req: &P2pStartRequest) -> Option<String> {
+    if let Some(raw) = req.info_hash.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(norm) = normalize_info_hash(raw) {
+            return Some(norm);
+        }
+    }
+    let raw_magnet = req.magnet_uri.as_deref().map(str::trim).filter(|s| !s.is_empty())?;
+    let parsed = url::Url::parse(raw_magnet).ok()?;
+    for (k, v) in parsed.query_pairs() {
+        if k.eq_ignore_ascii_case("xt") {
+            let val = v.trim();
+            if let Some(rest) = strip_prefix_ascii_case(val, "urn:btih:") {
+                if let Ok(norm) = normalize_info_hash(rest) {
+                    return Some(norm);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Normalizes Stremio `sources` (`tracker:...`, `dht:...`, raw URLs), extracts any `tr=`
@@ -410,8 +433,76 @@ impl TorrentEngine {
         })
     }
 
-    /// Starts streaming a torrent, tearing down any previous active session cleanly first.
+    /// Starts streaming a torrent, reusing an active live `librqbit` handle when `info_hash`
+    /// matches (ideal for multi-file season packs), otherwise tearing down prior sessions first.
     pub async fn start_stream(&self, req: P2pStartRequest) -> EngineResult<TorrentSessionHandle> {
+        let req_hash = extract_request_info_hash(&req);
+
+        // Reuse live season-pack handle if the requested info_hash is already active.
+        if let Some(ref target_hash) = req_hash {
+            let matching_entry = {
+                let guard = self.active.read().await;
+                guard
+                    .values()
+                    .find(|entry| entry.info_hash == *target_hash)
+                    .cloned()
+            };
+            if let Some(reused) = matching_entry {
+                if let Ok(files) = reused.handle.with_metadata(|meta| {
+                    meta.file_infos
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, info)| {
+                            (
+                                idx,
+                                info.relative_filename.to_string_lossy().into_owned(),
+                                info.len,
+                            )
+                        })
+                        .collect::<Vec<(usize, String, u64)>>()
+                }) {
+                    if let Some(selected_idx) = select_video_file_index(
+                        &files,
+                        req.file_idx,
+                        req.file_must_include.as_deref(),
+                    ) {
+                        if let Some((_, file_name, file_len)) =
+                            files.into_iter().find(|(idx, _, _)| *idx == selected_idx)
+                        {
+                            if selected_idx != reused.file_idx {
+                                let mut only_files = HashSet::new();
+                                only_files.insert(selected_idx);
+                                self.session
+                                    .update_only_files(&reused.handle, &only_files)
+                                    .await
+                                    .map_err(|e| {
+                                        EngineError::P2p(format!(
+                                            "failed to switch season-pack file: {e:#}"
+                                        ))
+                                    })?;
+                            }
+
+                            let new_session_id = generate_session_id();
+                            let entry = TorrentSessionHandle {
+                                session_id: new_session_id.clone(),
+                                info_hash: reused.info_hash.clone(),
+                                torrent_id: reused.torrent_id,
+                                handle: Arc::clone(&reused.handle),
+                                file_idx: selected_idx,
+                                file_name,
+                                file_len,
+                            };
+
+                            let mut guard = self.active.write().await;
+                            guard.remove(&reused.session_id);
+                            guard.insert(new_session_id, entry.clone());
+                            return Ok(entry);
+                        }
+                    }
+                }
+            }
+        }
+
         self.stop_all().await?;
 
         let (magnet, trackers) = build_magnet_uri_and_trackers(&req)?;
@@ -533,10 +624,17 @@ impl TorrentEngine {
                 .map_err(|e| EngineError::P2p(format!("failed to unpause torrent: {e:#}")))?;
         }
 
+        let resolved_hash = req_hash.unwrap_or_else(|| {
+            format!(
+                "tid-{}",
+                handle.id()
+            )
+        });
         let session_id = generate_session_id();
 
         let entry = TorrentSessionHandle {
             session_id: session_id.clone(),
+            info_hash: resolved_hash,
             torrent_id,
             handle,
             file_idx: selected_idx,
@@ -679,6 +777,28 @@ mod tests {
         assert!(uri.starts_with("magnet:?xt=urn:btih:abcdef0123456789abcdef0123456789abcdef01"));
         assert!(uri.contains("&tr=udp%3A%2F%2Ftracker.opentrackr.org%3A1337%2Fannounce"));
         assert!(uri.contains("&tr=https%3A%2F%2Ftracker.example.com%2Fannounce"));
+    }
+
+    #[test]
+    fn extracts_normalized_info_hash_from_request_or_magnet() {
+        assert_eq!(
+            super::extract_request_info_hash(&P2pStartRequest {
+                info_hash: Some("ABCDEF0123456789 ".into()),
+                ..Default::default()
+            }),
+            Some("abcdef0123456789".to_string())
+        );
+        assert_eq!(
+            super::extract_request_info_hash(&P2pStartRequest {
+                magnet_uri: Some("magnet:?xt=urn:btih:AABBCCDD11223344&dn=SeasonPack".into()),
+                ..Default::default()
+            }),
+            Some("aabbccdd11223344".to_string())
+        );
+        assert_eq!(
+            super::extract_request_info_hash(&P2pStartRequest::default()),
+            None
+        );
     }
 
     #[test]

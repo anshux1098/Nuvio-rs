@@ -21,4 +21,7 @@ pub use error::{PlayerError, PlayerResult};
 pub use events::PlaybackEvent;
 pub use snapshot::PlayerSnapshot;
 pub use subtitle_style::{AssOverrideMode, SubtitleStyle};
-pub use tracks::{parse_mpv_track_list, MediaTrack, ParsedTracks, TrackKind};
+pub use tracks::{
+    parse_mpv_chapter_list, parse_mpv_track_list, ChapterMarker, MediaTrack, ParsedTracks,
+    TrackKind,
+};

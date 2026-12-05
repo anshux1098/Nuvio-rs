@@ -7,12 +7,15 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use axum::body::Body;
-use axum::extract::{Path, State};
-use axum::http::header::{ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, HOST, RANGE};
+use axum::extract::{Path, Query, State};
+use axum::http::header::{
+    ACCEPT_RANGES, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, HOST, RANGE,
+};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
+use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt};
 use tokio::net::TcpListener;
 use tokio::sync::RwLock;
@@ -41,11 +44,18 @@ pub trait RangeStreamSource: Send + Sync {
     }
 }
 
+/// Callback trait implemented by the storage/network layer to serve disk-cached artwork.
+#[async_trait]
+pub trait ImageCacheResolver: Send + Sync {
+    async fn fetch_or_get_image(&self, url: &str) -> EngineResult<(Vec<u8>, String)>;
+}
+
 #[derive(Clone, Default)]
 struct BridgeState {
     expected_port: Option<u16>,
-    torrent_engine: Option<Arc<TorrentEngine>>,
+    torrent_engine: Arc<RwLock<Option<Arc<TorrentEngine>>>>,
     custom_sources: Arc<RwLock<HashMap<String, Arc<dyn RangeStreamSource>>>>,
+    image_resolver: Option<Arc<dyn ImageCacheResolver>>,
 }
 
 fn validate_loopback_host(headers: &HeaderMap, expected_port: Option<u16>) -> Result<(), StatusCode> {
@@ -73,6 +83,7 @@ fn validate_loopback_host(headers: &HeaderMap, expected_port: Option<u16>) -> Re
 /// Running local loopback HTTP bridge server handle.
 pub struct LocalHttpBridge {
     addr: SocketAddr,
+    torrent_engine: Arc<RwLock<Option<Arc<TorrentEngine>>>>,
     custom_sources: Arc<RwLock<HashMap<String, Arc<dyn RangeStreamSource>>>>,
     server_task: Option<tokio::task::JoinHandle<()>>,
 }
@@ -101,6 +112,7 @@ impl LocalHttpBridge {
         Ok((
             Self {
                 addr,
+                torrent_engine: Arc::new(RwLock::new(None)),
                 custom_sources: Arc::new(RwLock::new(HashMap::new())),
                 server_task: None,
             },
@@ -110,13 +122,23 @@ impl LocalHttpBridge {
 
     /// Starts the local loopback HTTP bridge backed by an optional `TorrentEngine`.
     pub async fn start(torrent_engine: Option<Arc<TorrentEngine>>) -> EngineResult<Self> {
+        Self::start_with_resolver(torrent_engine, None).await
+    }
+
+    /// Starts the local loopback HTTP bridge with an optional `TorrentEngine` and disk image resolver.
+    pub async fn start_with_resolver(
+        torrent_engine: Option<Arc<TorrentEngine>>,
+        image_resolver: Option<Arc<dyn ImageCacheResolver>>,
+    ) -> EngineResult<Self> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
+        let torrent_slot = Arc::new(RwLock::new(torrent_engine));
         let custom_sources = Arc::new(RwLock::new(HashMap::new()));
         let state = BridgeState {
             expected_port: Some(addr.port()),
-            torrent_engine,
+            torrent_engine: Arc::clone(&torrent_slot),
             custom_sources: Arc::clone(&custom_sources),
+            image_resolver,
         };
         let app = Self::router_with_state(state);
         let server_task = tokio::spawn(async move {
@@ -125,9 +147,15 @@ impl LocalHttpBridge {
 
         Ok(Self {
             addr,
+            torrent_engine: torrent_slot,
             custom_sources,
             server_task: Some(server_task),
         })
+    }
+
+    /// Attaches a lazily warmed `TorrentEngine` to this already-running bridge.
+    pub async fn attach_torrent_engine(&self, engine: Arc<TorrentEngine>) {
+        *self.torrent_engine.write().await = Some(engine);
     }
 
     /// Registers a custom `RangeStreamSource` under `session_id`.
@@ -143,9 +171,15 @@ impl LocalHttpBridge {
     fn router_with_state(state: BridgeState) -> Router {
         Router::new()
             .route("/health", get(handle_health))
+            .route("/image", get(handle_image))
             .route("/stream/{session_id}", get(handle_stream))
             .route("/stats/{session_id}", get(handle_stats))
             .with_state(state)
+    }
+
+    /// Returns the base loopback origin (`http://127.0.0.1:<port>`).
+    pub fn base_url(&self) -> String {
+        format!("http://{}", self.addr)
     }
 
     /// Returns the bound loopback socket address (`127.0.0.1:<port>`).
@@ -211,7 +245,8 @@ async fn open_session_reader(
         return Ok((reader, custom.len(), custom.content_type()));
     }
 
-    let Some(ref engine) = state.torrent_engine else {
+    let engine = { state.torrent_engine.read().await.clone() };
+    let Some(engine) = engine else {
         return Err(StatusCode::NOT_FOUND);
     };
 
@@ -221,6 +256,38 @@ async fn open_session_reader(
         .map_err(|_| StatusCode::NOT_FOUND)?;
     let content_type = infer_video_content_type(&file_name);
     Ok((reader, total_len, content_type))
+}
+
+#[derive(Deserialize)]
+struct ImageQuery {
+    url: String,
+}
+
+async fn handle_image(
+    State(state): State<BridgeState>,
+    Query(query): Query<ImageQuery>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(status) = validate_loopback_host(&headers, state.expected_port) {
+        return status.into_response();
+    }
+    let Some(ref resolver) = state.image_resolver else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    match resolver.fetch_or_get_image(&query.url).await {
+        Ok((bytes, mime)) => {
+            let mut resp_headers = HeaderMap::new();
+            if let Ok(val) = HeaderValue::from_str(&mime) {
+                resp_headers.insert(CONTENT_TYPE, val);
+            }
+            resp_headers.insert(
+                CACHE_CONTROL,
+                HeaderValue::from_static("public, max-age=86400"),
+            );
+            (StatusCode::OK, resp_headers, Body::from(bytes)).into_response()
+        }
+        Err(_) => StatusCode::BAD_GATEWAY.into_response(),
+    }
 }
 
 async fn handle_health(State(state): State<BridgeState>, headers: HeaderMap) -> Response {
@@ -309,7 +376,8 @@ async fn handle_stats(
             return (StatusCode::OK, Json(stats)).into_response();
         }
     }
-    if let Some(ref engine) = state.torrent_engine {
+    let engine = { state.torrent_engine.read().await.clone() };
+    if let Some(engine) = engine {
         if let Some(stats) = engine.stats(&session_id).await {
             return (StatusCode::OK, Json(stats)).into_response();
         }

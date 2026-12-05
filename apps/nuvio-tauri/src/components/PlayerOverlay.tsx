@@ -49,7 +49,18 @@ const ASPECT_OPTIONS: { mode: AspectMode; label: string; desc: string }[] = [
   { mode: "stretch", label: "Stretch", desc: "Stretch to fill window" },
 ];
 
-type ActivePopover = "audio" | "subtitles" | "sources" | "sleep" | "speed" | "aspect" | null;
+type ActivePopover =
+  | "audio"
+  | "subtitles"
+  | "episodes"
+  | "chapters"
+  | "sources"
+  | "sleep"
+  | "speed"
+  | "aspect"
+  | null;
+const HOLD_TO_SPEED_MS = 220;
+const HOLD_TO_SPEED_RATE = 2.0;
 type SleepTimerMode = "off" | "15" | "30" | "60" | "end_of_episode";
 
 const SLEEP_TIMER_OPTIONS: { mode: SleepTimerMode; label: string; desc: string }[] = [
@@ -149,10 +160,12 @@ function pickBestNextEpisodeStream(
 
   const rank = (s: StreamItem) => {
     const isP2p = isP2pPlayableStream(s) && !isHttpPlayableStream(s);
+    const matchesBinge =
+      hint?.bingeGroup && s.behaviorHints?.bingeGroup === hint.bingeGroup ? 25_000 : 0;
     const matchesKind = hint ? (isP2p === hint.preferP2p ? 10_000 : 0) : 0;
     const matchesRes =
       hint?.resolution && s.score?.resolution === hint.resolution ? 2_500 : 0;
-    return matchesKind + matchesRes + (s.score?.score ?? 0);
+    return matchesBinge + matchesKind + matchesRes + (s.score?.score ?? 0);
   };
 
   candidates.sort((a, b) => rank(b) - rank(a));
@@ -259,9 +272,16 @@ export function PlayerOverlay({
   const [switchingSourceKey, setSwitchingSourceKey] = useState<string | null>(null);
   const [sleepMode, setSleepMode] = useState<SleepTimerMode>("off");
   const [sleepRemainingSec, setSleepRemainingSec] = useState<number | null>(null);
+  const [drawerSeason, setDrawerSeason] = useState<number | null>(null);
+  const [episodeSwitchId, setEpisodeSwitchId] = useState<string | null>(null);
+  const [holdSpeedActive, setHoldSpeedActive] = useState<boolean>(false);
 
   const idleTimerRef = useRef<number | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+  const holdTimerRef = useRef<number | null>(null);
+  const holdTriggeredRef = useRef<boolean>(false);
+  const holdRestoreSpeedRef = useRef<number>(1);
+  const suppressNextCenterClickRef = useRef<boolean>(false);
   const resumeSoughtRef = useRef<boolean>(false);
   const initialPrefsAppliedRef = useRef<boolean>(false);
   const addonSubRestoredRef = useRef<boolean>(false);
@@ -277,10 +297,17 @@ export function PlayerOverlay({
   const unmountCleanupTimerRef = useRef<number | null>(null);
   const autoPlayTriggeredForRef = useRef<string | null>(null);
   const activePopoverRef = useRef<ActivePopover>(null);
+  const prefetchedStreamsRef = useRef<Map<string, AddonStreamGroup[]>>(new Map());
+  const prefetchingVideoIdRef = useRef<string | null>(null);
+  const fallbackInFlightRef = useRef<boolean>(false);
+  const fallbackFetchedForRef = useRef<string | null>(null);
 
   const hasDuration = snapshot.duration_sec > 0;
   const isPaused = snapshot.paused;
   const targetUrl = target.url;
+  const targetHeaders = target.headers ?? null;
+  const targetLinkCacheKey = target.linkCacheKey ?? null;
+  const targetFallbackStreams = target.fallbackStreams;
   const targetVideoId = target.videoId;
   const targetContentId = target.contentId;
   const targetContentType = target.contentType;
@@ -317,6 +344,7 @@ export function PlayerOverlay({
     setDismissedSkipKeys({});
     setSkipSegments([]);
     autoPlayTriggeredForRef.current = null;
+    fallbackInFlightRef.current = false;
   }, [targetUrl, targetVideoId]);
 
   // Lazily fetch series episode list when launched without episodesQueue (e.g. from Home CW)
@@ -553,6 +581,122 @@ export function PlayerOverlay({
     }
   }, []);
 
+  const attemptFallbackStream = useCallback(
+    async (errPayload: PlayerErrorPayload) => {
+      if (
+        fallbackInFlightRef.current ||
+        !onReplaceTarget ||
+        snapshotRef.current.duration_sec > 0
+      ) {
+        setPlayerError(errPayload);
+        return;
+      }
+      fallbackInFlightRef.current = true;
+
+      if (targetLinkCacheKey) {
+        void invoke("stream_link_cache_invalidate", { cacheKey: targetLinkCacheKey }).catch(
+          () => {}
+        );
+      }
+
+      try {
+        let candidates = [...(targetFallbackStreams ?? [])].filter(
+          (s) =>
+            (isHttpPlayableStream(s) && s.url?.trim() !== targetUrl) ||
+            (settings.p2p_enabled && isP2pPlayableStream(s))
+        );
+
+        if (
+          candidates.length === 0 &&
+          targetVideoId &&
+          fallbackFetchedForRef.current !== targetVideoId
+        ) {
+          fallbackFetchedForRef.current = targetVideoId;
+          const groups = await invoke<AddonStreamGroup[]>("streams_fetch", {
+            mediaType: targetContentType,
+            videoId: targetVideoId,
+          }).catch(() => [] as AddonStreamGroup[]);
+          candidates = groups
+            .flatMap((g) => g.streams)
+            .filter(
+              (s) =>
+                (isHttpPlayableStream(s) && s.url?.trim() !== targetUrl) ||
+                (settings.p2p_enabled && isP2pPlayableStream(s))
+            )
+            .sort((a, b) => (b.score?.score ?? 0) - (a.score?.score ?? 0));
+        }
+
+        const nextStream = candidates[0];
+        if (!nextStream) {
+          setPlayerError(errPayload);
+          return;
+        }
+
+        const remaining = candidates.slice(1, 6);
+        showToast("Stream failed — switching to fallback source...");
+
+        let nextUrl = "";
+        let nextHeaders: Record<string, string> | null = null;
+        let nextP2pSessionId: string | null = null;
+        const isHttp = isHttpPlayableStream(nextStream);
+
+        if (isHttp) {
+          nextUrl = nextStream.url!.trim();
+          nextHeaders = nextStream.behaviorHints?.proxyHeaders?.request ?? null;
+          if (targetP2pSessionId) {
+            await invoke("engine_stop_session", { sessionId: targetP2pSessionId }).catch(
+              () => {}
+            );
+          }
+        } else {
+          const magnetUri =
+            nextStream.url && nextStream.url.toLowerCase().startsWith("magnet:")
+              ? nextStream.url
+              : null;
+          const p2p = await invoke<P2pStartResponse>("engine_start_p2p", {
+            infoHash: nextStream.infoHash,
+            fileIdx: nextStream.fileIdx,
+            magnetUri,
+            sources: nextStream.sources ?? [],
+            fileMustInclude:
+              nextStream.fileMustInclude ?? nextStream.behaviorHints?.filename ?? null,
+          });
+          nextUrl = p2p.stream_url;
+          nextP2pSessionId = p2p.session_id;
+        }
+
+        onReplaceTarget({
+          ...target,
+          url: nextUrl,
+          headers: nextHeaders,
+          fallbackStreams: remaining,
+          p2pSessionId: nextP2pSessionId,
+          preferredStreamHint: {
+            preferP2p: !isHttp,
+            resolution: nextStream.score?.resolution ?? targetPreferredHint?.resolution ?? null,
+          },
+        });
+      } catch {
+        setPlayerError(errPayload);
+      } finally {
+        fallbackInFlightRef.current = false;
+      }
+    },
+    [
+      onReplaceTarget,
+      settings.p2p_enabled,
+      showToast,
+      target,
+      targetContentType,
+      targetFallbackStreams,
+      targetLinkCacheKey,
+      targetP2pSessionId,
+      targetPreferredHint?.resolution,
+      targetUrl,
+      targetVideoId,
+    ]
+  );
+
   // Initialize mpv, load target URL, listen to throttled snapshots, and fetch addon subtitles
   useEffect(() => {
     let mounted = true;
@@ -590,7 +734,7 @@ export function PlayerOverlay({
       if (!mounted) return;
       setSnapshot(event.payload);
       if (event.payload.error) {
-        setPlayerError({
+        void attemptFallbackStream({
           code: "MPV_RUNTIME_ERROR",
           message: event.payload.error,
           detail: "",
@@ -615,6 +759,9 @@ export function PlayerOverlay({
             hwdec_mode: settings.hwdec_mode,
             low_memory_mode: settings.graphics_profile !== "high_quality",
             hwdec: settings.hwdec_mode === "software" ? "no" : "auto-safe",
+            map_dv7_to_hevc: settings.map_dv7_to_hevc,
+            nvidia_rtx_super_resolution_enabled: settings.nvidia_rtx_super_resolution_enabled,
+            nvidia_rtx_hdr_enabled: settings.nvidia_rtx_hdr_enabled,
           },
         });
         if (!mounted) return;
@@ -625,7 +772,19 @@ export function PlayerOverlay({
           durationSec: null,
         }).catch(() => {});
         if (targetUrl) {
-          await sendCommand({ type: "load_url", url: targetUrl });
+          const loaded = await sendCommand({
+            type: "load_url",
+            url: targetUrl,
+            headers: targetHeaders,
+          });
+          if (!loaded && mounted) {
+            void attemptFallbackStream({
+              code: "MPV_LOAD_FAILED",
+              message: "Stream failed to initialize",
+              detail: targetUrl,
+              dll_search_paths: [],
+            });
+          }
         }
       } catch (err) {
         if (mounted) setPlayerError(normalizeError(err));
@@ -670,6 +829,7 @@ export function PlayerOverlay({
       }
     };
   }, [
+    attemptFallbackStream,
     sendCommand,
     settings.graphics_profile,
     settings.hwdec_mode,
@@ -678,6 +838,7 @@ export function PlayerOverlay({
     targetContentId,
     targetContentType,
     targetEpisodeTitle,
+    targetHeaders,
     targetP2pSessionId,
     targetPoster,
     targetTitle,
@@ -704,19 +865,25 @@ export function PlayerOverlay({
     targetTitle,
   ]);
 
-  // Fetch IntroDB skip segments independently whenever videoId/episode changes
+  // Fetch IntroDB + keyless AniSkip segments whenever videoId/episode changes
   useEffect(() => {
     let active = true;
     setSkipSegments([]);
     const isMovie = targetContentType.toLowerCase() === "movie";
+    const hasAnimeId =
+      /^(mal|kitsu|anilist):/i.test(targetContentId.trim()) ||
+      /^(mal|kitsu|anilist):/i.test(targetVideoId.trim());
+    const hasLookupId = Boolean(effectiveImdbId) || hasAnimeId;
     const canFetch =
-      Boolean(effectiveImdbId) &&
+      hasLookupId &&
       settings.skip_intro_enabled &&
       (isMovie || (effectiveSeason !== null && effectiveEpisode !== null));
 
-    if (canFetch && effectiveImdbId) {
+    if (canFetch) {
       invoke<SkipSegment[]>("introdb_segments", {
-        imdbId: effectiveImdbId,
+        imdbId: effectiveImdbId ?? "",
+        contentId: targetContentId || null,
+        videoId: targetVideoId || null,
         season: effectiveSeason,
         episode: effectiveEpisode,
         isMovie,
@@ -734,6 +901,7 @@ export function PlayerOverlay({
     effectiveImdbId,
     effectiveSeason,
     settings.skip_intro_enabled,
+    targetContentId,
     targetContentType,
     targetVideoId,
   ]);
@@ -954,6 +1122,18 @@ export function PlayerOverlay({
     targetEpisodesQueue && targetEpisodesQueue.length > 0
       ? targetEpisodesQueue
       : fallbackEpisodesQueue;
+  const drawerSeasons = Array.from(
+    new Set(episodesQueue.map((ep) => ep.seasonNumber ?? 1))
+  ).sort((a, b) => a - b);
+  const activeDrawerSeason =
+    drawerSeason !== null && drawerSeasons.includes(drawerSeason)
+      ? drawerSeason
+      : effectiveSeason !== null && drawerSeasons.includes(effectiveSeason)
+        ? effectiveSeason
+        : drawerSeasons[0] ?? 1;
+  const drawerEpisodes = episodesQueue.filter(
+    (ep) => (ep.seasonNumber ?? 1) === activeDrawerSeason
+  );
   const nextEpisode = findNextEpisode(
     episodesQueue,
     targetVideoId,
@@ -1117,14 +1297,20 @@ export function PlayerOverlay({
 
       try {
         let nextUrl = "";
+        let nextHeaders: Record<string, string> | null = null;
         let nextP2pSessionId: string | null = null;
         if (isHttp) {
           nextUrl = opt.stream.url!.trim();
+          nextHeaders = opt.stream.behaviorHints?.proxyHeaders?.request ?? null;
+          if (targetP2pSessionId) {
+            await invoke("engine_stop_session", { sessionId: targetP2pSessionId }).catch(() => {});
+          }
         } else {
           const magnetUri =
             opt.stream.url && opt.stream.url.toLowerCase().startsWith("magnet:")
               ? opt.stream.url
               : null;
+          // Start/reuse P2P first so season packs reuse the active torrent handle seamlessly.
           const p2p = await invoke<P2pStartResponse>("engine_start_p2p", {
             infoHash: opt.stream.infoHash,
             fileIdx: opt.stream.fileIdx,
@@ -1137,15 +1323,12 @@ export function PlayerOverlay({
           nextP2pSessionId = p2p.session_id;
         }
 
-        if (targetP2pSessionId) {
-          await invoke("engine_stop_session", { sessionId: targetP2pSessionId }).catch(() => {});
-        }
-
         setActivePopover(null);
         showToast("Switched stream source");
         onReplaceTarget({
           ...target,
           url: nextUrl,
+          headers: nextHeaders,
           p2pSessionId: nextP2pSessionId,
           resumePositionMs,
           preferredStreamHint: {
@@ -1233,138 +1416,206 @@ export function PlayerOverlay({
     }
   }, [handleSleepTrigger, hasDuration, sleepMode, snapshot.eof_reached]);
 
-  const handlePlayNextEpisode = useCallback(async () => {
-    if (!nextEpisode || !onReplaceTarget) return;
-    if (autoPlayTriggeredForRef.current === targetVideoId) return;
-    autoPlayTriggeredForRef.current = targetVideoId;
-    setNextEpStarting(true);
+  // Pre-fetch next episode streams silently at >= 80% progress so Play Now / countdown starts instantly
+  useEffect(() => {
+    if (!nextEpisode || !hasDuration || progressPctForNext < 80) return;
+    const vid = nextEpisode.videoId;
+    if (prefetchedStreamsRef.current.has(vid) || prefetchingVideoIdRef.current === vid) return;
+    prefetchingVideoIdRef.current = vid;
 
-    try {
-      // Mark finished episode watched reliably even if EOF reset time-pos
-      if (targetContentId) {
-        const markPayload: MarkWatchedInput = {
-          content_id: targetContentId,
-          content_type: targetContentType,
-          video_id: targetVideoId,
-          title: targetTitle,
-          poster: targetPoster,
-          backdrop: targetBackdrop,
-          season_number: effectiveSeason,
-          episode_number: effectiveEpisode,
-          episode_title: targetEpisodeTitle,
-          duration_ms:
-            snapshotRef.current.duration_sec > 0
-              ? Math.round(snapshotRef.current.duration_sec * 1000)
-              : null,
-        };
-        await invoke("watch_progress_mark_watched", { entry: markPayload }).catch(() =>
-          persistProgress(snapshotRef.current, true)
-        );
-      }
-      await sendTraktScrobble("stop", snapshotRef.current);
-
-      const groups = await invoke<AddonStreamGroup[]>("streams_fetch", {
-        mediaType: targetContentType,
-        videoId: nextEpisode.videoId,
+    let active = true;
+    invoke<AddonStreamGroup[]>("streams_fetch", {
+      mediaType: targetContentType,
+      videoId: vid,
+    })
+      .then((groups) => {
+        if (active) {
+          prefetchedStreamsRef.current.set(vid, groups);
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (prefetchingVideoIdRef.current === vid) {
+          prefetchingVideoIdRef.current = null;
+        }
       });
-      const chosen = pickBestNextEpisodeStream(
-        groups,
-        targetPreferredHint,
-        settings.p2p_enabled
-      );
-      if (!chosen) {
-        autoPlayTriggeredForRef.current = null;
-        setNextEpStarting(false);
-        setCancelledNextEpVideoId(targetVideoId);
-        showToast(
-          `No playable streams found for S${nextEpisode.seasonNumber ?? 0}E${nextEpisode.episodeNumber ?? 0}`
-        );
-        return;
-      }
 
-      // Cleanly tear down prior P2P session before starting the next episode's stream
-      if (targetP2pSessionId) {
-        await invoke("engine_stop_session", { sessionId: targetP2pSessionId }).catch(
-          () => {}
-        );
-      }
+    return () => {
+      active = false;
+    };
+  }, [hasDuration, nextEpisode, progressPctForNext, targetContentType]);
 
-      let nextUrl = "";
-      let nextP2pSessionId: string | null = null;
-      const isHttp = isHttpPlayableStream(chosen);
-      if (isHttp) {
-        nextUrl = chosen.url!.trim();
+  const jumpToEpisodeInQueue = useCallback(
+    async (ep: NextEpisodeTargetInfo, markCurrentWatched: boolean) => {
+      if (!onReplaceTarget) return;
+      if (markCurrentWatched && autoPlayTriggeredForRef.current === targetVideoId) return;
+      if (markCurrentWatched) {
+        autoPlayTriggeredForRef.current = targetVideoId;
+        setNextEpStarting(true);
       } else {
-        const magnetUri =
-          chosen.url && chosen.url.toLowerCase().startsWith("magnet:")
-            ? chosen.url
-            : null;
-        const p2p = await invoke<P2pStartResponse>("engine_start_p2p", {
-          infoHash: chosen.infoHash,
-          fileIdx: chosen.fileIdx,
-          magnetUri,
-          sources: chosen.sources ?? [],
-          fileMustInclude:
-            chosen.fileMustInclude ?? chosen.behaviorHints?.filename ?? null,
-        });
-        nextUrl = p2p.stream_url;
-        nextP2pSessionId = p2p.session_id;
+        setEpisodeSwitchId(ep.videoId);
       }
 
-      const nextIdentity = resolveEpisodeIdentity({
-        imdbId: effectiveImdbId,
-        contentId: targetContentId,
-        videoId: nextEpisode.videoId,
-        seasonNumber: nextEpisode.seasonNumber,
-        episodeNumber: nextEpisode.episodeNumber,
-      });
+      try {
+        if (markCurrentWatched && targetContentId) {
+          const markPayload: MarkWatchedInput = {
+            content_id: targetContentId,
+            content_type: targetContentType,
+            video_id: targetVideoId,
+            title: targetTitle,
+            poster: targetPoster,
+            backdrop: targetBackdrop,
+            season_number: effectiveSeason,
+            episode_number: effectiveEpisode,
+            episode_title: targetEpisodeTitle,
+            duration_ms:
+              snapshotRef.current.duration_sec > 0
+                ? Math.round(snapshotRef.current.duration_sec * 1000)
+                : null,
+          };
+          await invoke("watch_progress_mark_watched", { entry: markPayload }).catch(() =>
+            persistProgress(snapshotRef.current, true)
+          );
+        } else {
+          await persistProgress(snapshotRef.current, false);
+        }
+        await sendTraktScrobble("stop", snapshotRef.current);
 
-      onReplaceTarget({
-        ...target,
-        url: nextUrl,
-        subtitle: `S${nextIdentity.season ?? 0}E${nextIdentity.episode ?? 0} · ${nextEpisode.title}`,
-        videoId: nextEpisode.videoId,
-        imdbId: nextIdentity.imdbId,
-        p2pSessionId: nextP2pSessionId,
-        backdrop: nextEpisode.backdrop ?? target.backdrop ?? null,
-        seasonNumber: nextIdentity.season,
-        episodeNumber: nextIdentity.episode,
-        episodeTitle: nextEpisode.title,
-        resumePositionMs: 0,
-        episodesQueue,
-        preferredStreamHint: {
-          preferP2p: !isHttp,
-          resolution: chosen.score?.resolution ?? targetPreferredHint?.resolution ?? null,
-        },
-      });
-    } catch (err) {
-      autoPlayTriggeredForRef.current = null;
-      setNextEpStarting(false);
-      setCancelledNextEpVideoId(targetVideoId);
-      showToast(typeof err === "string" ? err : "Failed to load next episode");
-    }
-  }, [
-    effectiveEpisode,
-    effectiveImdbId,
-    effectiveSeason,
-    episodesQueue,
-    nextEpisode,
-    onReplaceTarget,
-    persistProgress,
-    sendTraktScrobble,
-    settings.p2p_enabled,
-    showToast,
-    target,
-    targetBackdrop,
-    targetContentId,
-    targetContentType,
-    targetEpisodeTitle,
-    targetP2pSessionId,
-    targetPoster,
-    targetPreferredHint,
-    targetTitle,
-    targetVideoId,
-  ]);
+        const cachedGroups = prefetchedStreamsRef.current.get(ep.videoId);
+        const groups =
+          cachedGroups ??
+          (await invoke<AddonStreamGroup[]>("streams_fetch", {
+            mediaType: targetContentType,
+            videoId: ep.videoId,
+          }));
+        const chosen = pickBestNextEpisodeStream(
+          groups,
+          targetPreferredHint,
+          settings.p2p_enabled
+        );
+        if (!chosen) {
+          if (markCurrentWatched) {
+            autoPlayTriggeredForRef.current = null;
+            setNextEpStarting(false);
+            setCancelledNextEpVideoId(targetVideoId);
+          }
+          showToast(
+            `No playable streams found for S${ep.seasonNumber ?? 0}E${ep.episodeNumber ?? 0}`
+          );
+          return;
+        }
+
+        let nextUrl = "";
+        let nextHeaders: Record<string, string> | null = null;
+        let nextP2pSessionId: string | null = null;
+        const isHttp = isHttpPlayableStream(chosen);
+        if (isHttp) {
+          nextUrl = chosen.url!.trim();
+          nextHeaders = chosen.behaviorHints?.proxyHeaders?.request ?? null;
+          if (targetP2pSessionId) {
+            await invoke("engine_stop_session", { sessionId: targetP2pSessionId }).catch(
+              () => {}
+            );
+          }
+        } else {
+          const magnetUri =
+            chosen.url && chosen.url.toLowerCase().startsWith("magnet:")
+              ? chosen.url
+              : null;
+          // Start/reuse P2P first so season packs reuse the live torrent handle in <1s.
+          const p2p = await invoke<P2pStartResponse>("engine_start_p2p", {
+            infoHash: chosen.infoHash,
+            fileIdx: chosen.fileIdx,
+            magnetUri,
+            sources: chosen.sources ?? [],
+            fileMustInclude:
+              chosen.fileMustInclude ?? chosen.behaviorHints?.filename ?? null,
+          });
+          nextUrl = p2p.stream_url;
+          nextP2pSessionId = p2p.session_id;
+        }
+
+        const nextIdentity = resolveEpisodeIdentity({
+          imdbId: effectiveImdbId,
+          contentId: targetContentId,
+          videoId: ep.videoId,
+          seasonNumber: ep.seasonNumber,
+          episodeNumber: ep.episodeNumber,
+        });
+        const fallbackStreams = groups
+          .flatMap((g) => g.streams)
+          .filter(
+            (s) =>
+              s !== chosen &&
+              (isHttpPlayableStream(s) || (settings.p2p_enabled && isP2pPlayableStream(s)))
+          )
+          .slice(0, 5);
+
+        setActivePopover(null);
+        onReplaceTarget({
+          ...target,
+          url: nextUrl,
+          headers: nextHeaders,
+          fallbackStreams,
+          linkCacheKey:
+            targetContentId && nextIdentity.season != null && nextIdentity.episode != null
+              ? `${targetContentId}_s${nextIdentity.season}e${nextIdentity.episode}`
+              : null,
+          subtitle: `S${nextIdentity.season ?? 0}E${nextIdentity.episode ?? 0} · ${ep.title}`,
+          videoId: ep.videoId,
+          imdbId: nextIdentity.imdbId,
+          p2pSessionId: nextP2pSessionId,
+          backdrop: ep.backdrop ?? target.backdrop ?? null,
+          seasonNumber: nextIdentity.season,
+          episodeNumber: nextIdentity.episode,
+          episodeTitle: ep.title,
+          resumePositionMs: 0,
+          episodesQueue,
+          preferredStreamHint: {
+            preferP2p: !isHttp,
+            resolution: chosen.score?.resolution ?? targetPreferredHint?.resolution ?? null,
+            bingeGroup:
+              chosen.behaviorHints?.bingeGroup ?? targetPreferredHint?.bingeGroup ?? null,
+          },
+        });
+      } catch (err) {
+        if (markCurrentWatched) {
+          autoPlayTriggeredForRef.current = null;
+          setNextEpStarting(false);
+          setCancelledNextEpVideoId(targetVideoId);
+        }
+        showToast(typeof err === "string" ? err : "Failed to load episode");
+      } finally {
+        setEpisodeSwitchId(null);
+      }
+    },
+    [
+      effectiveEpisode,
+      effectiveImdbId,
+      effectiveSeason,
+      episodesQueue,
+      onReplaceTarget,
+      persistProgress,
+      sendTraktScrobble,
+      settings.p2p_enabled,
+      showToast,
+      target,
+      targetBackdrop,
+      targetContentId,
+      targetContentType,
+      targetEpisodeTitle,
+      targetP2pSessionId,
+      targetPoster,
+      targetPreferredHint,
+      targetTitle,
+      targetVideoId,
+    ]
+  );
+
+  const handlePlayNextEpisode = useCallback(async () => {
+    if (!nextEpisode) return;
+    await jumpToEpisodeInQueue(nextEpisode, true);
+  }, [jumpToEpisodeInQueue, nextEpisode]);
 
   useEffect(() => {
     if (!shouldPromptNextEpisode) {
@@ -1423,7 +1674,33 @@ export function PlayerOverlay({
     };
   }, [handleClose, handlePlayNextEpisode]);
 
+  const beginHoldToSpeed = useCallback(() => {
+    if (holdTimerRef.current !== null || holdTriggeredRef.current) return;
+    holdTimerRef.current = window.setTimeout(() => {
+      holdTimerRef.current = null;
+      holdTriggeredRef.current = true;
+      holdRestoreSpeedRef.current = snapshotRef.current.speed || 1;
+      setHoldSpeedActive(true);
+      void sendCommand({ type: "set_speed", speed: HOLD_TO_SPEED_RATE });
+    }, HOLD_TO_SPEED_MS);
+  }, [sendCommand]);
+
+  const endHoldToSpeed = useCallback((): boolean => {
+    if (holdTimerRef.current !== null) {
+      window.clearTimeout(holdTimerRef.current);
+      holdTimerRef.current = null;
+    }
+    if (holdTriggeredRef.current) {
+      holdTriggeredRef.current = false;
+      setHoldSpeedActive(false);
+      void sendCommand({ type: "set_speed", speed: holdRestoreSpeedRef.current || 1 });
+      return true;
+    }
+    return false;
+  }, [sendCommand]);
+
   useEffect(() => {
+    const chapters = snapshot.chapters ?? [];
     const onKeyDown = (event: KeyboardEvent) => {
       const el = event.target as HTMLElement | null;
       if (
@@ -1462,8 +1739,10 @@ export function PlayerOverlay({
         handleSkipSegment();
       } else if (event.code === "Space") {
         event.preventDefault();
-        resetIdleTimer();
-        void handleTogglePause();
+        if (!event.repeat) {
+          resetIdleTimer();
+          beginHoldToSpeed();
+        }
       } else if (event.code === "ArrowLeft") {
         event.preventDefault();
         resetIdleTimer();
@@ -1486,6 +1765,16 @@ export function PlayerOverlay({
       } else if (event.key === "s" || event.key === "S") {
         event.preventDefault();
         togglePopover("subtitles");
+      } else if (event.key === "e" || event.key === "E") {
+        if (episodesQueue.length > 0 && onReplaceTarget) {
+          event.preventDefault();
+          togglePopover("episodes");
+        }
+      } else if (event.key === "c" || event.key === "C") {
+        if (chapters.length > 0) {
+          event.preventDefault();
+          togglePopover("chapters");
+        }
       } else if (event.key === "q" || event.key === "Q") {
         if (onReplaceTarget && targetVideoId) {
           event.preventDefault();
@@ -1502,10 +1791,35 @@ export function PlayerOverlay({
       }
     };
 
+    const onKeyUp = (event: KeyboardEvent) => {
+      const el = event.target as HTMLElement | null;
+      if (
+        el &&
+        (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT")
+      ) {
+        return;
+      }
+      if (event.code === "Space") {
+        event.preventDefault();
+        const wasHoldSpeed = endHoldToSpeed();
+        if (!wasHoldSpeed) {
+          void handleTogglePause();
+        }
+      }
+    };
+
     window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
+    window.addEventListener("keyup", onKeyUp);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("keyup", onKeyUp);
+      endHoldToSpeed();
+    };
   }, [
     activeSkipSegment,
+    beginHoldToSpeed,
+    endHoldToSpeed,
+    episodesQueue.length,
     handleAdjustSubtitleDelay,
     handleClose,
     handlePlayNextEpisode,
@@ -1519,6 +1833,7 @@ export function PlayerOverlay({
     sendCommand,
     shouldPromptNextEpisode,
     skipAutoHidden,
+    snapshot.chapters,
     targetVideoId,
     togglePopover,
   ]);
@@ -1627,16 +1942,41 @@ export function PlayerOverlay({
         )}
       </header>
 
-      {/* Center Click-to-Close Popover Area + Error Banner */}
+      {/* Center Hold-to-2x / Click-to-Close / Tap-to-Pause Area + Error Banner */}
       <div
+        onPointerDown={(e) => {
+          if (e.pointerType === "mouse" && e.button !== 0) return;
+          if (activePopover !== null) return;
+          resetIdleTimer();
+          beginHoldToSpeed();
+        }}
+        onPointerUp={() => {
+          if (endHoldToSpeed()) {
+            suppressNextCenterClickRef.current = true;
+          }
+        }}
+        onPointerCancel={() => {
+          if (endHoldToSpeed()) {
+            suppressNextCenterClickRef.current = true;
+          }
+        }}
         onClick={() => {
-          if (activePopover !== null) setActivePopover(null);
+          if (suppressNextCenterClickRef.current) {
+            suppressNextCenterClickRef.current = false;
+            return;
+          }
+          if (activePopover !== null) {
+            setActivePopover(null);
+          } else {
+            void handleTogglePause();
+          }
         }}
         className="z-10 flex flex-1 flex-col items-center justify-center px-6"
       >
         {playerError && (
           <div
             role="alert"
+            onPointerDown={(e) => e.stopPropagation()}
             onClick={(e) => e.stopPropagation()}
             className="apple-glass max-w-2xl rounded-2xl border-red-500/40 p-5 text-sm text-red-100 shadow-2xl"
           >
@@ -1670,6 +2010,13 @@ export function PlayerOverlay({
           </div>
         )}
       </div>
+
+      {/* Hold-to-2x Speed Pill */}
+      {holdSpeedActive && (
+        <div className="apple-glass pointer-events-none fixed top-10 left-1/2 z-30 -translate-x-1/2 rounded-full px-4 py-1.5 text-xs font-semibold tracking-wide text-white shadow-2xl">
+          2x Speed ⏩
+        </div>
+      )}
 
       {/* Compact Floating Toast */}
       {toastMessage && (
@@ -1754,7 +2101,7 @@ export function PlayerOverlay({
       {hudVisible && activePopover && (
         <div
           className={`fixed right-8 bottom-32 z-30 max-w-[90vw] ${
-            activePopover === "sources" ? "w-[26rem]" : "w-80"
+            activePopover === "sources" || activePopover === "episodes" ? "w-[26rem]" : "w-80"
           }`}
         >
           {activePopover === "audio" && (
@@ -2170,6 +2517,132 @@ export function PlayerOverlay({
             </div>
           )}
 
+          {activePopover === "episodes" && (
+            <div className="apple-glass rounded-2xl p-3 shadow-2xl">
+              <div className="mb-2 flex items-center justify-between px-2">
+                <span className="text-xs font-semibold text-white">Episodes (E)</span>
+                <button
+                  type="button"
+                  onClick={() => setActivePopover(null)}
+                  className="text-xs text-white/50 hover:text-white"
+                >
+                  ✕
+                </button>
+              </div>
+              {drawerSeasons.length > 1 && (
+                <div className="mb-2 flex flex-wrap gap-1 px-1">
+                  {drawerSeasons.map((seasonNum) => {
+                    const selected = seasonNum === activeDrawerSeason;
+                    return (
+                      <button
+                        key={seasonNum}
+                        type="button"
+                        onClick={() => setDrawerSeason(seasonNum)}
+                        className={`rounded-full px-2.5 py-1 text-[11px] font-medium transition ${
+                          selected
+                            ? "bg-white text-[#08090C] font-semibold"
+                            : "bg-white/[0.08] text-white/75 hover:bg-white/[0.16] hover:text-white"
+                        }`}
+                      >
+                        S{seasonNum}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+              <div className="max-h-72 space-y-1 overflow-y-auto pr-1">
+                {drawerEpisodes.length === 0 ? (
+                  <div className="px-3 py-6 text-center text-xs text-white/55">
+                    No episodes found for Season {activeDrawerSeason}.
+                  </div>
+                ) : (
+                  drawerEpisodes.map((ep) => {
+                    const isCurrent = ep.videoId === targetVideoId;
+                    const isSwitching = episodeSwitchId === ep.videoId;
+                    return (
+                      <button
+                        key={ep.videoId}
+                        type="button"
+                        disabled={Boolean(episodeSwitchId)}
+                        onClick={() => {
+                          if (isCurrent) {
+                            setActivePopover(null);
+                            return;
+                          }
+                          setEpisodeSwitchId(ep.videoId);
+                          void jumpToEpisodeInQueue(ep, false).finally(() => {
+                            setEpisodeSwitchId(null);
+                            setActivePopover(null);
+                          });
+                        }}
+                        className={`flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2 text-left transition disabled:opacity-50 ${
+                          isCurrent
+                            ? "bg-white text-[#08090C]"
+                            : "bg-white/[0.05] text-white/85 hover:bg-white/[0.14]"
+                        }`}
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-2">
+                            <span className="shrink-0 font-mono text-[11px] font-semibold opacity-75">
+                              S{ep.seasonNumber ?? activeDrawerSeason}E{ep.episodeNumber ?? 0}
+                            </span>
+                            <span className="truncate text-xs font-semibold">{ep.title}</span>
+                          </div>
+                        </div>
+                        <span className="shrink-0 text-[10px] font-medium opacity-70">
+                          {isSwitching ? "Loading..." : isCurrent ? "Playing" : "Play"}
+                        </span>
+                      </button>
+                    );
+                  })
+                )}
+              </div>
+            </div>
+          )}
+
+          {activePopover === "chapters" && (
+            <div className="apple-glass rounded-2xl p-3 shadow-2xl">
+              <div className="mb-2 flex items-center justify-between px-2">
+                <span className="text-xs font-semibold text-white">Chapters (C)</span>
+                <button
+                  type="button"
+                  onClick={() => setActivePopover(null)}
+                  className="text-xs text-white/50 hover:text-white"
+                >
+                  ✕
+                </button>
+              </div>
+              <div className="max-h-64 space-y-1 overflow-y-auto pr-1">
+                {(snapshot.chapters ?? []).map((ch, idx) => {
+                  const chapters = snapshot.chapters ?? [];
+                  const nextTime = chapters[idx + 1]?.time_sec ?? Number.POSITIVE_INFINITY;
+                  const isCurrent =
+                    snapshot.position_sec >= ch.time_sec && snapshot.position_sec < nextTime;
+                  return (
+                    <button
+                      key={`${ch.time_sec}-${idx}`}
+                      type="button"
+                      onClick={() => {
+                        void sendCommand({ type: "seek_absolute", position_sec: ch.time_sec });
+                        setActivePopover(null);
+                      }}
+                      className={`flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2 text-left text-xs transition ${
+                        isCurrent
+                          ? "bg-white text-[#08090C] font-semibold"
+                          : "text-white/85 hover:bg-white/10"
+                      }`}
+                    >
+                      <span className="truncate">{ch.title || `Chapter ${idx + 1}`}</span>
+                      <span className="shrink-0 font-mono text-[10px] opacity-70">
+                        {formatTime(ch.time_sec)}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
           {activePopover === "sleep" && (
             <div className="apple-glass rounded-2xl p-3 shadow-2xl">
               <div className="mb-2 flex items-center justify-between px-2">
@@ -2305,6 +2778,17 @@ export function PlayerOverlay({
                 className="pointer-events-none absolute left-0 h-1 rounded-full bg-white"
                 style={{ width: `${playedPct}%` }}
               />
+              {hasDuration &&
+                (snapshot.chapters ?? [])
+                  .filter((ch) => ch.time_sec > 0 && ch.time_sec < maxDuration)
+                  .map((ch, idx) => (
+                    <span
+                      key={`${ch.time_sec}-${idx}`}
+                      aria-hidden="true"
+                      className="pointer-events-none absolute top-1/2 z-10 h-2.5 w-0.5 -translate-x-1/2 -translate-y-1/2 rounded-full bg-white/80"
+                      style={{ left: `${(ch.time_sec / maxDuration) * 100}%` }}
+                    />
+                  ))}
               <input
                 type="range"
                 min={0}
@@ -2389,6 +2873,39 @@ export function PlayerOverlay({
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
+              {episodesQueue.length > 0 && onReplaceTarget && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDrawerSeason(effectiveSeason ?? drawerSeasons[0] ?? 1);
+                    togglePopover("episodes");
+                  }}
+                  className={`rounded-full px-3.5 py-1.5 text-xs font-medium transition ${
+                    activePopover === "episodes"
+                      ? "bg-white text-[#08090C]"
+                      : "bg-white/[0.08] text-white/85 hover:bg-white/[0.16]"
+                  }`}
+                  title="Episodes Drawer (E)"
+                >
+                  Episodes
+                </button>
+              )}
+
+              {(snapshot.chapters?.length ?? 0) > 0 && (
+                <button
+                  type="button"
+                  onClick={() => togglePopover("chapters")}
+                  className={`rounded-full px-3.5 py-1.5 text-xs font-medium transition ${
+                    activePopover === "chapters"
+                      ? "bg-white text-[#08090C]"
+                      : "bg-white/[0.08] text-white/85 hover:bg-white/[0.16]"
+                  }`}
+                  title="Chapters (C)"
+                >
+                  Chapters
+                </button>
+              )}
+
               <button
                 type="button"
                 onClick={() => togglePopover("audio")}

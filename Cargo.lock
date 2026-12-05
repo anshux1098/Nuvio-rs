@@ -3371,7 +3371,7 @@ dependencies = [
 
 [[package]]
 name = "nuvio-core"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -3386,7 +3386,7 @@ dependencies = [
 
 [[package]]
 name = "nuvio-engine"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -3408,7 +3408,7 @@ dependencies = [
 
 [[package]]
 name = "nuvio-player"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "async-trait",
  "serde",
@@ -3420,7 +3420,7 @@ dependencies = [
 
 [[package]]
 name = "nuvio-storage"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "nuvio-core",
  "nuvio-player",
@@ -3434,8 +3434,9 @@ dependencies = [
 
 [[package]]
 name = "nuvio-tauri"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
+ "async-trait",
  "nuvio-core",
  "nuvio-engine",
  "nuvio-player",

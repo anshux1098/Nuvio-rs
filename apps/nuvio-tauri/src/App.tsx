@@ -8,15 +8,19 @@ import {
   type CommandPaletteActionId,
 } from "./components/CommandPalette";
 import { DetailView } from "./components/DetailView";
+import { DiscoverView } from "./components/DiscoverView";
 import { HomeView } from "./components/HomeView";
 import { LibraryView } from "./components/LibraryView";
 import { SearchView } from "./components/SearchView";
 import type { SettingsSection } from "./components/SettingsView";
 import { Titlebar, type NavTab } from "./components/Titlebar";
 import { buildOrderedEpisodesQueue, resolveEpisodeIdentity } from "./utils/episodes";
+import { setImageBridgeBaseUrl } from "./utils/imageUrl";
 import { DEFAULT_SUBTITLE_STYLE } from "./types/player";
 import type {
+  AddonStreamGroup,
   BootstrapPayload,
+  CachedStreamLink,
   MetaPreview,
   PlayerLaunchTarget,
   PlayerSettings,
@@ -39,6 +43,10 @@ const DEFAULT_PLAYER_SETTINGS: PlayerSettings = {
   graphics_profile: "low_memory",
   hwdec_mode: "auto_safe",
   ambient_screensaver_enabled: true,
+  blur_unwatched_episodes: false,
+  map_dv7_to_hevc: false,
+  nvidia_rtx_super_resolution_enabled: false,
+  nvidia_rtx_hdr_enabled: false,
 };
 
 const AMBIENT_IDLE_TIMEOUT_MS = 4 * 60 * 1000;
@@ -49,7 +57,7 @@ interface DetailRoute {
 }
 
 const SAMPLE_HLS_URL = "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8";
-const TAB_ORDER: NavTab[] = ["home", "search", "library", "addons", "settings"];
+const TAB_ORDER: NavTab[] = ["home", "discover", "search", "library", "addons", "settings"];
 
 export function App() {
   const [bootstrap, setBootstrap] = useState<BootstrapPayload | null>(null);
@@ -109,6 +117,9 @@ export function App() {
   }, []);
 
   useEffect(() => {
+    invoke<string>("image_bridge_url")
+      .then((url) => setImageBridgeBaseUrl(url))
+      .catch(() => {});
     void refreshBootstrap();
   }, [refreshBootstrap]);
 
@@ -276,6 +287,10 @@ export function App() {
           setDetailRoute(null);
           setActiveTab("home");
           break;
+        case "nav_discover":
+          setDetailRoute(null);
+          setActiveTab("discover");
+          break;
         case "nav_library":
           setDetailRoute(null);
           setActiveTab("library");
@@ -333,15 +348,55 @@ export function App() {
   };
 
   const handleResumeProgress = async (entry: WatchProgressEntry) => {
+    const resolvedIdentity = resolveEpisodeIdentity({
+      contentId: entry.content_id,
+      videoId: entry.video_id,
+      seasonNumber: entry.season_number,
+      episodeNumber: entry.episode_number,
+    });
+    const linkCacheKey = entry.progress_key;
+    const episodeSubtitle =
+      resolvedIdentity.season != null && resolvedIdentity.episode != null
+        ? `S${resolvedIdentity.season}E${resolvedIdentity.episode}${
+            entry.episode_title ? ` · ${entry.episode_title}` : ""
+          }`
+        : undefined;
+
     try {
+      // Fast-path: reuse cached working HTTP/Debrid link (4h TTL) to launch playback in <400ms.
+      const cachedLink = await invoke<CachedStreamLink | null>("stream_link_cache_get", {
+        cacheKey: linkCacheKey,
+      }).catch(() => null);
+      if (cachedLink && cachedLink.url) {
+        setPlayerTarget({
+          url: cachedLink.url,
+          headers: Object.keys(cachedLink.headers ?? {}).length > 0 ? cachedLink.headers : null,
+          linkCacheKey,
+          title: entry.title,
+          subtitle: episodeSubtitle,
+          contentId: entry.content_id,
+          contentType: entry.content_type,
+          videoId: entry.video_id,
+          imdbId: resolvedIdentity.imdbId,
+          poster: entry.poster,
+          backdrop: entry.backdrop,
+          seasonNumber: resolvedIdentity.season,
+          episodeNumber: resolvedIdentity.episode,
+          episodeTitle: entry.episode_title,
+          resumePositionMs: entry.position_ms,
+          preferredStreamHint: {
+            preferP2p: false,
+            resolution: cachedLink.resolution ?? null,
+          },
+        });
+        return;
+      }
+
       const [groups, metaRes] = await Promise.all([
-        invoke<{ streams: { url: string | null; score?: { resolution?: string | null } }[] }[]>(
-          "streams_fetch",
-          {
-            mediaType: entry.content_type,
-            videoId: entry.video_id,
-          }
-        ),
+        invoke<AddonStreamGroup[]>("streams_fetch", {
+          mediaType: entry.content_type,
+          videoId: entry.video_id,
+        }),
         entry.content_type.toLowerCase() === "series"
           ? invoke<{
               meta: {
@@ -358,34 +413,38 @@ export function App() {
             )
           : Promise.resolve(null),
       ]);
-      const matchedStream = groups
+      const httpStreams = groups
         .flatMap((g) => g.streams)
-        .find((s) => {
+        .filter((s) => {
           const u = s.url?.trim() ?? "";
           return u.startsWith("http://") || u.startsWith("https://");
-        });
+        })
+        .sort((a, b) => (b.score?.score ?? 0) - (a.score?.score ?? 0));
+      const matchedStream = httpStreams[0];
       const firstHttpUrl = matchedStream?.url?.trim();
 
       if (firstHttpUrl) {
         const episodesQueue = metaRes?.meta.videos
           ? buildOrderedEpisodesQueue(metaRes.meta.videos, entry.backdrop ?? null)
           : undefined;
-        const resolvedIdentity = resolveEpisodeIdentity({
-          contentId: entry.content_id,
-          videoId: entry.video_id,
-          seasonNumber: entry.season_number,
-          episodeNumber: entry.episode_number,
-        });
+        const headers = matchedStream?.behaviorHints?.proxyHeaders?.request ?? null;
+
+        void invoke("stream_link_cache_set", {
+          entry: {
+            cache_key: linkCacheKey,
+            url: firstHttpUrl,
+            headers: headers ?? {},
+            resolution: matchedStream?.score?.resolution ?? null,
+          },
+        }).catch(() => {});
 
         setPlayerTarget({
           url: firstHttpUrl,
+          headers,
+          linkCacheKey,
+          fallbackStreams: httpStreams.slice(1, 6),
           title: entry.title,
-          subtitle:
-            resolvedIdentity.season != null && resolvedIdentity.episode != null
-              ? `S${resolvedIdentity.season}E${resolvedIdentity.episode}${
-                  entry.episode_title ? ` · ${entry.episode_title}` : ""
-                }`
-              : undefined,
+          subtitle: episodeSubtitle,
           contentId: entry.content_id,
           contentType: entry.content_type,
           videoId: entry.video_id,
@@ -524,6 +583,7 @@ export function App() {
             continueWatching={bootstrap.continue_watching}
             watchedKeys={bootstrap.watched_keys ?? []}
             p2pEnabled={bootstrap.settings.p2p_enabled}
+            blurUnwatchedEpisodes={bootstrap.settings.blur_unwatched_episodes}
             onBack={() => setDetailRoute(null)}
             onLibraryChanged={() => void refreshBootstrap()}
             onProgressChanged={() => void refreshBootstrap()}
@@ -545,6 +605,15 @@ export function App() {
               setActiveTab("addons");
             }}
             onFeaturedItemsChange={setFeaturedItems}
+          />
+        ) : activeTab === "discover" ? (
+          <DiscoverView
+            addons={bootstrap.addons}
+            onOpenDetail={(mediaType, id) => setDetailRoute({ mediaType, id })}
+            onOpenAddons={() => {
+              setDetailRoute(null);
+              setActiveTab("addons");
+            }}
           />
         ) : activeTab === "search" ? (
           <SearchView

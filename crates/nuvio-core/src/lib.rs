@@ -4,6 +4,7 @@
 
 pub mod addon;
 pub mod aggregator;
+pub mod aniskip;
 pub mod error;
 pub(crate) mod http;
 pub mod introdb;
@@ -20,11 +21,14 @@ pub use aggregator::{
     AddonAggregator, AddonStreamGroup, AddonSubtitleGroup, AddonTarget, ScoredStreamItem,
     SearchAddonGroup,
 };
+pub use aniskip::{merge_skip_segments, AniSkipClient};
 pub use error::{CoreError, CoreResult};
 pub use introdb::{parse_introdb_segments_json, IntroDbClient, SkipSegment, SkipSegmentKind};
 pub use stream_scorer::{score_stream, StreamScore};
 pub use trakt::{
-    ScrobbleDeduplicator, TraktClient, TraktDeviceCode, TraktScrobbleAction, TraktScrobbleItem,
-    TraktScrobbleOutcome, TraktScrobbleService, TraktSessionTokens, TraktTokenPollResult,
-    TraktTokens,
+    ScrobbleDeduplicator, TraktClient, TraktDeviceCode, TraktHistoryPush, TraktIds, TraktMediaRef,
+    TraktScrobbleAction, TraktScrobbleItem, TraktScrobbleOutcome, TraktScrobbleService,
+    TraktSessionTokens, TraktSyncEpisodeTarget, TraktSyncReport, TraktSyncShowTarget,
+    TraktTokenPollResult, TraktTokens, TraktWatchedEpisode, TraktWatchedMovie, TraktWatchedSeason,
+    TraktWatchedShow, TraktWatchlistItem, TraktWatchlistPush,
 };

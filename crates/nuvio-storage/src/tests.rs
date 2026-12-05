@@ -391,6 +391,10 @@ async fn typed_player_settings_track_pref_and_trakt_roundtrip_in_memory() {
         graphics_profile: GraphicsProfile::Balanced,
         hwdec_mode: HwdecMode::Software,
         ambient_screensaver_enabled: false,
+        blur_unwatched_episodes: true,
+        map_dv7_to_hevc: true,
+        nvidia_rtx_super_resolution_enabled: true,
+        nvidia_rtx_hdr_enabled: false,
     };
     repo.save_typed_player_settings(1, &typed_settings)
         .await
@@ -1039,7 +1043,7 @@ async fn migrates_v2_schema_to_v3_and_creates_content_track_prefs() {
         })
         .await
         .unwrap();
-    assert_eq!(version, 3);
+    assert_eq!(version, crate::CURRENT_SCHEMA_VERSION);
 
     let settings = SettingsRepository::new(db);
     let saved = settings
@@ -1062,4 +1066,114 @@ async fn migrates_v2_schema_to_v3_and_creates_content_track_prefs() {
     assert_eq!(loaded, saved);
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn stream_link_cache_respects_ttl_and_invalidation() {
+    let db = StorageDatabase::open_in_memory().await.expect("open memory db");
+    let cache = crate::StreamLinkCacheRepository::new(db);
+
+    let mut headers = std::collections::BTreeMap::new();
+    headers.insert("Referer".to_string(), "https://cdn.example".to_string());
+
+    let saved = cache
+        .upsert(
+            1,
+            crate::UpsertCachedStreamLink {
+                cache_key: "tt0944947_s1e1".into(),
+                url: "https://cdn.example/video.mkv".into(),
+                headers: headers.clone(),
+                resolution: Some("2160p".into()),
+            },
+            Some(1_000_000),
+        )
+        .await
+        .unwrap();
+    assert_eq!(saved.url, "https://cdn.example/video.mkv");
+
+    // Within 4h TTL -> valid hit
+    let hit = cache
+        .get_valid(
+            1,
+            "tt0944947_s1e1",
+            crate::STREAM_LINK_CACHE_TTL_MS,
+            Some(1_000_000 + 60_000),
+        )
+        .await
+        .unwrap()
+        .expect("cached link hit");
+    assert_eq!(hit.headers, headers);
+    assert_eq!(hit.resolution.as_deref(), Some("2160p"));
+
+    // Past 4h TTL -> expired and pruned
+    let expired = cache
+        .get_valid(
+            1,
+            "tt0944947_s1e1",
+            crate::STREAM_LINK_CACHE_TTL_MS,
+            Some(1_000_000 + crate::STREAM_LINK_CACHE_TTL_MS + 1),
+        )
+        .await
+        .unwrap();
+    assert!(expired.is_none());
+
+    // Re-insert and explicitly invalidate
+    cache
+        .upsert(
+            1,
+            crate::UpsertCachedStreamLink {
+                cache_key: "tt0133093".into(),
+                url: "https://cdn.example/matrix.mp4".into(),
+                headers: Default::default(),
+                resolution: None,
+            },
+            Some(2_000_000),
+        )
+        .await
+        .unwrap();
+    assert!(cache.invalidate(1, "tt0133093").await.unwrap());
+    assert!(cache
+        .get_valid(1, "tt0133093", crate::STREAM_LINK_CACHE_TTL_MS, Some(2_001_000))
+        .await
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
+async fn local_search_fts_matches_prefixes_safely() {
+    let db = StorageDatabase::open_in_memory().await.expect("open memory db");
+    let repo = crate::LocalSearchRepository::new(db);
+
+    repo.upsert_batch(
+        1,
+        vec![
+            crate::LocalSearchEntry {
+                media_type: "movie".into(),
+                content_id: "tt0133093".into(),
+                name: "The Matrix".into(),
+                poster: Some("https://img.example/matrix.jpg".into()),
+                release_info: Some("1999".into()),
+                source_kind: "library".into(),
+            },
+            crate::LocalSearchEntry {
+                media_type: "series".into(),
+                content_id: "tt0944947".into(),
+                name: "Game of Thrones".into(),
+                poster: None,
+                release_info: Some("2011".into()),
+                source_kind: "catalog".into(),
+            },
+        ],
+    )
+    .await
+    .unwrap();
+
+    let hits = repo.search_prefix(1, "matr", 10).await.unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].content_id, "tt0133093");
+
+    // Special characters must not break FTS5 syntax
+    let odd_hits = repo.search_prefix(1, "game: (\"thrones\")", 10).await.unwrap();
+    assert_eq!(odd_hits.len(), 1);
+    assert_eq!(odd_hits[0].content_id, "tt0944947");
 }

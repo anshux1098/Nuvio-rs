@@ -1,5 +1,7 @@
 //! Serializable player commands and scalar clamping rules.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::controller::AspectMode;
@@ -47,6 +49,8 @@ pub fn clamp_subtitle_delay(delay_sec: f64) -> f64 {
 pub enum PlayerCommand {
     LoadUrl {
         url: String,
+        #[serde(default)]
+        headers: Option<BTreeMap<String, String>>,
     },
     TogglePause,
     SeekAbsolute {

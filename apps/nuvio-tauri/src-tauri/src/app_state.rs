@@ -3,32 +3,187 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
+use async_trait::async_trait;
 use nuvio_core::addon::normalize_manifest_url;
 use nuvio_core::{
-    AddonAggregator, AddonClient, AddonStreamGroup, AddonSubtitleGroup, AddonTarget,
-    CatalogResponse, HomeCatalogSummary, IntroDbClient, Manifest, MetaResponse, SearchAddonGroup,
-    SkipSegment, TraktClient, TraktDeviceCode, TraktScrobbleAction, TraktScrobbleService,
-    TraktSessionTokens, TraktTokenPollResult,
+    merge_skip_segments, AddonAggregator, AddonClient, AddonStreamGroup, AddonSubtitleGroup,
+    AddonTarget, AniSkipClient, CatalogResponse, HomeCatalogSummary, IntroDbClient, Manifest,
+    MetaResponse, SearchAddonGroup, SkipSegment, TraktClient, TraktDeviceCode, TraktHistoryPush,
+    TraktScrobbleAction, TraktScrobbleService, TraktSessionTokens, TraktSyncEpisodeTarget,
+    TraktSyncReport, TraktSyncShowTarget, TraktTokenPollResult, TraktWatchlistPush,
 };
-use nuvio_engine::{LocalHttpBridge, P2pStartRequest, TorrentEngine, TorrentStats};
+use nuvio_engine::{
+    EngineError, EngineResult, ImageCacheResolver, LocalHttpBridge, P2pStartRequest, TorrentEngine,
+    TorrentStats,
+};
 use nuvio_storage::{
-    export_backup, import_backup, AddonRepository, ContentTrackPref, InstalledAddon,
-    InstalledAddonInput, LibraryItem, LibraryItemInput, LibraryRepository, MarkWatchedInput,
+    export_backup, import_backup, AddonRepository, CachedStreamLink, ContentTrackPref,
+    ImageCacheEntryInput, ImageCacheRepository, InstalledAddon, InstalledAddonInput, LibraryItem,
+    LibraryItemInput, LibraryRepository, LocalSearchEntry, LocalSearchRepository, MarkWatchedInput,
     NuvioBackupPayload, PlayerSettings, ProfileRecord, ProfileRepository, SettingsRepository,
-    StorageDatabase, TrackPreference, TraktAccountState, UpsertContentTrackPref,
-    UpsertWatchProgress, WatchProgressEntry, WatchProgressRepository, PRIMARY_PROFILE_INDEX,
+    StorageDatabase, StreamLinkCacheRepository, TrackPreference, TraktAccountState,
+    UpsertCachedStreamLink, UpsertContentTrackPref, UpsertWatchProgress, WatchProgressEntry,
+    WatchProgressRepository, PRIMARY_PROFILE_INDEX, STREAM_LINK_CACHE_TTL_MS,
 };
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Manager, Runtime, State};
+use tauri::{AppHandle, Emitter, Manager, Runtime, State};
 use tokio::sync::{Mutex, RwLock};
 use tokio::task::JoinSet;
 use tracing_appender::non_blocking::WorkerGuard;
+use url::Url;
 
 use crate::logging::{open_directory, DiagnosticsSummary};
 use crate::updater::{check_github_release_update, UpdateCheckResult};
 
 pub const DEFAULT_CINEMETA_URL: &str = "https://v3-cinemeta.strem.io/manifest.json";
+pub const META_CATALOG_CACHE_TTL: Duration = Duration::from_secs(600);
+pub const IMAGE_CACHE_MAX_BYTES: i64 = 500 * 1024 * 1024;
+pub const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
+pub const STREAMS_CHUNK_EVENT: &str = "nuvio://streams-chunk";
+
+fn hash_url_hex(url: &str) -> String {
+    let mut h1: u64 = 0xcbf29ce484222325;
+    let mut h2: u64 = 0x9e3779b97f4a7c15;
+    for b in url.as_bytes() {
+        h1 ^= *b as u64;
+        h1 = h1.wrapping_mul(0x100000001b3);
+        h2 ^= (*b as u64).wrapping_add(0x517cc1b727220a95);
+        h2 = h2.wrapping_mul(0xbf58476d1ce4e5b9);
+    }
+    format!("{h1:016x}{h2:016x}")
+}
+
+fn infer_image_mime(bytes: &[u8], url: &str) -> String {
+    if bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47]) {
+        return "image/png".to_string();
+    }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return "image/jpeg".to_string();
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return "image/webp".to_string();
+    }
+    if bytes.starts_with(b"GIF8") {
+        return "image/gif".to_string();
+    }
+    if url.to_ascii_lowercase().ends_with(".png") {
+        "image/png".to_string()
+    } else if url.to_ascii_lowercase().ends_with(".webp") {
+        "image/webp".to_string()
+    } else {
+        "image/jpeg".to_string()
+    }
+}
+
+struct DiskImageCacheResolver {
+    repo: ImageCacheRepository,
+    cache_dir: PathBuf,
+    http: reqwest::Client,
+}
+
+impl DiskImageCacheResolver {
+    fn new(db: StorageDatabase, cache_dir: PathBuf) -> Self {
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(15))
+            .redirect(reqwest::redirect::Policy::limited(5))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self {
+            repo: ImageCacheRepository::new(db),
+            cache_dir,
+            http,
+        }
+    }
+}
+
+#[async_trait]
+impl ImageCacheResolver for DiskImageCacheResolver {
+    async fn fetch_or_get_image(&self, raw_url: &str) -> EngineResult<(Vec<u8>, String)> {
+        let trimmed = raw_url.trim();
+        let parsed = Url::parse(trimmed)
+            .map_err(|e| EngineError::Resolution(format!("invalid image url: {e}")))?;
+        let scheme = parsed.scheme();
+        if (scheme != "http" && scheme != "https") || !parsed.has_host() {
+            return Err(EngineError::Resolution(
+                "image url must be http or https".to_string(),
+            ));
+        }
+
+        if let Ok(Some(entry)) = self.repo.get_entry(trimmed).await {
+            if let Ok(bytes) = tokio::fs::read(&entry.file_path).await {
+                let _ = self.repo.touch(trimmed, None).await;
+                let mime = infer_image_mime(&bytes, trimmed);
+                return Ok((bytes, mime));
+            }
+        }
+
+        let resp = self
+            .http
+            .get(trimmed)
+            .send()
+            .await
+            .map_err(|e| EngineError::Resolution(format!("image fetch failed: {e}")))?;
+        if !resp.status().is_success() {
+            return Err(EngineError::Resolution(format!(
+                "image fetch HTTP {}",
+                resp.status().as_u16()
+            )));
+        }
+        if let Some(len) = resp.content_length() {
+            if len > MAX_IMAGE_BYTES as u64 {
+                return Err(EngineError::Resolution(
+                    "image exceeds 10 MiB cap".to_string(),
+                ));
+            }
+        }
+        let mime_hint = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.split(';').next().unwrap_or(s).trim().to_string());
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| EngineError::Resolution(format!("image body read failed: {e}")))?;
+        if bytes.len() > MAX_IMAGE_BYTES {
+            return Err(EngineError::Resolution(
+                "image exceeds 10 MiB cap".to_string(),
+            ));
+        }
+        let vec_bytes = bytes.to_vec();
+        let mime = mime_hint.unwrap_or_else(|| infer_image_mime(&vec_bytes, trimmed));
+
+        let file_path = self.cache_dir.join(format!("{}.img", hash_url_hex(trimmed)));
+        if tokio::fs::create_dir_all(&self.cache_dir).await.is_ok()
+            && tokio::fs::write(&file_path, &vec_bytes).await.is_ok()
+        {
+            if let Ok(evicted) = self
+                .repo
+                .record_access(
+                    ImageCacheEntryInput {
+                        url: trimmed.to_string(),
+                        file_path: file_path.to_string_lossy().into_owned(),
+                        size_bytes: vec_bytes.len() as i64,
+                        last_accessed_epoch_ms: None,
+                    },
+                    IMAGE_CACHE_MAX_BYTES,
+                )
+                .await
+            {
+                for stale_url in evicted {
+                    let stale_path = self
+                        .cache_dir
+                        .join(format!("{}.img", hash_url_hex(&stale_url)));
+                    let _ = tokio::fs::remove_file(stale_path).await;
+                }
+            }
+        }
+
+        Ok((vec_bytes, mime))
+    }
+}
 
 /// Extracts and normalizes a `stremio://` deep-link addon manifest URL.
 pub fn normalize_deep_link_addon_url(raw: &str) -> Option<String> {
@@ -54,14 +209,18 @@ pub struct AppState {
     pub addon_client: AddonClient,
     pub addon_aggregator: AddonAggregator,
     pub introdb_client: IntroDbClient,
+    pub aniskip_client: AniSkipClient,
     pub trakt_service: TraktScrobbleService,
     pub db: StorageDatabase,
     pub manifest_cache: RwLock<HashMap<String, Manifest>>,
+    pub meta_cache: RwLock<HashMap<String, (Instant, MetaResponse)>>,
+    pub catalog_cache: RwLock<HashMap<String, (Instant, CatalogResponse)>>,
     pub bootstrap_lock: Mutex<()>,
     pub pending_deep_links: Mutex<Vec<String>>,
     log_dir: PathBuf,
     _log_guard: Option<WorkerGuard>,
     torrent_cache_dir: PathBuf,
+    bridge: Arc<LocalHttpBridge>,
     p2p_runtime: Arc<Mutex<Option<P2pRuntime>>>,
 }
 
@@ -76,19 +235,34 @@ impl AppState {
         let db = StorageDatabase::open(db_path)
             .await
             .map_err(|e| format!("failed to open storage database: {e}"))?;
+        let image_cache_dir = torrent_cache_dir
+            .as_ref()
+            .parent()
+            .unwrap_or_else(|| torrent_cache_dir.as_ref())
+            .join("images");
+        let resolver = Arc::new(DiskImageCacheResolver::new(db.clone(), image_cache_dir));
+        let bridge = Arc::new(
+            LocalHttpBridge::start_with_resolver(None, Some(resolver))
+                .await
+                .map_err(|e| format!("failed to start local HTTP bridge: {e}"))?,
+        );
         let addon_client = AddonClient::new();
         Ok(Self {
             addon_aggregator: AddonAggregator::new(addon_client.clone()),
             addon_client,
             introdb_client: IntroDbClient::new(),
+            aniskip_client: AniSkipClient::new(),
             trakt_service: TraktScrobbleService::new(TraktClient::new()),
             db,
             manifest_cache: RwLock::new(HashMap::new()),
+            meta_cache: RwLock::new(HashMap::new()),
+            catalog_cache: RwLock::new(HashMap::new()),
             bootstrap_lock: Mutex::new(()),
             pending_deep_links: Mutex::new(Vec::new()),
             log_dir: log_dir.as_ref().to_path_buf(),
             _log_guard: log_guard,
             torrent_cache_dir: torrent_cache_dir.as_ref().to_path_buf(),
+            bridge,
             p2p_runtime: Arc::new(Mutex::new(None)),
         })
     }
@@ -103,10 +277,11 @@ impl AppState {
     /// Warms up `TorrentEngine` and DHT bootstrap in a background Tokio task without blocking UI launch.
     pub fn spawn_p2p_warmup(&self) {
         let runtime = Arc::clone(&self.p2p_runtime);
+        let bridge = Arc::clone(&self.bridge);
         let cache_dir = self.torrent_cache_dir.clone();
         tauri::async_runtime::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-            if let Err(err) = init_or_get_p2p_runtime(&runtime, &cache_dir).await {
+            if let Err(err) = init_or_get_p2p_runtime(&runtime, &bridge, &cache_dir).await {
                 tracing::warn!("[nuvio-tauri] background P2P DHT warmup failed: {err}");
             } else {
                 tracing::info!("[nuvio-tauri] background P2P DHT warmup complete");
@@ -115,7 +290,7 @@ impl AppState {
     }
 
     async fn ensure_p2p_runtime(&self) -> Result<(Arc<TorrentEngine>, Arc<LocalHttpBridge>), String> {
-        init_or_get_p2p_runtime(&self.p2p_runtime, &self.torrent_cache_dir).await
+        init_or_get_p2p_runtime(&self.p2p_runtime, &self.bridge, &self.torrent_cache_dir).await
     }
 
     /// Stops active P2P torrent sessions cleanly during window close or application exit.
@@ -154,6 +329,7 @@ impl AppState {
 
 async fn init_or_get_p2p_runtime(
     runtime: &Mutex<Option<P2pRuntime>>,
+    bridge: &Arc<LocalHttpBridge>,
     torrent_cache_dir: &Path,
 ) -> Result<(Arc<TorrentEngine>, Arc<LocalHttpBridge>), String> {
     let mut guard = runtime.lock().await;
@@ -165,16 +341,12 @@ async fn init_or_get_p2p_runtime(
             .await
             .map_err(|e| e.to_string())?,
     );
-    let bridge = Arc::new(
-        LocalHttpBridge::start(Some(Arc::clone(&engine)))
-            .await
-            .map_err(|e| e.to_string())?,
-    );
+    bridge.attach_torrent_engine(Arc::clone(&engine)).await;
     *guard = Some(P2pRuntime {
         engine: Arc::clone(&engine),
-        bridge: Arc::clone(&bridge),
+        bridge: Arc::clone(bridge),
     });
-    Ok((engine, bridge))
+    Ok((engine, Arc::clone(bridge)))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -347,6 +519,40 @@ async fn build_bootstrap_payload(
     let trakt_connected =
         trakt_account.connected && !trakt_account.access_token.trim().is_empty();
 
+    // Index library items and continue watching into SQLite FTS5 asynchronously for instant Ctrl+K search.
+    let db_for_index = state.db.clone();
+    let profile_idx_for_index = active_profile.profile_index;
+    let mut entries_to_index: Vec<LocalSearchEntry> = Vec::with_capacity(
+        library_items.len().saturating_add(continue_watching.len()),
+    );
+    for item in &library_items {
+        entries_to_index.push(LocalSearchEntry {
+            media_type: item.content_type.clone(),
+            content_id: item.content_id.clone(),
+            name: item.name.clone(),
+            poster: item.poster.clone(),
+            release_info: item.release_info.clone(),
+            source_kind: "library".to_string(),
+        });
+    }
+    for cw in &continue_watching {
+        entries_to_index.push(LocalSearchEntry {
+            media_type: cw.content_type.clone(),
+            content_id: cw.content_id.clone(),
+            name: cw.title.clone(),
+            poster: cw.poster.clone(),
+            release_info: None,
+            source_kind: "history".to_string(),
+        });
+    }
+    if !entries_to_index.is_empty() {
+        tauri::async_runtime::spawn(async move {
+            let _ = LocalSearchRepository::new(db_for_index)
+                .upsert_batch(profile_idx_for_index, entries_to_index)
+                .await;
+        });
+    }
+
     Ok(BootstrapPayload {
         active_profile,
         profiles,
@@ -515,6 +721,12 @@ pub async fn addon_reorder(
         .map_err(|e| e.to_string())
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StreamsChunkPayload {
+    pub request_id: String,
+    pub group: AddonStreamGroup,
+}
+
 #[tauri::command]
 pub async fn catalog_fetch(
     state: State<'_, AppState>,
@@ -525,6 +737,24 @@ pub async fn catalog_fetch(
     genre: Option<String>,
     skip: Option<usize>,
 ) -> Result<CatalogResponse, String> {
+    let cache_key = format!(
+        "{}|{}|{}|{}|{}|{}",
+        manifest_url,
+        media_type,
+        catalog_id,
+        search.as_deref().unwrap_or(""),
+        genre.as_deref().unwrap_or(""),
+        skip.unwrap_or(0)
+    );
+    if search.as_deref().map(str::trim).unwrap_or("").is_empty() {
+        let guard = state.catalog_cache.read().await;
+        if let Some((fetched_at, payload)) = guard.get(&cache_key) {
+            if fetched_at.elapsed() < META_CATALOG_CACHE_TTL {
+                return Ok(payload.clone());
+            }
+        }
+    }
+
     let supports_skip = {
         let cache = state.manifest_cache.read().await;
         cache
@@ -542,7 +772,7 @@ pub async fn catalog_fetch(
             .unwrap_or(false)
     };
 
-    state
+    let res = state
         .addon_client
         .fetch_catalog(
             &manifest_url,
@@ -555,7 +785,41 @@ pub async fn catalog_fetch(
             false,
         )
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+
+    if search.as_deref().map(str::trim).unwrap_or("").is_empty() {
+        {
+            let mut guard = state.catalog_cache.write().await;
+            if guard.len() > 200 {
+                guard.clear();
+            }
+            guard.insert(cache_key, (Instant::now(), res.clone()));
+        }
+
+        // Index fetched catalog metas into SQLite FTS5 asynchronously (profile_id=0 shared catalog entries).
+        if !res.metas.is_empty() {
+            let db_for_index = state.db.clone();
+            let entries: Vec<LocalSearchEntry> = res
+                .metas
+                .iter()
+                .map(|m| LocalSearchEntry {
+                    media_type: m.media_type.clone(),
+                    content_id: m.id.clone(),
+                    name: m.name.clone(),
+                    poster: m.poster.clone(),
+                    release_info: m.release_info.clone(),
+                    source_kind: "catalog".to_string(),
+                })
+                .collect();
+            tauri::async_runtime::spawn(async move {
+                let _ = LocalSearchRepository::new(db_for_index)
+                    .upsert_batch(0, entries)
+                    .await;
+            });
+        }
+    }
+
+    Ok(res)
 }
 
 #[tauri::command]
@@ -569,11 +833,39 @@ pub async fn search_addons(
 }
 
 #[tauri::command]
+pub async fn local_search_query(
+    state: State<'_, AppState>,
+    query: String,
+    limit: Option<usize>,
+) -> Result<Vec<LocalSearchEntry>, String> {
+    let profile_index = state.active_profile_index().await?;
+    LocalSearchRepository::new(state.db.clone())
+        .search_prefix(profile_index, &query, limit.unwrap_or(8))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn image_bridge_url(state: State<'_, AppState>) -> Result<String, String> {
+    Ok(state.bridge.base_url())
+}
+
+#[tauri::command]
 pub async fn meta_fetch(
     state: State<'_, AppState>,
     media_type: String,
     id: String,
 ) -> Result<MetaResponse, String> {
+    let cache_key = format!("{}:{}", media_type.trim().to_ascii_lowercase(), id.trim());
+    {
+        let guard = state.meta_cache.read().await;
+        if let Some((fetched_at, payload)) = guard.get(&cache_key) {
+            if fetched_at.elapsed() < META_CATALOG_CACHE_TTL {
+                return Ok(payload.clone());
+            }
+        }
+    }
+
     let started = std::time::Instant::now();
     let profile_index = state.active_profile_index().await?;
     let targets = resolve_addon_targets(&state, profile_index).await?;
@@ -589,6 +881,30 @@ pub async fn meta_fetch(
         elapsed_ms = started.elapsed().as_millis() as u64,
         "[nuvio-episode] meta_fetch"
     );
+
+    {
+        let mut guard = state.meta_cache.write().await;
+        if guard.len() > 200 {
+            guard.clear();
+        }
+        guard.insert(cache_key, (Instant::now(), res.clone()));
+    }
+
+    let db_for_index = state.db.clone();
+    let meta_entry = LocalSearchEntry {
+        media_type: res.meta.media_type.clone(),
+        content_id: res.meta.id.clone(),
+        name: res.meta.name.clone(),
+        poster: res.meta.poster.clone(),
+        release_info: res.meta.release_info.clone(),
+        source_kind: "catalog".to_string(),
+    };
+    tauri::async_runtime::spawn(async move {
+        let _ = LocalSearchRepository::new(db_for_index)
+            .upsert_batch(0, vec![meta_entry])
+            .await;
+    });
+
     Ok(res)
 }
 
@@ -615,6 +931,78 @@ pub async fn streams_fetch(
         "[nuvio-episode] streams_fetch"
     );
     Ok(groups)
+}
+
+#[tauri::command]
+pub async fn streams_fetch_progressive<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, AppState>,
+    request_id: String,
+    media_type: String,
+    video_id: String,
+) -> Result<Vec<AddonStreamGroup>, String> {
+    let started = std::time::Instant::now();
+    let profile_index = state.active_profile_index().await?;
+    let targets = resolve_addon_targets(&state, profile_index).await?;
+    let groups = state
+        .addon_aggregator
+        .fetch_streams_with_callback(&targets, &media_type, &video_id, |group| {
+            let _ = app.emit_to(
+                "main",
+                STREAMS_CHUNK_EVENT,
+                StreamsChunkPayload {
+                    request_id: request_id.clone(),
+                    group,
+                },
+            );
+        })
+        .await;
+    let total_streams: usize = groups.iter().map(|g| g.streams.len()).sum();
+    tracing::info!(
+        media_type = %media_type,
+        video_id = %video_id,
+        groups = groups.len(),
+        total_streams,
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "[nuvio-episode] streams_fetch_progressive"
+    );
+    Ok(groups)
+}
+
+#[tauri::command]
+pub async fn stream_link_cache_get(
+    state: State<'_, AppState>,
+    cache_key: String,
+) -> Result<Option<CachedStreamLink>, String> {
+    let profile_index = state.active_profile_index().await?;
+    StreamLinkCacheRepository::new(state.db.clone())
+        .get_valid(profile_index, &cache_key, STREAM_LINK_CACHE_TTL_MS, None)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn stream_link_cache_set(
+    state: State<'_, AppState>,
+    entry: UpsertCachedStreamLink,
+) -> Result<CachedStreamLink, String> {
+    let profile_index = state.active_profile_index().await?;
+    StreamLinkCacheRepository::new(state.db.clone())
+        .upsert(profile_index, entry, None)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn stream_link_cache_invalidate(
+    state: State<'_, AppState>,
+    cache_key: String,
+) -> Result<bool, String> {
+    let profile_index = state.active_profile_index().await?;
+    StreamLinkCacheRepository::new(state.db.clone())
+        .invalidate(profile_index, &cache_key)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -666,6 +1054,35 @@ pub async fn library_toggle(
             .upsert_item(profile_index, item)
             .await
             .map_err(|e| e.to_string())?;
+        let cid = saved.content_id.trim().to_string();
+        let ct = saved.content_type.trim().to_ascii_lowercase();
+        if cid.starts_with("tt") && (ct == "movie" || ct == "series") {
+            let db = state.db.clone();
+            let client = state.trakt_service.client().clone();
+            tokio::spawn(async move {
+                let service = TraktScrobbleService::new(client);
+                let Ok((client_id, access)) =
+                    prepare_authed_trakt(&db, &service, profile_index).await
+                else {
+                    return;
+                };
+                let payload = if ct == "movie" {
+                    TraktWatchlistPush {
+                        movies: vec![cid],
+                        shows: Vec::new(),
+                    }
+                } else {
+                    TraktWatchlistPush {
+                        movies: Vec::new(),
+                        shows: vec![cid],
+                    }
+                };
+                let _ = service
+                    .client()
+                    .push_watchlist(&client_id, &access, &payload)
+                    .await;
+            });
+        }
         Ok(LibraryToggleResult {
             saved: true,
             item: Some(saved),
@@ -717,16 +1134,94 @@ pub async fn watch_progress_remove(
         .map_err(|e| e.to_string())
 }
 
+async fn prepare_authed_trakt(
+    db: &StorageDatabase,
+    service: &TraktScrobbleService,
+    profile_index: i32,
+) -> Result<(String, String), String> {
+    let repo = SettingsRepository::new(db.clone());
+    let mut account = repo
+        .get_trakt_account(profile_index)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    if !account.connected || account.access_token.trim().is_empty() {
+        return Err("Trakt account is not connected".to_string());
+    }
+
+    let (resolved_id, resolved_secret) = resolve_trakt_credentials(Some(&account), None, None)?;
+    let tokens = TraktSessionTokens {
+        access_token: account.access_token.clone(),
+        refresh_token: account.refresh_token.clone(),
+        expires_at_epoch_sec: account.expires_at_epoch_sec,
+    };
+
+    let (active_access, refreshed) = service
+        .ensure_valid_access_token(&resolved_id, &resolved_secret, &tokens, now_epoch_secs())
+        .await
+        .map_err(|e| e.to_string())?;
+
+    if let Some(new_tokens) = refreshed {
+        account.access_token = new_tokens.access_token;
+        account.refresh_token = new_tokens.refresh_token;
+        account.expires_at_epoch_sec = new_tokens.expires_at_epoch_sec;
+        repo.save_trakt_account(profile_index, &account)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+
+    Ok((resolved_id, active_access))
+}
+
 #[tauri::command]
 pub async fn watch_progress_mark_watched(
     state: State<'_, AppState>,
     entry: MarkWatchedInput,
 ) -> Result<WatchProgressEntry, String> {
     let profile_index = state.active_profile_index().await?;
-    WatchProgressRepository::new(state.db.clone())
+    let cid = entry.content_id.trim().to_string();
+    let ct = entry.content_type.trim().to_string();
+    let season_num = entry.season_number;
+    let episode_num = entry.episode_number;
+    let saved = WatchProgressRepository::new(state.db.clone())
         .mark_watched(profile_index, entry)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+
+    if cid.starts_with("tt") {
+        let db = state.db.clone();
+        let client = state.trakt_service.client().clone();
+        tokio::spawn(async move {
+            let service = TraktScrobbleService::new(client);
+            let Ok((client_id, access)) =
+                prepare_authed_trakt(&db, &service, profile_index).await
+            else {
+                return;
+            };
+            let payload = if ct.eq_ignore_ascii_case("movie") {
+                TraktHistoryPush {
+                    movies: vec![cid],
+                    shows: Vec::new(),
+                }
+            } else if let (Some(s), Some(e)) = (season_num, episode_num) {
+                TraktHistoryPush {
+                    movies: Vec::new(),
+                    shows: vec![TraktSyncShowTarget {
+                        imdb_id: cid,
+                        episodes: vec![TraktSyncEpisodeTarget {
+                            season: s,
+                            episode: e,
+                        }],
+                    }],
+                }
+            } else {
+                return;
+            };
+            let _ = service.client().push_history(&client_id, &access, &payload).await;
+        });
+    }
+
+    Ok(saved)
 }
 
 #[tauri::command]
@@ -854,15 +1349,31 @@ pub async fn engine_session_stats(
 pub async fn introdb_segments(
     state: State<'_, AppState>,
     imdb_id: String,
+    content_id: Option<String>,
+    video_id: Option<String>,
     season: Option<i32>,
     episode: Option<i32>,
     is_movie: bool,
 ) -> Result<Vec<SkipSegment>, String> {
     let started = std::time::Instant::now();
-    let segments = state
-        .introdb_client
-        .fetch_skip_segments(&imdb_id, season, episode, is_movie)
-        .await;
+    let imdb_opt = if imdb_id.trim().is_empty() {
+        None
+    } else {
+        Some(imdb_id.as_str())
+    };
+    let (introdb_segments, aniskip_segments) = tokio::join!(
+        state
+            .introdb_client
+            .fetch_skip_segments(&imdb_id, season, episode, is_movie),
+        state.aniskip_client.fetch_skip_segments(
+            imdb_opt,
+            content_id.as_deref(),
+            video_id.as_deref(),
+            episode,
+            is_movie,
+        )
+    );
+    let segments = merge_skip_segments(introdb_segments, aniskip_segments);
     let found_intro = segments
         .iter()
         .any(|s| s.kind == nuvio_core::SkipSegmentKind::Intro);
@@ -874,6 +1385,8 @@ pub async fn introdb_segments(
         .any(|s| s.kind == nuvio_core::SkipSegmentKind::Outro);
     tracing::info!(
         imdb_id = %imdb_id,
+        content_id = ?content_id,
+        video_id = ?video_id,
         season = ?season,
         episode = ?episode,
         is_movie,
@@ -1244,6 +1757,250 @@ pub async fn trakt_scrobble(
 }
 
 #[tauri::command]
+pub async fn trakt_sync_now(state: State<'_, AppState>) -> Result<TraktSyncReport, String> {
+    let profile_index = state.active_profile_index().await?;
+    let (client_id, access_token) =
+        prepare_authed_trakt(&state.db, &state.trakt_service, profile_index).await?;
+    let client = state.trakt_service.client();
+
+    let (remote_movies, remote_shows, remote_wl_movies, remote_wl_shows) = tokio::try_join!(
+        client.get_watched_movies(&client_id, &access_token),
+        client.get_watched_shows(&client_id, &access_token),
+        client.get_watchlist_movies(&client_id, &access_token),
+        client.get_watchlist_shows(&client_id, &access_token),
+    )
+    .map_err(|e| e.to_string())?;
+
+    let wp_repo = WatchProgressRepository::new(state.db.clone());
+    let lib_repo = LibraryRepository::new(state.db.clone());
+
+    let local_progress = wp_repo
+        .list_all_progress(profile_index)
+        .await
+        .map_err(|e| e.to_string())?;
+    let local_library = lib_repo
+        .list_items(profile_index)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let mut local_watched_keys: std::collections::HashSet<String> = local_progress
+        .iter()
+        .filter(|e| e.is_completed)
+        .map(|e| e.progress_key.clone())
+        .collect();
+    let local_library_keys: std::collections::HashSet<String> =
+        local_library.iter().map(|i| i.item_key.clone()).collect();
+
+    let mut remote_watched_movie_ids = std::collections::HashSet::new();
+    let mut remote_watched_episode_keys = std::collections::HashSet::new();
+    let mut pulled_watched_movies = 0usize;
+    let mut pulled_watched_episodes = 0usize;
+
+    for wm in &remote_movies {
+        let Some(imdb) = wm.movie.ids.imdb.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        remote_watched_movie_ids.insert(imdb.to_string());
+        if local_watched_keys.insert(imdb.to_string()) {
+            let _ = wp_repo
+                .mark_watched(
+                    profile_index,
+                    MarkWatchedInput {
+                        content_id: imdb.to_string(),
+                        content_type: "movie".to_string(),
+                        video_id: imdb.to_string(),
+                        title: if wm.movie.title.trim().is_empty() {
+                            imdb.to_string()
+                        } else {
+                            wm.movie.title.clone()
+                        },
+                        poster: None,
+                        backdrop: None,
+                        season_number: None,
+                        episode_number: None,
+                        episode_title: None,
+                        duration_ms: None,
+                    },
+                )
+                .await;
+            pulled_watched_movies += 1;
+        }
+    }
+
+    for ws in &remote_shows {
+        let Some(imdb) = ws.show.ids.imdb.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let show_title = if ws.show.title.trim().is_empty() {
+            imdb.to_string()
+        } else {
+            ws.show.title.clone()
+        };
+        for season in &ws.seasons {
+            for ep in &season.episodes {
+                let ep_key = format!("{imdb}_s{}e{}", season.number, ep.number);
+                remote_watched_episode_keys.insert(ep_key.clone());
+                if local_watched_keys.insert(ep_key) {
+                    let _ = wp_repo
+                        .mark_watched(
+                            profile_index,
+                            MarkWatchedInput {
+                                content_id: imdb.to_string(),
+                                content_type: "series".to_string(),
+                                video_id: format!("{imdb}:{}:{}", season.number, ep.number),
+                                title: show_title.clone(),
+                                poster: None,
+                                backdrop: None,
+                                season_number: Some(season.number),
+                                episode_number: Some(ep.number),
+                                episode_title: None,
+                                duration_ms: None,
+                            },
+                        )
+                        .await;
+                    pulled_watched_episodes += 1;
+                }
+            }
+        }
+    }
+
+    // Collect local completed items missing on Trakt and push in a single batch
+    let mut push_movies = Vec::new();
+    let mut push_shows_map: std::collections::BTreeMap<String, Vec<TraktSyncEpisodeTarget>> =
+        std::collections::BTreeMap::new();
+    for entry in local_progress.iter().filter(|e| e.is_completed) {
+        let cid = entry.content_id.trim();
+        if !cid.starts_with("tt") {
+            continue;
+        }
+        if entry.content_type.eq_ignore_ascii_case("movie") {
+            if !remote_watched_movie_ids.contains(cid) && !push_movies.contains(&cid.to_string()) {
+                push_movies.push(cid.to_string());
+            }
+        } else if let (Some(s), Some(e)) = (entry.season_number, entry.episode_number) {
+            let ep_key = format!("{cid}_s{s}e{e}");
+            if !remote_watched_episode_keys.contains(&ep_key) {
+                push_shows_map
+                    .entry(cid.to_string())
+                    .or_default()
+                    .push(TraktSyncEpisodeTarget {
+                        season: s,
+                        episode: e,
+                    });
+            }
+        }
+    }
+    let pushed_watched_movies = push_movies.len();
+    let pushed_watched_episodes: usize = push_shows_map.values().map(Vec::len).sum();
+    if pushed_watched_movies > 0 || pushed_watched_episodes > 0 {
+        let shows = push_shows_map
+            .into_iter()
+            .map(|(imdb_id, episodes)| TraktSyncShowTarget { imdb_id, episodes })
+            .collect();
+        client
+            .push_history(
+                &client_id,
+                &access_token,
+                &TraktHistoryPush {
+                    movies: push_movies,
+                    shows,
+                },
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+
+    // Pull Trakt watchlist movies & shows into LibraryRepository and push missing local IMDb library items
+    let mut remote_wl_keys = std::collections::HashSet::new();
+    let mut pulled_watchlist = 0usize;
+
+    for (content_type, items) in [
+        ("movie", remote_wl_movies.iter().filter_map(|i| i.movie.as_ref()).collect::<Vec<_>>()),
+        ("series", remote_wl_shows.iter().filter_map(|i| i.show.as_ref()).collect::<Vec<_>>()),
+    ] {
+        for media in items {
+            let Some(imdb) = media.ids.imdb.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let key = format!("{content_type}:{imdb}");
+            remote_wl_keys.insert(key.clone());
+            if !local_library_keys.contains(&key) {
+                let _ = lib_repo
+                    .upsert_item(
+                        profile_index,
+                        LibraryItemInput {
+                            content_id: imdb.to_string(),
+                            content_type: content_type.to_string(),
+                            name: if media.title.trim().is_empty() {
+                                imdb.to_string()
+                            } else {
+                                media.title.clone()
+                            },
+                            poster: None,
+                            banner: None,
+                            logo: None,
+                            description: None,
+                            release_info: media.year.map(|y| y.to_string()),
+                            imdb_rating: None,
+                            genres: Vec::new(),
+                            addon_base_url: None,
+                            saved_at_epoch_ms: None,
+                        },
+                    )
+                    .await;
+                pulled_watchlist += 1;
+            }
+        }
+    }
+
+    let mut wl_push_movies = Vec::new();
+    let mut wl_push_shows = Vec::new();
+    for item in &local_library {
+        let cid = item.content_id.trim();
+        if !cid.starts_with("tt") {
+            continue;
+        }
+        let ct = item.content_type.trim().to_ascii_lowercase();
+        let key = format!("{ct}:{cid}");
+        if remote_wl_keys.contains(&key) {
+            continue;
+        }
+        if ct == "movie" {
+            wl_push_movies.push(cid.to_string());
+        } else if ct == "series" {
+            wl_push_shows.push(cid.to_string());
+        }
+    }
+    let pushed_watchlist = wl_push_movies.len() + wl_push_shows.len();
+    if pushed_watchlist > 0 {
+        client
+            .push_watchlist(
+                &client_id,
+                &access_token,
+                &TraktWatchlistPush {
+                    movies: wl_push_movies,
+                    shows: wl_push_shows,
+                },
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+
+    Ok(TraktSyncReport {
+        pulled_watched_movies,
+        pulled_watched_episodes,
+        pushed_watched_movies,
+        pushed_watched_episodes,
+        pulled_watchlist,
+        pushed_watchlist,
+        synced_at_epoch_sec: now_epoch_secs(),
+    })
+}
+
+#[tauri::command]
 pub async fn deep_link_take_pending(state: State<'_, AppState>) -> Result<Vec<String>, String> {
     let mut guard = state.pending_deep_links.lock().await;
     Ok(std::mem::take(&mut *guard))
@@ -1306,6 +2063,8 @@ pub async fn app_check_update<R: Runtime>(app: AppHandle<R>) -> Result<UpdateChe
                     release_url: update.download_url.to_string(),
                     download_url: Some(update.download_url.to_string()),
                     asset_name: None,
+                    portable_url: None,
+                    portable_asset_name: None,
                     notes: update.body,
                     source: "tauri_updater".to_string(),
                 });
@@ -1315,6 +2074,35 @@ pub async fn app_check_update<R: Runtime>(app: AppHandle<R>) -> Result<UpdateChe
 
     let _ = app.state::<AppState>();
     check_github_release_update(&current_version, std::env::consts::ARCH).await
+}
+
+#[tauri::command]
+pub async fn app_install_update<R: Runtime>(app: AppHandle<R>) -> Result<bool, String> {
+    let updater_has_pubkey = app
+        .config()
+        .plugins
+        .0
+        .get("updater")
+        .and_then(|v| v.get("pubkey"))
+        .and_then(|v| v.as_str())
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+
+    if !updater_has_pubkey {
+        return Err("Signed Tauri updater public key is not configured for this build.".to_string());
+    }
+
+    use tauri_plugin_updater::UpdaterExt;
+    let updater = app.updater().map_err(|e| e.to_string())?;
+    let Some(update) = updater.check().await.map_err(|e| e.to_string())? else {
+        return Ok(false);
+    };
+
+    update
+        .download_and_install(|_, _| {}, || {})
+        .await
+        .map_err(|e| e.to_string())?;
+    app.restart();
 }
 
 #[cfg(test)]

@@ -25,16 +25,27 @@ export function resolveEpisodeIdentity(params: {
   const parts = rawVideoId.split(":");
   if (parts.length >= 3) {
     const [head, sRaw, eRaw] = parts;
-    if (!imdbId && head.startsWith("tt")) {
-      imdbId = head;
-    }
-    const parsedSeason = Number.parseInt(sRaw, 10);
-    const parsedEpisode = Number.parseInt(eRaw, 10);
-    if (season === null && Number.isFinite(parsedSeason) && parsedSeason >= 0) {
-      season = parsedSeason;
-    }
-    if (episode === null && Number.isFinite(parsedEpisode) && parsedEpisode >= 0) {
-      episode = parsedEpisode;
+    const headLower = head.trim().toLowerCase();
+    if (headLower === "kitsu" || headLower === "mal" || headLower === "anilist") {
+      const parsedEp = Number.parseInt(eRaw, 10);
+      if (season === null) {
+        season = 1;
+      }
+      if (episode === null && Number.isFinite(parsedEp) && parsedEp > 0) {
+        episode = parsedEp;
+      }
+    } else {
+      if (!imdbId && head.startsWith("tt")) {
+        imdbId = head;
+      }
+      const parsedSeason = Number.parseInt(sRaw, 10);
+      const parsedEpisode = Number.parseInt(eRaw, 10);
+      if (season === null && Number.isFinite(parsedSeason) && parsedSeason >= 0) {
+        season = parsedSeason;
+      }
+      if (episode === null && Number.isFinite(parsedEpisode) && parsedEpisode >= 0) {
+        episode = parsedEpisode;
+      }
     }
   }
 

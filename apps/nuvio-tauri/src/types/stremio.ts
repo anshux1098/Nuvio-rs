@@ -92,12 +92,41 @@ export interface CatalogResponse {
   next_skip: number | null;
 }
 
+export interface ProxyHeaders {
+  request: Record<string, string>;
+  response: Record<string, string>;
+}
+
 export interface StreamBehaviorHints {
   bingeGroup: string | null;
   notWebReady: boolean;
   videoHash: string | null;
   videoSize: number | null;
   filename: string | null;
+  proxyHeaders?: ProxyHeaders | null;
+}
+
+export interface CachedStreamLink {
+  profile_id: number;
+  cache_key: string;
+  url: string;
+  headers: Record<string, string>;
+  resolution: string | null;
+  updated_at_epoch_ms: number;
+}
+
+export interface LocalSearchEntry {
+  media_type: string;
+  content_id: string;
+  name: string;
+  poster: string | null;
+  release_info: string | null;
+  source_kind: string;
+}
+
+export interface StreamsChunkPayload {
+  request_id: string;
+  group: AddonStreamGroup;
 }
 
 export interface StreamScore {
@@ -163,6 +192,18 @@ export interface MetaCastMember {
   photo: string | null;
 }
 
+export interface MetaTrailer {
+  id: string;
+  key: string;
+  name: string;
+  site: string;
+  size: number | null;
+  type: string;
+  official: boolean;
+  publishedAt: string | null;
+  seasonNumber: number | null;
+}
+
 export interface VideoItem {
   id: string;
   title: string;
@@ -195,6 +236,7 @@ export interface MetaDetail {
   director: string[];
   writer: string[];
   cast: MetaCastMember[];
+  trailers: MetaTrailer[];
   videos: VideoItem[];
 }
 
@@ -323,6 +365,10 @@ export interface PlayerSettings {
   graphics_profile: GraphicsProfile;
   hwdec_mode: HwdecMode;
   ambient_screensaver_enabled: boolean;
+  blur_unwatched_episodes: boolean;
+  map_dv7_to_hevc: boolean;
+  nvidia_rtx_super_resolution_enabled: boolean;
+  nvidia_rtx_hdr_enabled: boolean;
 }
 
 export interface ContentTrackPref {
@@ -359,6 +405,8 @@ export interface UpdateCheckResult {
   release_url: string;
   download_url: string | null;
   asset_name: string | null;
+  portable_url?: string | null;
+  portable_asset_name?: string | null;
   notes: string | null;
   source: string;
 }
@@ -403,6 +451,16 @@ export interface TraktDevicePollResponse {
 
 export type TraktScrobbleAction = "start" | "pause" | "stop";
 
+export interface TraktSyncReport {
+  pulled_watched_movies: number;
+  pulled_watched_episodes: number;
+  pushed_watched_movies: number;
+  pushed_watched_episodes: number;
+  pulled_watchlist: number;
+  pushed_watchlist: number;
+  synced_at_epoch_sec: number;
+}
+
 export interface BootstrapPayload {
   active_profile: ProfileRecord;
   profiles: ProfileRecord[];
@@ -425,6 +483,7 @@ export interface NextEpisodeTargetInfo {
 export interface StreamPreferenceHint {
   preferP2p: boolean;
   resolution: string | null;
+  bingeGroup?: string | null;
 }
 
 export interface MarkWatchedInput {
@@ -442,6 +501,9 @@ export interface MarkWatchedInput {
 
 export interface PlayerLaunchTarget {
   url: string;
+  headers?: Record<string, string> | null;
+  linkCacheKey?: string | null;
+  fallbackStreams?: StreamItem[];
   title: string;
   subtitle?: string;
   contentId: string;

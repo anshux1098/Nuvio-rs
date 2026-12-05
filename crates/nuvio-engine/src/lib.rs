@@ -7,7 +7,7 @@ pub mod http_bridge;
 pub mod p2p;
 
 pub use error::{EngineError, EngineResult};
-pub use http_bridge::{AsyncReadSeek, LocalHttpBridge, RangeStreamSource};
+pub use http_bridge::{AsyncReadSeek, ImageCacheResolver, LocalHttpBridge, RangeStreamSource};
 pub use p2p::{
     build_magnet_uri, build_magnet_uri_and_trackers, infer_video_content_type, is_video_filename,
     normalize_info_hash, parse_stremio_trackers, select_video_file_index, sweep_orphan_cache,

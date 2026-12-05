@@ -8,7 +8,7 @@ use rusqlite::Connection;
 
 use crate::error::{StorageError, StorageResult};
 
-pub const CURRENT_SCHEMA_VERSION: i32 = 3;
+pub const CURRENT_SCHEMA_VERSION: i32 = 4;
 
 pub(crate) fn now_epoch_ms() -> i64 {
     SystemTime::now()
@@ -116,7 +116,43 @@ fn configure_and_migrate(conn: &mut Connection, enable_wal: bool) -> StorageResu
     if version < 3 {
         migrate_v3(conn)?;
     }
+    if version < 4 {
+        migrate_v4(conn)?;
+    }
 
+    Ok(())
+}
+
+fn migrate_v4(conn: &mut Connection) -> StorageResult<()> {
+    let tx = conn.transaction()?;
+    tx.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS stream_link_cache (
+            profile_id INTEGER NOT NULL,
+            cache_key TEXT NOT NULL,
+            url TEXT NOT NULL,
+            headers_json TEXT NOT NULL DEFAULT '{}',
+            p2p_info_hash TEXT,
+            resolution TEXT,
+            updated_at_epoch_ms INTEGER NOT NULL,
+            PRIMARY KEY (profile_id, cache_key),
+            FOREIGN KEY (profile_id) REFERENCES profiles(profile_index) ON DELETE CASCADE
+        );
+
+        CREATE VIRTUAL TABLE IF NOT EXISTS local_search_fts USING fts5(
+            item_key UNINDEXED,
+            profile_id UNINDEXED,
+            media_type UNINDEXED,
+            content_id UNINDEXED,
+            name,
+            poster UNINDEXED,
+            release_info UNINDEXED,
+            source_kind UNINDEXED
+        );
+        ",
+    )?;
+    tx.pragma_update(None, "user_version", 4)?;
+    tx.commit()?;
     Ok(())
 }
 

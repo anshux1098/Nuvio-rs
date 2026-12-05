@@ -22,6 +22,38 @@ pub struct MediaTrack {
     pub selected: bool,
 }
 
+/// Chapter marker extracted from mpv's `chapter-list`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChapterMarker {
+    pub title: String,
+    pub time_sec: f64,
+}
+
+/// Parses an mpv `chapter-list` JSON array into normalized `ChapterMarker` entries.
+pub fn parse_mpv_chapter_list(value: &Value) -> Vec<ChapterMarker> {
+    let Some(items) = value.as_array() else {
+        return Vec::new();
+    };
+    let mut chapters = Vec::with_capacity(items.len());
+    for (idx, item) in items.iter().enumerate() {
+        let Some(time_sec) = item.get("time").and_then(Value::as_f64) else {
+            continue;
+        };
+        if !time_sec.is_finite() || time_sec < 0.0 {
+            continue;
+        }
+        let title = item
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("Chapter {}", idx + 1));
+        chapters.push(ChapterMarker { title, time_sec });
+    }
+    chapters
+}
+
 /// Parsed audio and subtitle track collections extracted from mpv's `track-list`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ParsedTracks {
@@ -100,7 +132,24 @@ pub fn parse_mpv_track_list(value: &Value) -> ParsedTracks {
 mod tests {
     use serde_json::json;
 
-    use super::{parse_mpv_track_list, TrackKind};
+    use super::{parse_mpv_chapter_list, parse_mpv_track_list, TrackKind};
+
+    #[test]
+    fn parses_mpv_chapters_and_handles_missing_titles() {
+        let raw = json!([
+            { "title": "Opening", "time": 0.0 },
+            { "title": "", "time": 92.5 },
+            { "time": 1200.0 },
+            { "title": "Broken", "time": -5.0 }
+        ]);
+        let chapters = parse_mpv_chapter_list(&raw);
+        assert_eq!(chapters.len(), 3);
+        assert_eq!(chapters[0].title, "Opening");
+        assert_eq!(chapters[0].time_sec, 0.0);
+        assert_eq!(chapters[1].title, "Chapter 2");
+        assert_eq!(chapters[1].time_sec, 92.5);
+        assert_eq!(chapters[2].title, "Chapter 3");
+    }
 
     #[test]
     fn parses_mpv_audio_and_subtitle_tracks() {
