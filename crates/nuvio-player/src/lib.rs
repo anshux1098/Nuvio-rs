@@ -12,14 +12,15 @@ pub mod subtitle_style;
 pub mod tracks;
 
 pub use commands::{
-    clamp_speed, clamp_subtitle_delay, clamp_volume, PlayerCommand, MAX_SPEED,
-    MAX_SUBTITLE_DELAY_SEC, MAX_VOLUME, MIN_SPEED, MIN_SUBTITLE_DELAY_SEC, MIN_VOLUME,
+    build_audio_filter_graph, clamp_audio_delay, clamp_speed, clamp_subtitle_delay, clamp_volume,
+    PlayerCommand, VideoAdjustments, MAX_SPEED, MAX_SUBTITLE_DELAY_SEC, MAX_VIDEO_ADJ, MAX_VOLUME,
+    MIN_SPEED, MIN_SUBTITLE_DELAY_SEC, MIN_VIDEO_ADJ, MIN_VOLUME,
 };
 pub use config::{GraphicsProfile, HwdecMode, MpvLaunchConfig};
 pub use controller::{AspectMode, PlayerController};
 pub use error::{PlayerError, PlayerResult};
 pub use events::PlaybackEvent;
-pub use snapshot::PlayerSnapshot;
+pub use snapshot::{PlaybackStats, PlayerSnapshot};
 pub use subtitle_style::{AssOverrideMode, SubtitleStyle};
 pub use tracks::{
     parse_mpv_chapter_list, parse_mpv_track_list, ChapterMarker, MediaTrack, ParsedTracks,

@@ -1,16 +1,21 @@
 //! Thin Tauri v2 IPC adapter bridging `nuvio_player` types to `tauri_plugin_libmpv`.
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use nuvio_player::{
-    clamp_speed, clamp_subtitle_delay, clamp_volume, parse_mpv_chapter_list,
-    parse_mpv_track_list, AspectMode, HwdecMode, MpvLaunchConfig, PlayerCommand, PlayerSnapshot,
+    build_audio_filter_graph, clamp_audio_delay, clamp_speed, clamp_subtitle_delay, clamp_volume,
+    parse_mpv_chapter_list, parse_mpv_track_list, AspectMode, HwdecMode, MpvLaunchConfig,
+    PlaybackStats, PlayerCommand, PlayerSnapshot, VideoAdjustments,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tauri::{AppHandle, Emitter, Manager, Runtime, State};
+use tauri::{
+    AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, PhysicalSize, Runtime, Size, State,
+};
 use tauri_plugin_libmpv::{MpvConfig, MpvExt};
 use tokio_util::sync::CancellationToken;
 use url::Url;
@@ -44,6 +49,16 @@ pub struct PlayerSessionState {
     inner: Mutex<PlayerSessionInner>,
     init_lock: tokio::sync::Mutex<()>,
     emitter_cancel: Mutex<Option<CancellationToken>>,
+    stats_enabled: AtomicBool,
+}
+
+#[derive(Debug, Clone)]
+struct SavedWindowGeometry {
+    width: u32,
+    height: u32,
+    x: i32,
+    y: i32,
+    maximized: bool,
 }
 
 #[derive(Default)]
@@ -51,6 +66,11 @@ struct PlayerSessionInner {
     initialized: bool,
     aspect_mode: AspectMode,
     custom_headers_active: bool,
+    night_mode: bool,
+    dialogue_boost: bool,
+    video_adjustments: VideoAdjustments,
+    mini_mode: bool,
+    saved_window_geometry: Option<SavedWindowGeometry>,
     last_error: Option<String>,
     last_emitted_snapshot: Option<PlayerSnapshot>,
 }
@@ -175,6 +195,9 @@ fn map_track_selection_command(
         PlayerCommand::SelectSubtitleTrack { track_id } => {
             Some(("sid", track_selection_property_value(*track_id)))
         }
+        PlayerCommand::SelectSecondarySubtitleTrack { track_id } => {
+            Some(("secondary-sid", track_selection_property_value(*track_id)))
+        }
         _ => None,
     }
 }
@@ -227,8 +250,52 @@ impl PlayerSessionState {
             if !initialized {
                 guard.last_emitted_snapshot = None;
                 guard.custom_headers_active = false;
+                guard.night_mode = false;
+                guard.dialogue_boost = false;
+                guard.video_adjustments = VideoAdjustments::default();
             }
         }
+        if !initialized {
+            self.stats_enabled.store(false, Ordering::Relaxed);
+        }
+    }
+
+    fn audio_enhancements(&self) -> (bool, bool) {
+        self.inner
+            .lock()
+            .map(|guard| (guard.night_mode, guard.dialogue_boost))
+            .unwrap_or((false, false))
+    }
+
+    fn set_audio_enhancements(&self, night_mode: bool, dialogue_boost: bool) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.night_mode = night_mode;
+            guard.dialogue_boost = dialogue_boost;
+        }
+    }
+
+    fn video_adjustments(&self) -> VideoAdjustments {
+        self.inner
+            .lock()
+            .map(|guard| guard.video_adjustments)
+            .unwrap_or_default()
+    }
+
+    fn set_video_adjustments(&self, adjustments: VideoAdjustments) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.video_adjustments = adjustments;
+        }
+    }
+
+    fn take_saved_geometry_if_mini(&self) -> Option<SavedWindowGeometry> {
+        self.inner.lock().ok().and_then(|mut guard| {
+            if guard.mini_mode {
+                guard.mini_mode = false;
+                guard.saved_window_geometry.take()
+            } else {
+                None
+            }
+        })
     }
 
     fn custom_headers_active(&self) -> bool {
@@ -625,6 +692,9 @@ async fn query_snapshot<R: Runtime>(
 
     let app_clone = app.clone();
     let aspect_mode = state.aspect_mode();
+    let (night_mode, dialogue_boost) = state.audio_enhancements();
+    let video_adjustments = state.video_adjustments();
+    let include_stats = state.stats_enabled.load(Ordering::Relaxed);
     let last_error = state.last_error();
 
     let mut snapshot = run_mpv_blocking(move || {
@@ -666,6 +736,7 @@ async fn query_snapshot<R: Runtime>(
         let muted = get_bool("mute", false);
         let speed = clamp_speed(get_f64("speed", 1.0));
         let subtitle_delay_sec = clamp_subtitle_delay(get_f64("sub-delay", 0.0));
+        let audio_delay_sec = clamp_audio_delay(get_f64("audio-delay", 0.0));
         let eof_reached = get_bool("eof-reached", false);
 
         let raw_tracks_val = mpv
@@ -696,6 +767,14 @@ async fn query_snapshot<R: Runtime>(
             mpv.get_property(name.to_string(), "string".to_string(), MAIN_WINDOW_LABEL)
                 .ok()
                 .and_then(|v| v.as_str().map(ToOwned::to_owned))
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        };
+        let get_i64 = |name: &str| -> i64 {
+            mpv.get_property(name.to_string(), "int64".to_string(), MAIN_WINDOW_LABEL)
+                .ok()
+                .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)))
+                .unwrap_or(0)
         };
         let active_audio_id = resolve_active_track_id(
             get_str("aid").as_deref(),
@@ -707,6 +786,40 @@ async fn query_snapshot<R: Runtime>(
             &parsed.subtitle_tracks,
             parsed.active_sub_id,
         );
+        let active_secondary_sub_id =
+            resolve_active_track_id(get_str("secondary-sid").as_deref(), &parsed.subtitle_tracks, None);
+
+        let stats = if include_stats {
+            let video_bitrate_bps = get_f64("video-bitrate", 0.0);
+            let fps_est = get_f64("estimated-vf-fps", 0.0);
+            let fps = if fps_est > 0.0 {
+                fps_est
+            } else {
+                get_f64("container-fps", 0.0)
+            };
+            let cache_total_bytes = get_i64("demuxer-cache-state/total-bytes").max(0) as f64;
+            Some(PlaybackStats {
+                video_codec: get_str("video-codec").or_else(|| get_str("video-format")),
+                width: get_i64("video-params/w"),
+                height: get_i64("video-params/h"),
+                fps,
+                dropped_frames: get_i64("frame-drop-count") + get_i64("decoder-frame-drop-count"),
+                vo: get_str("vo-configured"),
+                hwdec: get_str("hwdec-current"),
+                audio_codec: get_str("audio-codec-name").or_else(|| get_str("audio-codec")),
+                audio_channels: get_str("audio-params/channel-count")
+                    .or_else(|| get_str("audio-params/channels")),
+                video_bitrate_kbps: if video_bitrate_bps > 0.0 {
+                    Some((video_bitrate_bps / 1000.0).round())
+                } else {
+                    None
+                },
+                cache_total_mib: (cache_total_bytes / (1024.0 * 1024.0) * 10.0).round() / 10.0,
+                cache_duration_sec: cache_ahead,
+            })
+        } else {
+            None
+        };
 
         Ok(PlayerSnapshot {
             position_sec,
@@ -721,7 +834,13 @@ async fn query_snapshot<R: Runtime>(
             subtitle_tracks: parsed.subtitle_tracks,
             active_audio_id,
             active_sub_id,
+            active_secondary_sub_id,
             subtitle_delay_sec,
+            audio_delay_sec,
+            night_mode,
+            dialogue_boost,
+            video_adjustments,
+            stats,
             chapters,
             eof_reached,
             error: None,
@@ -799,6 +918,17 @@ pub async fn player_command<R: Runtime>(
     let app_clone = app.clone();
     let aspect_to_persist = match &command {
         PlayerCommand::SetAspectMode { mode } => Some(*mode),
+        _ => None,
+    };
+    let audio_enhancement_to_persist = match &command {
+        PlayerCommand::SetAudioEnhancement {
+            night_mode,
+            dialogue_boost,
+        } => Some((*night_mode, *dialogue_boost)),
+        _ => None,
+    };
+    let video_adjustments_to_persist = match &command {
+        PlayerCommand::SetVideoAdjustments { adjustments } => Some(adjustments.clamped()),
         _ => None,
     };
     let headers_active_to_persist = validated_headers.as_ref().map(|list| !list.is_empty());
@@ -891,7 +1021,9 @@ pub async fn player_command<R: Runtime>(
                 mpv.set_property("panscan", &json!(panscan), MAIN_WINDOW_LABEL)?;
                 mpv.set_property("video-unscaled", &json!("no"), MAIN_WINDOW_LABEL)?;
             }
-            PlayerCommand::SelectAudioTrack { .. } | PlayerCommand::SelectSubtitleTrack { .. } => {
+            PlayerCommand::SelectAudioTrack { .. }
+            | PlayerCommand::SelectSubtitleTrack { .. }
+            | PlayerCommand::SelectSecondarySubtitleTrack { .. } => {
                 if let Some((prop, val)) = validated_track_prop {
                     mpv.set_property(prop, &val, MAIN_WINDOW_LABEL)?;
                 }
@@ -917,6 +1049,29 @@ pub async fn player_command<R: Runtime>(
                 let clamped = clamp_subtitle_delay(delay_sec);
                 mpv.set_property("sub-delay", &json!(clamped), MAIN_WINDOW_LABEL)?;
             }
+            PlayerCommand::SetAudioDelay { delay_sec } => {
+                let clamped = clamp_audio_delay(delay_sec);
+                mpv.set_property("audio-delay", &json!(clamped), MAIN_WINDOW_LABEL)?;
+            }
+            PlayerCommand::SetAudioEnhancement {
+                night_mode,
+                dialogue_boost,
+            } => {
+                let af = build_audio_filter_graph(night_mode, dialogue_boost);
+                mpv.set_property("af", &json!(af), MAIN_WINDOW_LABEL)?;
+            }
+            PlayerCommand::SetVideoAdjustments { adjustments } => {
+                let clamped = adjustments.clamped();
+                mpv.set_property("brightness", &json!(clamped.brightness), MAIN_WINDOW_LABEL)?;
+                mpv.set_property("contrast", &json!(clamped.contrast), MAIN_WINDOW_LABEL)?;
+                mpv.set_property("saturation", &json!(clamped.saturation), MAIN_WINDOW_LABEL)?;
+                mpv.set_property("gamma", &json!(clamped.gamma), MAIN_WINDOW_LABEL)?;
+                mpv.set_property(
+                    "deinterlace",
+                    &json!(if clamped.deinterlace { "yes" } else { "no" }),
+                    MAIN_WINDOW_LABEL,
+                )?;
+            }
             PlayerCommand::ApplySubtitleStyle { style } => {
                 for (prop, val) in style.to_mpv_properties() {
                     mpv.set_property(prop, &json!(val), MAIN_WINDOW_LABEL)?;
@@ -932,6 +1087,12 @@ pub async fn player_command<R: Runtime>(
 
     if let Some(mode) = aspect_to_persist {
         state.set_aspect_mode(mode);
+    }
+    if let Some((night, boost)) = audio_enhancement_to_persist {
+        state.set_audio_enhancements(night, boost);
+    }
+    if let Some(adj) = video_adjustments_to_persist {
+        state.set_video_adjustments(adj);
     }
     if let Some(active) = headers_active_to_persist {
         state.set_custom_headers_active(active);
@@ -958,6 +1119,11 @@ pub async fn destroy_player_if_initialized<R: Runtime>(
     let state = app.state::<PlayerSessionState>();
     let _init_guard = state.init_lock.lock().await;
     state.cancel_emitter();
+    if let Some(saved) = state.take_saved_geometry_if_mini() {
+        restore_window_from_geometry(app, saved);
+    } else if let Some(win) = app.get_webview_window(MAIN_WINDOW_LABEL) {
+        let _ = win.set_always_on_top(false);
+    }
     if !state.is_initialized() {
         return Ok(());
     }
@@ -991,6 +1157,160 @@ pub async fn player_destroy<R: Runtime>(
     _state: State<'_, PlayerSessionState>,
 ) -> Result<(), PlayerErrorPayload> {
     destroy_player_if_initialized(&app).await
+}
+
+fn restore_window_from_geometry<R: Runtime>(app: &AppHandle<R>, saved: SavedWindowGeometry) {
+    let Some(win) = app.get_webview_window(MAIN_WINDOW_LABEL) else {
+        return;
+    };
+    let _ = win.set_always_on_top(false);
+    let _ = win.set_min_size(Some(Size::Logical(LogicalSize::new(1024.0, 640.0))));
+    let _ = win.set_size(Size::Physical(PhysicalSize::new(saved.width, saved.height)));
+    let _ = win.set_position(tauri::Position::Physical(PhysicalPosition::new(
+        saved.x, saved.y,
+    )));
+    if saved.maximized {
+        let _ = win.maximize();
+    }
+}
+
+#[tauri::command]
+pub async fn player_set_mini_mode<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, PlayerSessionState>,
+    enabled: bool,
+) -> Result<bool, String> {
+    let Some(win) = app.get_webview_window(MAIN_WINDOW_LABEL) else {
+        return Err("Main window unavailable".to_string());
+    };
+
+    if enabled {
+        let already = state.inner.lock().map(|g| g.mini_mode).unwrap_or(false);
+        if already {
+            return Ok(true);
+        }
+
+        if win.is_fullscreen().unwrap_or(false) {
+            win.set_fullscreen(false).map_err(|e| e.to_string())?;
+        }
+        let maximized = win.is_maximized().unwrap_or(false);
+        if maximized {
+            let _ = win.unmaximize();
+        }
+        let size = win
+            .outer_size()
+            .unwrap_or(PhysicalSize::new(1280, 800));
+        let pos = win
+            .outer_position()
+            .unwrap_or(PhysicalPosition::new(100, 100));
+
+        if let Ok(mut guard) = state.inner.lock() {
+            guard.mini_mode = true;
+            guard.saved_window_geometry = Some(SavedWindowGeometry {
+                width: size.width,
+                height: size.height,
+                x: pos.x,
+                y: pos.y,
+                maximized,
+            });
+        }
+
+        win.set_min_size(Some(Size::Logical(LogicalSize::new(360.0, 202.0))))
+            .map_err(|e| e.to_string())?;
+        win.set_size(Size::Logical(LogicalSize::new(480.0, 270.0)))
+            .map_err(|e| e.to_string())?;
+        win.set_always_on_top(true).map_err(|e| e.to_string())?;
+
+        if let Ok(Some(monitor)) = win.current_monitor() {
+            let area = monitor.work_area();
+            let scale = monitor.scale_factor();
+            let mini_w = (480.0 * scale).round() as i32;
+            let mini_h = (270.0 * scale).round() as i32;
+            let margin = (24.0 * scale).round() as i32;
+            let x = area.position.x + (area.size.width as i32 - mini_w - margin).max(0);
+            let y = area.position.y + (area.size.height as i32 - mini_h - margin).max(0);
+            let _ = win.set_position(tauri::Position::Physical(PhysicalPosition::new(x, y)));
+        }
+        Ok(true)
+    } else {
+        if let Some(saved) = state.take_saved_geometry_if_mini() {
+            restore_window_from_geometry(&app, saved);
+        } else {
+            let _ = win.set_always_on_top(false);
+            let _ = win.set_min_size(Some(Size::Logical(LogicalSize::new(1024.0, 640.0))));
+        }
+        Ok(false)
+    }
+}
+
+#[tauri::command]
+pub async fn player_set_always_on_top<R: Runtime>(
+    app: AppHandle<R>,
+    always_on_top: bool,
+) -> Result<bool, String> {
+    let Some(win) = app.get_webview_window(MAIN_WINDOW_LABEL) else {
+        return Err("Main window unavailable".to_string());
+    };
+    win.set_always_on_top(always_on_top)
+        .map_err(|e| e.to_string())?;
+    Ok(always_on_top)
+}
+
+#[tauri::command]
+pub async fn player_set_stats_enabled(
+    state: State<'_, PlayerSessionState>,
+    enabled: bool,
+) -> Result<bool, String> {
+    state.stats_enabled.store(enabled, Ordering::Relaxed);
+    Ok(enabled)
+}
+
+#[tauri::command]
+pub async fn player_take_screenshot<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, PlayerSessionState>,
+) -> Result<String, PlayerErrorPayload> {
+    if !state.is_initialized() {
+        return Err(PlayerErrorPayload {
+            code: "MPV_NOT_INITIALIZED".to_string(),
+            message: "Player is not initialized.".to_string(),
+            detail: "no active mpv instance".to_string(),
+            dll_search_paths: resolve_dll_search_paths(),
+        });
+    }
+
+    let dir: PathBuf = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(|home| PathBuf::from(home).join("Pictures").join("Nuvio"))
+        .or_else(|| {
+            app.path()
+                .app_data_dir()
+                .ok()
+                .map(|d| d.join("screenshots"))
+        })
+        .unwrap_or_else(|| PathBuf::from("screenshots"));
+
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let file_path = dir.join(format!("Nuvio_{ts}.png"));
+    let path_str = file_path.to_string_lossy().into_owned();
+    let app_clone = app.clone();
+    let path_for_mpv = path_str.clone();
+
+    run_mpv_blocking(move || {
+        let _ = std::fs::create_dir_all(&dir);
+        app_clone.mpv().command(
+            "screenshot-to-file",
+            &vec![json!(path_for_mpv), json!("subtitles")],
+            MAIN_WINDOW_LABEL,
+        )?;
+        Ok(())
+    })
+    .await?;
+
+    Ok(path_str)
 }
 
 #[cfg(test)]

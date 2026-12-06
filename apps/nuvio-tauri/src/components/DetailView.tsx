@@ -13,6 +13,7 @@ import type {
   NextEpisodeTargetInfo,
   P2pStartResponse,
   PlayerLaunchTarget,
+  PlayerSettings,
   StreamItem,
   StreamsChunkPayload,
   VideoItem,
@@ -141,6 +142,7 @@ interface DetailViewProps {
   libraryItems: LibraryItem[];
   continueWatching: WatchProgressEntry[];
   watchedKeys: string[];
+  settings?: PlayerSettings;
   p2pEnabled?: boolean;
   blurUnwatchedEpisodes?: boolean;
   onBack: () => void;
@@ -232,12 +234,83 @@ function classifyStream(stream: StreamItem): {
   return { kind: "other", badge: "Unavailable", playableUrl: null };
 }
 
+function resolutionRank(res: string | null | undefined): number {
+  switch ((res ?? "").trim().toLowerCase()) {
+    case "4k":
+    case "2160p":
+    case "uhd":
+      return 4;
+    case "1080p":
+    case "fhd":
+      return 3;
+    case "720p":
+    case "hd":
+      return 2;
+    case "480p":
+    case "sd":
+      return 1;
+    default:
+      return 0;
+  }
+}
+
+function formatStreamSize(bytes: number | null | undefined): string | null {
+  if (!bytes || !Number.isFinite(bytes) || bytes <= 0) return null;
+  const gib = bytes / (1024 * 1024 * 1024);
+  if (gib >= 1) return `${gib.toFixed(1)} GB`;
+  const mib = bytes / (1024 * 1024);
+  return `${Math.round(mib)} MB`;
+}
+
+function selectAutoPlayStream(
+  streams: StreamItem[],
+  settings: PlayerSettings | undefined,
+  allowP2p: boolean
+): StreamItem | null {
+  const maxCap = resolutionRank(settings?.auto_select_max_resolution) || 5;
+  const maxBytes =
+    settings?.auto_select_max_size_gb && settings.auto_select_max_size_gb > 0
+      ? settings.auto_select_max_size_gb * 1024 * 1024 * 1024
+      : null;
+
+  const scored = streams
+    .filter((s) => {
+      const c = classifyStream(s);
+      if (c.kind !== "http" && !(allowP2p && c.kind === "p2p")) return false;
+      if (resolutionRank(s.score?.resolution) > maxCap) return false;
+      const badges = s.score?.badges ?? [];
+      if (settings?.auto_select_exclude_dv && badges.includes("DV")) return false;
+      if (
+        settings?.auto_select_exclude_hdr &&
+        (badges.includes("HDR") || badges.includes("HDR10+"))
+      ) {
+        return false;
+      }
+      if (maxBytes !== null && s.score?.size_bytes && s.score.size_bytes > maxBytes) {
+        return false;
+      }
+      return true;
+    })
+    .map((s) => {
+      const cachedBonus =
+        (settings?.auto_select_prefer_cached ?? true) &&
+        (s.score?.is_direct || s.score?.is_cached)
+          ? 500
+          : 0;
+      return { stream: s, weight: (s.score?.score ?? 0) + cachedBonus };
+    });
+
+  scored.sort((a, b) => b.weight - a.weight);
+  return scored[0]?.stream ?? null;
+}
+
 export function DetailView({
   mediaType,
   contentId,
   libraryItems,
   continueWatching,
   watchedKeys,
+  settings,
   p2pEnabled = true,
   blurUnwatchedEpisodes = false,
   onBack,
@@ -579,6 +652,9 @@ export function DetailView({
 
   const topPlayableStream = useMemo(() => {
     const all = streamGroups.flatMap((g) => g.streams);
+    if (settings?.auto_select_enabled) {
+      return selectAutoPlayStream(all, settings, p2pEnabled !== false);
+    }
     const sorted = [...all].sort((a, b) => (b.score?.score ?? 0) - (a.score?.score ?? 0));
     return (
       sorted.find((s) => {
@@ -586,7 +662,62 @@ export function DetailView({
         return c.kind === "http" || (c.kind === "p2p" && p2pEnabled !== false);
       }) ?? null
     );
-  }, [p2pEnabled, streamGroups]);
+  }, [p2pEnabled, settings, streamGroups]);
+
+  const externalPlayerEnabled = Boolean(
+    settings &&
+      ((settings.external_player_preset && settings.external_player_preset !== "none") ||
+        settings.external_player_path)
+  );
+
+  const handleLaunchExternalPlayer = async (stream: StreamItem) => {
+    if (!meta) return;
+    const classified = classifyStream(stream);
+    setStreamNotice(null);
+    setStreamError(null);
+
+    try {
+      let launchUrl = classified.playableUrl;
+      if (!launchUrl && classified.kind === "p2p") {
+        if (p2pEnabled === false) {
+          setStreamNotice("P2P torrent streaming is disabled in Settings.");
+          return;
+        }
+        setP2pStartingTitle(stream.name ?? stream.title ?? meta.name);
+        const magnetUri =
+          stream.url && stream.url.toLowerCase().startsWith("magnet:")
+            ? stream.url
+            : null;
+        const p2p = await invoke<P2pStartResponse>("engine_start_p2p", {
+          infoHash: stream.infoHash,
+          fileIdx: stream.fileIdx,
+          magnetUri,
+          sources: stream.sources ?? [],
+          fileMustInclude:
+            stream.fileMustInclude ?? stream.behaviorHints?.filename ?? null,
+        });
+        setP2pStartingTitle(null);
+        launchUrl = p2p.stream_url;
+      }
+
+      if (!launchUrl) {
+        setStreamNotice("This source cannot be sent to an external player.");
+        return;
+      }
+
+      await invoke("open_in_external_player", {
+        url: launchUrl,
+        title: selectedEpisode
+          ? `${meta.name} - S${selectedEpisode.season ?? 0}E${selectedEpisode.episode ?? 0}`
+          : meta.name,
+      });
+    } catch (err) {
+      setP2pStartingTitle(null);
+      setStreamError(
+        typeof err === "string" ? err : "Failed to launch external player"
+      );
+    }
+  };
 
   const handleToggleLibrary = async () => {
     if (!meta) return;
@@ -879,6 +1010,11 @@ export function DetailView({
                 if (topPlayableStream) {
                   void handleSelectStream(topPlayableStream);
                 } else {
+                  if (settings?.auto_select_enabled && streamGroups.length > 0) {
+                    setStreamNotice(
+                      "No streams matched your Auto-Select rules. Pick a source manually below."
+                    );
+                  }
                   streamsSectionRef.current?.scrollIntoView({ behavior: "smooth" });
                 }
               }}
@@ -888,11 +1024,15 @@ export function DetailView({
               <span>
                 {activeProgress
                   ? selectedEpisode
-                    ? `Resume S${selectedEpisode.season ?? 0}E${selectedEpisode.episode ?? 0}`
-                    : "Resume"
+                    ? `Resume S${selectedEpisode.season ?? 0}E${selectedEpisode.episode ?? 0}${
+                        settings?.auto_select_enabled ? " (Auto)" : ""
+                      }`
+                    : `Resume${settings?.auto_select_enabled ? " (Auto)" : ""}`
                   : selectedEpisode
-                    ? `Play S${selectedEpisode.season ?? 0}E${selectedEpisode.episode ?? 0}`
-                    : "Play"}
+                    ? `Play S${selectedEpisode.season ?? 0}E${selectedEpisode.episode ?? 0}${
+                        settings?.auto_select_enabled ? " (Auto)" : ""
+                      }`
+                    : `Play${settings?.auto_select_enabled ? " (Auto)" : ""}`}
               </span>
             </button>
 
@@ -1136,53 +1276,78 @@ export function DetailView({
                   {group.streams.map((stream, idx) => {
                       const info = classifyStream(stream);
                       const badges = stream.score?.badges ?? [];
+                      const sizeLabel = formatStreamSize(stream.score?.size_bytes);
+                      const canExternal =
+                        externalPlayerEnabled &&
+                        (info.kind === "http" || (info.kind === "p2p" && p2pEnabled !== false));
                       return (
-                        <button
+                        <div
                           key={idx}
-                          type="button"
-                          data-focusable="true"
-                          disabled={p2pStartingTitle !== null}
-                          onClick={() => void handleSelectStream(stream)}
-                          className="flex w-full items-center justify-between gap-4 px-5 py-3.5 text-left transition hover:bg-white/[0.07] focus:bg-white/[0.1] focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-white/80 disabled:opacity-50"
+                          className="flex w-full items-center justify-between gap-3 px-5 py-3.5 transition hover:bg-white/[0.07]"
                         >
-                          <div className="min-w-0 flex-1">
-                            <p className="truncate text-sm font-medium text-white">
-                              {stream.name ?? stream.title ?? `Stream #${idx + 1}`}
-                            </p>
-                            {(stream.description ?? stream.title) && (
-                              <p className="mt-0.5 line-clamp-2 whitespace-pre-line text-xs text-white/55">
-                                {stream.description ?? stream.title}
-                              </p>
-                            )}
-                            {badges.length > 0 && (
-                              <div className="mt-2 flex flex-wrap gap-1.5">
-                                {badges.map((badge) => (
-                                  <span
-                                    key={badge}
-                                    className="rounded-full bg-white/[0.08] px-2 py-0.5 text-[10px] font-medium text-white/80"
-                                  >
-                                    {badge}
-                                  </span>
-                                ))}
-                              </div>
-                            )}
-                          </div>
-                          <span
-                            className={`shrink-0 rounded-full px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider ${
-                              info.kind === "http"
-                                ? "bg-emerald-500/20 text-emerald-300"
-                                : info.kind === "p2p"
-                                  ? p2pEnabled === false
-                                    ? "bg-amber-500/15 text-amber-300"
-                                    : "bg-[#0A84FF]/20 text-[#64B5FF]"
-                                  : "bg-white/10 text-white/60"
-                            }`}
+                          <button
+                            type="button"
+                            data-focusable="true"
+                            disabled={p2pStartingTitle !== null}
+                            onClick={() => void handleSelectStream(stream)}
+                            className="flex min-w-0 flex-1 items-center justify-between gap-4 text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-white/80 disabled:opacity-50"
                           >
-                            {info.kind === "p2p" && p2pEnabled === false
-                              ? "P2P · Disabled"
-                              : info.badge}
-                          </span>
-                        </button>
+                            <div className="min-w-0 flex-1">
+                              <p className="truncate text-sm font-medium text-white">
+                                {stream.name ?? stream.title ?? `Stream #${idx + 1}`}
+                              </p>
+                              {(stream.description ?? stream.title) && (
+                                <p className="mt-0.5 line-clamp-2 whitespace-pre-line text-xs text-white/55">
+                                  {stream.description ?? stream.title}
+                                </p>
+                              )}
+                              {(badges.length > 0 || sizeLabel) && (
+                                <div className="mt-2 flex flex-wrap gap-1.5">
+                                  {sizeLabel && (
+                                    <span className="rounded-full bg-white/[0.1] px-2 py-0.5 font-mono text-[10px] font-medium text-white/85">
+                                      {sizeLabel}
+                                    </span>
+                                  )}
+                                  {badges.map((badge) => (
+                                    <span
+                                      key={badge}
+                                      className="rounded-full bg-white/[0.08] px-2 py-0.5 text-[10px] font-medium text-white/80"
+                                    >
+                                      {badge}
+                                    </span>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+                            <span
+                              className={`shrink-0 rounded-full px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider ${
+                                info.kind === "http"
+                                  ? "bg-emerald-500/20 text-emerald-300"
+                                  : info.kind === "p2p"
+                                    ? p2pEnabled === false
+                                      ? "bg-amber-500/15 text-amber-300"
+                                      : "bg-[#0A84FF]/20 text-[#64B5FF]"
+                                    : "bg-white/10 text-white/60"
+                              }`}
+                            >
+                              {info.kind === "p2p" && p2pEnabled === false
+                                ? "P2P · Disabled"
+                                : info.badge}
+                            </span>
+                          </button>
+
+                          {canExternal && (
+                            <button
+                              type="button"
+                              disabled={p2pStartingTitle !== null}
+                              onClick={() => void handleLaunchExternalPlayer(stream)}
+                              title={`Open in ${settings?.external_player_preset ?? "External Player"}`}
+                              className="shrink-0 rounded-full bg-white/[0.08] px-3 py-1.5 text-[11px] font-medium text-white/85 transition hover:bg-white/[0.18] hover:text-white disabled:opacity-40"
+                            >
+                              External ↗
+                            </button>
+                          )}
+                        </div>
                       );
                     })}
                 </div>

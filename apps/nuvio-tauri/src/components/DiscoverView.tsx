@@ -5,6 +5,7 @@ import type {
   CatalogResponse,
   ManifestCatalog,
   MetaPreview,
+  PlayerSettings,
 } from "../types/stremio";
 import { useSpatialNav } from "../hooks/useSpatialNav";
 import { PosterCard } from "./PosterCard";
@@ -23,6 +24,9 @@ interface DiscoverCatalogOption {
 
 interface DiscoverViewProps {
   addons: AddonWithManifest[];
+  profileIndex: number;
+  settings: PlayerSettings;
+  onSettingsChanged: (next: PlayerSettings) => void;
   onOpenDetail: (mediaType: string, id: string) => void;
   onOpenAddons: () => void;
 }
@@ -53,6 +57,9 @@ function formatTypeLabel(raw: string): string {
 
 export function DiscoverView({
   addons,
+  profileIndex,
+  settings,
+  onSettingsChanged,
   onOpenDetail,
   onOpenAddons,
 }: DiscoverViewProps) {
@@ -100,9 +107,63 @@ export function DiscoverView({
     return list;
   }, [catalogOptions]);
 
-  const [selectedType, setSelectedType] = useState<string>("all");
-  const [selectedCatalogKey, setSelectedCatalogKey] = useState<string>("");
-  const [selectedGenre, setSelectedGenre] = useState<string | null>(null);
+  const storageKey = `nuvio_discover_filters_p${profileIndex}`;
+
+  const [selectedType, setSelectedType] = useState<string>(() => {
+    if (settings.discover_last_type) return settings.discover_last_type;
+    try {
+      const saved = window.localStorage.getItem(storageKey);
+      if (saved) return (JSON.parse(saved) as { type?: string }).type || "all";
+    } catch {
+      // Ignore storage failures
+    }
+    return "all";
+  });
+  const [selectedCatalogKey, setSelectedCatalogKey] = useState<string>(() => {
+    if (settings.discover_last_catalog_key) return settings.discover_last_catalog_key;
+    try {
+      const saved = window.localStorage.getItem(storageKey);
+      if (saved) return (JSON.parse(saved) as { catalogKey?: string }).catalogKey || "";
+    } catch {
+      // Ignore storage failures
+    }
+    return "";
+  });
+  const [selectedGenre, setSelectedGenre] = useState<string | null>(() => {
+    if (settings.discover_last_genre) return settings.discover_last_genre;
+    try {
+      const saved = window.localStorage.getItem(storageKey);
+      if (saved) return (JSON.parse(saved) as { genre?: string | null }).genre ?? null;
+    } catch {
+      // Ignore storage failures
+    }
+    return null;
+  });
+
+  useEffect(() => {
+    setSelectedType(settings.discover_last_type ?? "all");
+    setSelectedCatalogKey(settings.discover_last_catalog_key ?? "");
+    setSelectedGenre(settings.discover_last_genre ?? null);
+  }, [profileIndex, settings.discover_last_catalog_key, settings.discover_last_genre, settings.discover_last_type]);
+
+  const persistFilters = (nextType: string, nextCatalog: string, nextGenre: string | null) => {
+    try {
+      window.localStorage.setItem(
+        storageKey,
+        JSON.stringify({ type: nextType, catalogKey: nextCatalog, genre: nextGenre })
+      );
+    } catch {
+      // Ignore storage failures
+    }
+    const nextSettings: PlayerSettings = {
+      ...settings,
+      discover_last_type: nextType === "all" ? null : nextType,
+      discover_last_catalog_key: nextCatalog || null,
+      discover_last_genre: nextGenre,
+    };
+    onSettingsChanged(nextSettings);
+    void invoke<PlayerSettings>("settings_save", { settings: nextSettings }).catch(() => {});
+  };
 
   const filteredCatalogs = useMemo(() => {
     if (selectedType === "all") return catalogOptions;
@@ -230,7 +291,10 @@ export function DiscoverView({
           <div className="apple-glass flex flex-wrap items-center gap-1 rounded-full p-1">
             <button
               type="button"
-              onClick={() => setSelectedType("all")}
+              onClick={() => {
+                setSelectedType("all");
+                persistFilters("all", selectedCatalogKey, selectedGenre);
+              }}
               className={`rounded-full px-3.5 py-1 text-xs font-medium transition ${
                 selectedType === "all"
                   ? "bg-white text-[#08090C] font-semibold"
@@ -243,7 +307,10 @@ export function DiscoverView({
               <button
                 key={mt}
                 type="button"
-                onClick={() => setSelectedType(mt)}
+                onClick={() => {
+                  setSelectedType(mt);
+                  persistFilters(mt, selectedCatalogKey, selectedGenre);
+                }}
                 className={`rounded-full px-3.5 py-1 text-xs font-medium transition ${
                   selectedType === mt
                     ? "bg-white text-[#08090C] font-semibold"
@@ -288,6 +355,7 @@ export function DiscoverView({
                     onClick={() => {
                       setSelectedCatalogKey(cat.key);
                       setSelectedGenre(null);
+                      persistFilters(selectedType, cat.key, null);
                     }}
                     className={`rounded-full px-3.5 py-1.5 text-xs font-medium transition ${
                       active
@@ -310,7 +378,10 @@ export function DiscoverView({
                 {!activeCatalog.genreRequired && (
                   <button
                     type="button"
-                    onClick={() => setSelectedGenre(null)}
+                    onClick={() => {
+                      setSelectedGenre(null);
+                      persistFilters(selectedType, activeCatalog.key, null);
+                    }}
                     className={`rounded-full px-3 py-1 text-[11px] font-medium transition ${
                       effectiveGenre === null
                         ? "bg-[#0A84FF] text-white font-semibold"
@@ -326,7 +397,10 @@ export function DiscoverView({
                     <button
                       key={genre}
                       type="button"
-                      onClick={() => setSelectedGenre(genre)}
+                      onClick={() => {
+                        setSelectedGenre(genre);
+                        persistFilters(selectedType, activeCatalog.key, genre);
+                      }}
                       className={`rounded-full px-3 py-1 text-[11px] font-medium transition ${
                         selected
                           ? "bg-[#0A84FF] text-white font-semibold"

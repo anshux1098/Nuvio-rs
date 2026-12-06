@@ -13,8 +13,8 @@ use app_state::{
     deep_link_take_pending, diagnostics_open_logs_folder, diagnostics_summary, engine_cache_stats,
     engine_clear_cache, engine_session_stats, engine_start_p2p, engine_stop_session,
     image_bridge_url, introdb_segments, library_list, library_toggle, local_search_query,
-    meta_fetch, normalize_deep_link_addon_url, open_external_url, profile_create, profile_switch,
-    search_addons,
+    meta_fetch, normalize_deep_link_addon_url, open_external_url, open_in_external_player,
+    profile_create, profile_switch, search_addons,
     settings_get, settings_save, stream_link_cache_get, stream_link_cache_invalidate,
     stream_link_cache_set, streams_fetch, streams_fetch_progressive, subtitles_fetch,
     track_pref_get, track_pref_save, trakt_device_poll, trakt_device_start, trakt_disconnect,
@@ -24,7 +24,8 @@ use app_state::{
 use nuvio_core::addon::AddonClient;
 use player_adapter::{
     destroy_player_if_initialized, player_command, player_destroy, player_init,
-    player_set_media_metadata, player_snapshot, PlayerSessionState,
+    player_set_always_on_top, player_set_media_metadata, player_set_mini_mode,
+    player_set_stats_enabled, player_snapshot, player_take_screenshot, PlayerSessionState,
 };
 use smtc::SmtcController;
 use tauri::{Emitter, Manager};
@@ -160,6 +161,7 @@ pub fn run() {
             diagnostics_summary,
             diagnostics_open_logs_folder,
             open_external_url,
+            open_in_external_player,
             app_check_update,
             app_install_update,
             engine_start_p2p,
@@ -184,6 +186,10 @@ pub fn run() {
             player_command,
             player_snapshot,
             player_set_media_metadata,
+            player_set_mini_mode,
+            player_set_always_on_top,
+            player_set_stats_enabled,
+            player_take_screenshot,
             player_destroy,
         ])
         .build(tauri::generate_context!())

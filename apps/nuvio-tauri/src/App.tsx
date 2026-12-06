@@ -49,6 +49,17 @@ const DEFAULT_PLAYER_SETTINGS: PlayerSettings = {
   map_dv7_to_hevc: false,
   nvidia_rtx_super_resolution_enabled: false,
   nvidia_rtx_hdr_enabled: false,
+  auto_select_enabled: false,
+  auto_select_max_resolution: "any",
+  auto_select_prefer_cached: true,
+  auto_select_exclude_dv: false,
+  auto_select_exclude_hdr: false,
+  auto_select_max_size_gb: null,
+  external_player_preset: "none",
+  external_player_path: null,
+  discover_last_type: null,
+  discover_last_catalog_key: null,
+  discover_last_genre: null,
 };
 
 const AMBIENT_IDLE_TIMEOUT_MS = 4 * 60 * 1000;
@@ -650,6 +661,7 @@ export function App() {
             libraryItems={bootstrap.library_items}
             continueWatching={bootstrap.continue_watching}
             watchedKeys={bootstrap.watched_keys ?? []}
+            settings={bootstrap.settings}
             p2pEnabled={bootstrap.settings.p2p_enabled}
             blurUnwatchedEpisodes={bootstrap.settings.blur_unwatched_episodes}
             onBack={() => setDetailRoute(null)}
@@ -677,6 +689,11 @@ export function App() {
         ) : activeTab === "discover" ? (
           <DiscoverView
             addons={bootstrap.addons}
+            profileIndex={bootstrap.active_profile.profile_index}
+            settings={bootstrap.settings}
+            onSettingsChanged={(next) =>
+              setBootstrap((prev) => (prev ? { ...prev, settings: next } : prev))
+            }
             onOpenDetail={(mediaType, id) => setDetailRoute({ mediaType, id })}
             onOpenAddons={() => {
               setDetailRoute(null);
@@ -690,6 +707,7 @@ export function App() {
         ) : activeTab === "library" ? (
           <LibraryView
             items={bootstrap.library_items}
+            watchedKeys={bootstrap.watched_keys ?? []}
             onOpenDetail={(mediaType, id) => setDetailRoute({ mediaType, id })}
             onLibraryChanged={() => void refreshBootstrap()}
           />

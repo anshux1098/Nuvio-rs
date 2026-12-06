@@ -24,7 +24,7 @@ pub use aggregator::{
 pub use aniskip::{merge_skip_segments, AniSkipClient};
 pub use error::{CoreError, CoreResult};
 pub use introdb::{parse_introdb_segments_json, IntroDbClient, SkipSegment, SkipSegmentKind};
-pub use stream_scorer::{score_stream, StreamScore};
+pub use stream_scorer::{score_stream, select_best_stream_index, AutoSelectRules, StreamScore};
 pub use trakt::{
     ScrobbleDeduplicator, TraktClient, TraktDeviceCode, TraktHistoryPush, TraktIds, TraktMediaRef,
     TraktScrobbleAction, TraktScrobbleItem, TraktScrobbleOutcome, TraktScrobbleService,

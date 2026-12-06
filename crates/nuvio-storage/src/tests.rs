@@ -395,6 +395,11 @@ async fn typed_player_settings_track_pref_and_trakt_roundtrip_in_memory() {
         map_dv7_to_hevc: true,
         nvidia_rtx_super_resolution_enabled: true,
         nvidia_rtx_hdr_enabled: false,
+        auto_select_enabled: true,
+        auto_select_max_resolution: "1080p".into(),
+        external_player_preset: "vlc".into(),
+        discover_last_type: Some("series".into()),
+        ..PlayerSettings::default()
     };
     repo.save_typed_player_settings(1, &typed_settings)
         .await

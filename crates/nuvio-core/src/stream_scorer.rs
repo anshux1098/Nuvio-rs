@@ -13,6 +13,150 @@ pub struct StreamScore {
     pub is_direct: bool,
     pub is_cached: bool,
     pub is_p2p: bool,
+    #[serde(default)]
+    pub size_bytes: Option<u64>,
+}
+
+/// Configurable profile rules for automatic stream selection ("One-Click Play").
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AutoSelectRules {
+    pub max_resolution: String,
+    pub prefer_cached: bool,
+    pub allow_p2p: bool,
+    pub exclude_dv: bool,
+    pub exclude_hdr: bool,
+    pub max_size_gb: Option<f64>,
+}
+
+impl Default for AutoSelectRules {
+    fn default() -> Self {
+        Self {
+            max_resolution: "any".to_string(),
+            prefer_cached: true,
+            allow_p2p: true,
+            exclude_dv: false,
+            exclude_hdr: false,
+            max_size_gb: None,
+        }
+    }
+}
+
+fn resolution_rank(res: Option<&str>) -> u8 {
+    match res.map(str::to_ascii_lowercase).as_deref() {
+        Some("4k" | "2160p" | "uhd") => 4,
+        Some("1080p" | "fhd") => 3,
+        Some("720p" | "hd") => 2,
+        Some("480p" | "sd") => 1,
+        _ => 0,
+    }
+}
+
+fn max_resolution_cap(max_res: &str) -> u8 {
+    match max_res.trim().to_ascii_lowercase().as_str() {
+        "2160p" | "4k" | "uhd" => 4,
+        "1080p" | "fhd" => 3,
+        "720p" | "hd" => 2,
+        "480p" | "sd" => 1,
+        _ => 5,
+    }
+}
+
+/// Selects the best playable stream index matching `rules`, falling back cleanly if strict filters exclude all streams.
+pub fn select_best_stream_index(streams: &[StreamItem], rules: &AutoSelectRules) -> Option<usize> {
+    let cap = max_resolution_cap(&rules.max_resolution);
+    let max_bytes = rules
+        .max_size_gb
+        .filter(|g| g.is_finite() && *g > 0.0)
+        .map(|g| (g * 1024.0 * 1024.0 * 1024.0) as u64);
+
+    let mut ranked: Vec<(usize, i32)> = streams
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, s)| {
+            let sc = score_stream(s);
+            if !(sc.is_direct || (rules.allow_p2p && sc.is_p2p)) {
+                return None;
+            }
+            if resolution_rank(sc.resolution.as_deref()) > cap {
+                return None;
+            }
+            if rules.exclude_dv && sc.badges.iter().any(|b| b == "DV") {
+                return None;
+            }
+            if rules.exclude_hdr && sc.badges.iter().any(|b| b == "HDR" || b == "HDR10+") {
+                return None;
+            }
+            if let (Some(limit), Some(sz)) = (max_bytes, sc.size_bytes) {
+                if sz > limit {
+                    return None;
+                }
+            }
+            let mut effective = sc.score;
+            if rules.prefer_cached && (sc.is_direct || sc.is_cached) {
+                effective += 500;
+            }
+            Some((idx, effective))
+        })
+        .collect();
+
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    ranked.first().map(|(idx, _)| *idx)
+}
+
+fn parse_size_bytes_from_text(text: &str) -> Option<u64> {
+    let lower = text.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let start = i;
+            let mut has_dot = false;
+            while i < bytes.len() && (bytes[i].is_ascii_digit() || (!has_dot && bytes[i] == b'.')) {
+                if bytes[i] == b'.' {
+                    has_dot = true;
+                }
+                i += 1;
+            }
+            let num_str = &lower[start..i];
+            let mut j = i;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            let unit_rest = &lower[j..];
+            let unit_len = if unit_rest.starts_with("gib") || unit_rest.starts_with("mib") || unit_rest.starts_with("tib") {
+                3
+            } else if unit_rest.starts_with("gb") || unit_rest.starts_with("mb") || unit_rest.starts_with("tb") {
+                2
+            } else {
+                0
+            };
+            if unit_len > 0 {
+                let after_idx = j + unit_len;
+                let after_ok = after_idx == bytes.len()
+                    || (!bytes[after_idx].is_ascii_alphanumeric() && bytes[after_idx] != b'/');
+                if after_ok {
+                    if let Ok(val) = num_str.parse::<f64>() {
+                        if val.is_finite() && val > 0.0 {
+                            let mult = match &unit_rest[..unit_len] {
+                                "tb" | "tib" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
+                                "gb" | "gib" => 1024.0 * 1024.0 * 1024.0,
+                                "mb" | "mib" => 1024.0 * 1024.0,
+                                _ => 1.0,
+                            };
+                            let computed = val * mult;
+                            if computed > 1024.0 && computed < (u64::MAX as f64) {
+                                return Some(computed as u64);
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    None
 }
 
 /// Parses stream `name`/`title`/`description`/`filename` and computes badges + deterministic score.
@@ -145,6 +289,13 @@ pub fn score_stream(stream: &StreamItem) -> StreamScore {
         score -= 5;
     }
 
+    let size_bytes = stream
+        .behavior_hints
+        .as_ref()
+        .and_then(|h| h.video_size)
+        .filter(|&s| s > 0)
+        .or_else(|| parse_size_bytes_from_text(&combined));
+
     StreamScore {
         badges,
         score,
@@ -152,6 +303,7 @@ pub fn score_stream(stream: &StreamItem) -> StreamScore {
         is_direct,
         is_cached,
         is_p2p,
+        size_bytes,
     }
 }
 
@@ -245,5 +397,37 @@ mod tests {
         assert_eq!(scored.resolution.as_deref(), Some("480p"));
         assert!(scored.badges.contains(&"DTS-HD".to_string()));
         assert!(!scored.badges.contains(&"720p".to_string()));
+    }
+
+    #[test]
+    fn parses_file_size_and_applies_auto_select_rules() {
+        use super::{select_best_stream_index, AutoSelectRules};
+
+        let dv_4k = StreamItem {
+            name: Some("[RD+] 4K".into()),
+            title: Some("Film.2025.2160p.DV.HDR.WEB-DL\n💾 24.5 GB".into()),
+            url: Some("https://cdn.example.com/4k-dv.mkv".into()),
+            ..Default::default()
+        };
+        let sdr_1080 = StreamItem {
+            name: Some("[RD+] 1080p".into()),
+            title: Some("Film.2025.1080p.WEB-DL.H264\n💾 4.2 GB".into()),
+            url: Some("https://cdn.example.com/1080p.mkv".into()),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            score_stream(&dv_4k).size_bytes,
+            Some((24.5 * 1024.0 * 1024.0 * 1024.0) as u64)
+        );
+        let rules = AutoSelectRules {
+            max_resolution: "1080p".to_string(),
+            prefer_cached: true,
+            allow_p2p: false,
+            exclude_dv: true,
+            exclude_hdr: false,
+            max_size_gb: Some(10.0),
+        };
+        assert_eq!(select_best_stream_index(&[dv_4k, sdr_1080], &rules), Some(1));
     }
 }

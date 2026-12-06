@@ -2181,6 +2181,140 @@ pub async fn open_external_url(url: String) -> Result<(), String> {
     .map_err(|e| format!("Failed to spawn external browser opener: {e}"))?
 }
 
+fn find_exe_in_path(binary: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(binary);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn resolve_external_player_exe(
+    preset: &str,
+    custom_path: Option<&str>,
+) -> Result<PathBuf, String> {
+    if let Some(raw) = custom_path.map(str::trim).filter(|s| !s.is_empty()) {
+        let p = PathBuf::from(raw);
+        if p.is_file() {
+            return Ok(p);
+        }
+        return Err(format!("Configured external player path not found: {raw}"));
+    }
+
+    let local_app_data = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    let program_files = std::env::var_os("ProgramFiles").map(PathBuf::from);
+    let program_files_x86 = std::env::var_os("ProgramFiles(x86)").map(PathBuf::from);
+
+    let (candidates, path_bin): (Vec<PathBuf>, &str) = match preset.trim().to_ascii_lowercase().as_str() {
+        "vlc" => {
+            let mut c = Vec::new();
+            if let Some(ref pf) = program_files {
+                c.push(pf.join("VideoLAN").join("VLC").join("vlc.exe"));
+            }
+            if let Some(ref pf86) = program_files_x86 {
+                c.push(pf86.join("VideoLAN").join("VLC").join("vlc.exe"));
+            }
+            if let Some(ref lad) = local_app_data {
+                c.push(lad.join("Programs").join("VLC").join("vlc.exe"));
+            }
+            (c, if cfg!(windows) { "vlc.exe" } else { "vlc" })
+        }
+        "mpv" => {
+            let mut c = Vec::new();
+            if let Some(ref lad) = local_app_data {
+                c.push(lad.join("Programs").join("mpv").join("mpv.exe"));
+            }
+            if let Some(ref pf) = program_files {
+                c.push(pf.join("mpv").join("mpv.exe"));
+            }
+            c.push(PathBuf::from(r"C:\ProgramData\chocolatey\bin\mpv.exe"));
+            (c, if cfg!(windows) { "mpv.exe" } else { "mpv" })
+        }
+        "mpc_hc" | "mpc-hc" => {
+            let mut c = Vec::new();
+            if let Some(ref pf) = program_files {
+                c.push(pf.join("MPC-HC").join("mpc-hc64.exe"));
+                c.push(pf.join("K-Lite Codec Pack").join("MPC-HC64").join("mpc-hc64.exe"));
+            }
+            if let Some(ref pf86) = program_files_x86 {
+                c.push(pf86.join("MPC-HC").join("mpc-hc.exe"));
+            }
+            (c, if cfg!(windows) { "mpc-hc64.exe" } else { "mpc-hc" })
+        }
+        "none" | "" => {
+            return Err(
+                "No external player configured. Select VLC, mpv, MPC-HC, or a custom executable in Settings."
+                    .to_string(),
+            );
+        }
+        other => {
+            return Err(format!(
+                "Unsupported external player preset '{other}'. Set a custom executable path in Settings."
+            ));
+        }
+    };
+
+    for path in candidates {
+        if path.is_file() {
+            return Ok(path);
+        }
+    }
+    if let Some(found) = find_exe_in_path(path_bin) {
+        return Ok(found);
+    }
+
+    Err(format!(
+        "Could not locate {preset} automatically. Specify its executable path in Settings -> Playback."
+    ))
+}
+
+#[tauri::command]
+pub async fn open_in_external_player(
+    state: State<'_, AppState>,
+    url: String,
+    title: Option<String>,
+) -> Result<(), String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c == '"') {
+        return Err("Invalid playback URL".to_string());
+    }
+    let parsed = Url::parse(trimmed).map_err(|e| format!("Invalid playback URL: {e}"))?;
+    let scheme = parsed.scheme();
+    if (scheme != "http" && scheme != "https") || !parsed.has_host() {
+        return Err("Only http:// and https:// URLs can be handed off to an external player".to_string());
+    }
+
+    let profile_index = state.active_profile_index().await?;
+    let settings = SettingsRepository::new(state.db.clone())
+        .get_typed_player_settings(profile_index)
+        .await
+        .map_err(|e| e.to_string())?;
+    let exe = resolve_external_player_exe(
+        &settings.external_player_preset,
+        settings.external_player_path.as_deref(),
+    )?;
+
+    let target_url = parsed.to_string();
+    let preset_lower = settings.external_player_preset.trim().to_ascii_lowercase();
+    tokio::task::spawn_blocking(move || {
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.arg(&target_url);
+        if preset_lower == "mpv" {
+            if let Some(t) = title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                cmd.arg(format!("--force-media-title={t}"));
+            }
+        }
+        cmd.spawn()
+            .map_err(|e| format!("Failed to launch external player: {e}"))?;
+        Ok::<(), String>(())
+    })
+    .await
+    .map_err(|e| format!("Failed to spawn external player task: {e}"))?
+}
+
 #[tauri::command]
 pub async fn app_check_update<R: Runtime>(app: AppHandle<R>) -> Result<UpdateCheckResult, String> {
     let current_version = app.package_info().version.to_string();

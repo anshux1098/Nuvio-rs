@@ -41,6 +41,37 @@ export interface ChapterMarker {
   time_sec: number;
 }
 
+export interface VideoAdjustments {
+  brightness: number;
+  contrast: number;
+  saturation: number;
+  gamma: number;
+  deinterlace: boolean;
+}
+
+export const DEFAULT_VIDEO_ADJUSTMENTS: VideoAdjustments = {
+  brightness: 0,
+  contrast: 0,
+  saturation: 0,
+  gamma: 0,
+  deinterlace: false,
+};
+
+export interface PlaybackStats {
+  video_codec: string | null;
+  width: number;
+  height: number;
+  fps: number;
+  dropped_frames: number;
+  vo: string | null;
+  hwdec: string | null;
+  audio_codec: string | null;
+  audio_channels: string | null;
+  video_bitrate_kbps: number | null;
+  cache_total_mib: number;
+  cache_duration_sec: number;
+}
+
 export interface PlayerSnapshot {
   position_sec: number;
   duration_sec: number;
@@ -51,10 +82,16 @@ export interface PlayerSnapshot {
   speed: number;
   aspect_mode: AspectMode;
   subtitle_delay_sec: number;
+  audio_delay_sec?: number;
+  night_mode?: boolean;
+  dialogue_boost?: boolean;
+  video_adjustments?: VideoAdjustments;
+  stats?: PlaybackStats | null;
   audio_tracks: MediaTrack[];
   subtitle_tracks: MediaTrack[];
   active_audio_id: number | null;
   active_sub_id: number | null;
+  active_secondary_sub_id?: number | null;
   chapters?: ChapterMarker[];
   eof_reached: boolean;
   error: string | null;
@@ -83,6 +120,7 @@ export type PlayerCommand =
   | { type: "set_aspect_mode"; mode: AspectMode }
   | { type: "select_audio_track"; track_id: number | null }
   | { type: "select_subtitle_track"; track_id: number | null }
+  | { type: "select_secondary_subtitle_track"; track_id: number | null }
   | {
       type: "add_external_subtitle";
       url: string;
@@ -90,5 +128,8 @@ export type PlayerCommand =
       language: string | null;
     }
   | { type: "set_subtitle_delay"; delay_sec: number }
+  | { type: "set_audio_delay"; delay_sec: number }
+  | { type: "set_audio_enhancement"; night_mode: boolean; dialogue_boost: boolean }
+  | { type: "set_video_adjustments"; adjustments: VideoAdjustments }
   | { type: "apply_subtitle_style"; style: SubtitleStyle }
   | { type: "stop" };

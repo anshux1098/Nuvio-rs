@@ -257,6 +257,17 @@ pub struct PlayerSettings {
     pub map_dv7_to_hevc: bool,
     pub nvidia_rtx_super_resolution_enabled: bool,
     pub nvidia_rtx_hdr_enabled: bool,
+    pub auto_select_enabled: bool,
+    pub auto_select_max_resolution: String,
+    pub auto_select_prefer_cached: bool,
+    pub auto_select_exclude_dv: bool,
+    pub auto_select_exclude_hdr: bool,
+    pub auto_select_max_size_gb: Option<f64>,
+    pub external_player_preset: String,
+    pub external_player_path: Option<String>,
+    pub discover_last_type: Option<String>,
+    pub discover_last_catalog_key: Option<String>,
+    pub discover_last_genre: Option<String>,
 }
 
 impl Default for PlayerSettings {
@@ -278,6 +289,17 @@ impl Default for PlayerSettings {
             map_dv7_to_hevc: false,
             nvidia_rtx_super_resolution_enabled: false,
             nvidia_rtx_hdr_enabled: false,
+            auto_select_enabled: false,
+            auto_select_max_resolution: "any".to_string(),
+            auto_select_prefer_cached: true,
+            auto_select_exclude_dv: false,
+            auto_select_exclude_hdr: false,
+            auto_select_max_size_gb: None,
+            external_player_preset: "none".to_string(),
+            external_player_path: None,
+            discover_last_type: None,
+            discover_last_catalog_key: None,
+            discover_last_genre: None,
         }
     }
 }

@@ -66,22 +66,49 @@ function LibraryCard({ item, onOpenDetail, onRemove }: LibraryCardProps) {
   );
 }
 
+type LibraryFilterType = "all" | "movie" | "series" | "unwatched";
+type LibrarySortMode = "recent" | "title" | "rating";
+
 interface LibraryViewProps {
   items: LibraryItem[];
+  watchedKeys?: string[];
   onOpenDetail: (mediaType: string, id: string) => void;
   onLibraryChanged: () => void;
 }
 
-export function LibraryView({ items, onOpenDetail, onLibraryChanged }: LibraryViewProps) {
-  const [filterType, setFilterType] = useState<"all" | "movie" | "series">("all");
+export function LibraryView({
+  items,
+  watchedKeys = [],
+  onOpenDetail,
+  onLibraryChanged,
+}: LibraryViewProps) {
+  const [filterType, setFilterType] = useState<LibraryFilterType>("all");
+  const [sortBy, setSortBy] = useState<LibrarySortMode>("recent");
   const [error, setError] = useState<string | null>(null);
   const libraryContainerRef = useRef<HTMLDivElement | null>(null);
 
   useSpatialNav({ enabled: true, containerRef: libraryContainerRef });
 
-  const filtered = items.filter((item) =>
-    filterType === "all" ? true : item.content_type.toLowerCase() === filterType
-  );
+  const filtered = items
+    .filter((item) => {
+      if (filterType === "all") return true;
+      if (filterType === "unwatched") {
+        const prefix = `${item.content_id}_`;
+        return !watchedKeys.some((k) => k === item.content_id || k.startsWith(prefix));
+      }
+      return item.content_type.toLowerCase() === filterType;
+    })
+    .sort((a, b) => {
+      if (sortBy === "title") {
+        return a.name.localeCompare(b.name);
+      }
+      if (sortBy === "rating") {
+        const ra = Number.parseFloat(a.imdb_rating ?? "0") || 0;
+        const rb = Number.parseFloat(b.imdb_rating ?? "0") || 0;
+        return rb - ra || a.name.localeCompare(b.name);
+      }
+      return b.saved_at_epoch_ms - a.saved_at_epoch_ms;
+    });
 
   const handleRemove = async (item: LibraryItem) => {
     setError(null);
@@ -116,21 +143,46 @@ export function LibraryView({ items, onOpenDetail, onLibraryChanged }: LibraryVi
             Saved movies and series for the active profile.
           </p>
         </div>
-        <div className="flex gap-1 rounded-full border border-white/[0.1] bg-white/[0.05] p-1">
-          {(["all", "movie", "series"] as const).map((tab) => (
-            <button
-              key={tab}
-              type="button"
-              onClick={() => setFilterType(tab)}
-              className={`rounded-full px-3.5 py-1 text-xs font-medium capitalize transition ${
-                filterType === tab
-                  ? "bg-white text-[#08090C]"
-                  : "text-white/65 hover:text-white"
-              }`}
-            >
-              {tab}
-            </button>
-          ))}
+        <div className="flex flex-wrap items-center gap-3">
+          <div className="flex gap-1 rounded-full border border-white/[0.1] bg-white/[0.05] p-1">
+            {(["all", "movie", "series", "unwatched"] as const).map((tab) => (
+              <button
+                key={tab}
+                type="button"
+                onClick={() => setFilterType(tab)}
+                className={`rounded-full px-3.5 py-1 text-xs font-medium capitalize transition ${
+                  filterType === tab
+                    ? "bg-white text-[#08090C]"
+                    : "text-white/65 hover:text-white"
+                }`}
+              >
+                {tab}
+              </button>
+            ))}
+          </div>
+
+          <div className="flex gap-1 rounded-full border border-white/[0.1] bg-white/[0.05] p-1">
+            {(
+              [
+                { id: "recent", label: "Recent" },
+                { id: "title", label: "A–Z" },
+                { id: "rating", label: "Rating" },
+              ] as const
+            ).map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => setSortBy(opt.id)}
+                className={`rounded-full px-3 py-1 text-xs font-medium transition ${
+                  sortBy === opt.id
+                    ? "bg-[#0A84FF] text-white"
+                    : "text-white/65 hover:text-white"
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
         </div>
       </div>
 

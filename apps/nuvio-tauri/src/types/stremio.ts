@@ -136,6 +136,7 @@ export interface StreamScore {
   is_direct: boolean;
   is_cached: boolean;
   is_p2p: boolean;
+  size_bytes?: number | null;
 }
 
 export interface StreamItem {
@@ -369,6 +370,17 @@ export interface PlayerSettings {
   map_dv7_to_hevc: boolean;
   nvidia_rtx_super_resolution_enabled: boolean;
   nvidia_rtx_hdr_enabled: boolean;
+  auto_select_enabled: boolean;
+  auto_select_max_resolution: string;
+  auto_select_prefer_cached: boolean;
+  auto_select_exclude_dv: boolean;
+  auto_select_exclude_hdr: boolean;
+  auto_select_max_size_gb: number | null;
+  external_player_preset: string;
+  external_player_path: string | null;
+  discover_last_type: string | null;
+  discover_last_catalog_key: string | null;
+  discover_last_genre: string | null;
 }
 
 export interface ContentTrackPref {

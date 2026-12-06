@@ -8,7 +8,9 @@ import type {
   PlayerErrorPayload,
   PlayerInitStatus,
   PlayerSnapshot,
+  VideoAdjustments,
 } from "../types/player";
+import { DEFAULT_VIDEO_ADJUSTMENTS } from "../types/player";
 import type {
   AddonStreamGroup,
   AddonSubtitleGroup,
@@ -52,6 +54,7 @@ const ASPECT_OPTIONS: { mode: AspectMode; label: string; desc: string }[] = [
 type ActivePopover =
   | "audio"
   | "subtitles"
+  | "video"
   | "episodes"
   | "chapters"
   | "sources"
@@ -126,10 +129,16 @@ const INITIAL_SNAPSHOT: PlayerSnapshot = {
   speed: 1,
   aspect_mode: "fit",
   subtitle_delay_sec: 0,
+  audio_delay_sec: 0,
+  night_mode: false,
+  dialogue_boost: false,
+  video_adjustments: DEFAULT_VIDEO_ADJUSTMENTS,
+  stats: null,
   audio_tracks: [],
   subtitle_tracks: [],
   active_audio_id: null,
   active_sub_id: null,
+  active_secondary_sub_id: null,
   eof_reached: false,
   error: null,
 };
@@ -249,6 +258,9 @@ export function PlayerOverlay({
   const [streamUrl, setStreamUrl] = useState<string>(target.url || SAMPLE_HLS_URL);
   const [snapshot, setSnapshot] = useState<PlayerSnapshot>(INITIAL_SNAPSHOT);
   const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
+  const [miniMode, setMiniMode] = useState<boolean>(false);
+  const [alwaysOnTop, setAlwaysOnTop] = useState<boolean>(false);
+  const [statsEnabled, setStatsEnabled] = useState<boolean>(false);
   const [hudVisible, setHudVisible] = useState<boolean>(true);
   const [activePopover, setActivePopover] = useState<ActivePopover>(null);
   const [playerError, setPlayerError] = useState<PlayerErrorPayload | null>(null);
@@ -1362,6 +1374,104 @@ export function PlayerOverlay({
     [saveTrackPreference, selectedAddonSubUrl, sendCommand, showToast]
   );
 
+  const handleToggleMiniMode = useCallback(async () => {
+    try {
+      const next = await invoke<boolean>("player_set_mini_mode", {
+        enabled: !miniMode,
+      });
+      setMiniMode(next);
+      setAlwaysOnTop(next);
+      if (next) {
+        setIsFullscreen(false);
+        setActivePopover(null);
+      }
+      showToast(next ? "Mini-Player active (P to expand)" : "Restored full window");
+    } catch {
+      // Ignore outside Tauri runtime
+    }
+  }, [miniMode, showToast]);
+
+  const handleToggleAlwaysOnTop = useCallback(async () => {
+    try {
+      const next = await invoke<boolean>("player_set_always_on_top", {
+        alwaysOnTop: !alwaysOnTop,
+      });
+      setAlwaysOnTop(next);
+      showToast(next ? "Pinned Always on Top" : "Unpinned window");
+    } catch {
+      // Ignore outside Tauri runtime
+    }
+  }, [alwaysOnTop, showToast]);
+
+  const handleToggleStats = useCallback(async () => {
+    const next = !statsEnabled;
+    setStatsEnabled(next);
+    try {
+      await invoke("player_set_stats_enabled", { enabled: next });
+      const fresh = await invoke<PlayerSnapshot>("player_snapshot");
+      setSnapshot(fresh);
+    } catch {
+      // Ignore if player not initialized
+    }
+  }, [statsEnabled]);
+
+  const handleTakeScreenshot = useCallback(async () => {
+    try {
+      const savedPath = await invoke<string>("player_take_screenshot");
+      const filename = savedPath.split(/[/\\]/).pop() ?? savedPath;
+      showToast(`Screenshot saved: ${filename}`);
+    } catch (err) {
+      showToast(normalizeError(err).message);
+    }
+  }, [showToast]);
+
+  const handleAdjustAudioDelay = useCallback(
+    async (delta: number) => {
+      const cur = snapshotRef.current.audio_delay_sec ?? 0;
+      const nextDelay = Math.max(-60, Math.min(60, Math.round((cur + delta) * 10) / 10));
+      const next = await sendCommand({
+        type: "set_audio_delay",
+        delay_sec: nextDelay,
+      });
+      const applied = next?.audio_delay_sec ?? nextDelay;
+      showToast(`Audio delay: ${applied >= 0 ? "+" : ""}${applied.toFixed(1)}s`);
+    },
+    [sendCommand, showToast]
+  );
+
+  const handleToggleAudioEnhancement = useCallback(
+    async (which: "night" | "dialogue") => {
+      const curNight = Boolean(snapshotRef.current.night_mode);
+      const curDialogue = Boolean(snapshotRef.current.dialogue_boost);
+      const nextNight = which === "night" ? !curNight : curNight;
+      const nextDialogue = which === "dialogue" ? !curDialogue : curDialogue;
+      await sendCommand({
+        type: "set_audio_enhancement",
+        night_mode: nextNight,
+        dialogue_boost: nextDialogue,
+      });
+      showToast(
+        which === "night"
+          ? `Night Mode ${nextNight ? "enabled" : "off"}`
+          : `Dialogue Boost ${nextDialogue ? "enabled" : "off"}`
+      );
+    },
+    [sendCommand, showToast]
+  );
+
+  const handleUpdateVideoAdjustments = useCallback(
+    (patch: Partial<VideoAdjustments>) => {
+      const current = snapshotRef.current.video_adjustments ?? DEFAULT_VIDEO_ADJUSTMENTS;
+      const nextAdj: VideoAdjustments = {
+        ...current,
+        ...patch,
+      };
+      setSnapshot((prev) => ({ ...prev, video_adjustments: nextAdj }));
+      void sendCommand({ type: "set_video_adjustments", adjustments: nextAdj });
+    },
+    [sendCommand]
+  );
+
   const togglePopover = useCallback(
     (which: ActivePopover) => {
       resetIdleTimer();
@@ -1916,6 +2026,21 @@ export function PlayerOverlay({
         event.preventDefault();
         resetIdleTimer();
         void handleToggleFullscreen();
+      } else if (event.key === "p" || event.key === "P") {
+        event.preventDefault();
+        resetIdleTimer();
+        void handleToggleMiniMode();
+      } else if (event.key === "i" || event.key === "I") {
+        event.preventDefault();
+        resetIdleTimer();
+        void handleToggleStats();
+      } else if (event.key === "v" || event.key === "V") {
+        event.preventDefault();
+        togglePopover("video");
+      } else if (event.key === "F12") {
+        event.preventDefault();
+        resetIdleTimer();
+        void handleTakeScreenshot();
       } else if (event.key === "a" || event.key === "A") {
         event.preventDefault();
         togglePopover("audio");
@@ -1996,8 +2121,11 @@ export function PlayerOverlay({
     handleClose,
     handlePlayNextEpisode,
     handleSkipSegment,
+    handleTakeScreenshot,
     handleToggleFullscreen,
+    handleToggleMiniMode,
     handleTogglePause,
+    handleToggleStats,
     onReplaceTarget,
     resetIdleTimer,
     sendCommand,
@@ -2047,36 +2175,90 @@ export function PlayerOverlay({
     >
       {/* Top Vignette Bar */}
       <header
-        className={`z-20 flex flex-wrap items-center gap-4 bg-gradient-to-b from-black/80 via-black/40 to-transparent px-6 py-5 transition-opacity duration-300 ${
+        data-tauri-drag-region={miniMode ? true : undefined}
+        className={`z-20 flex flex-wrap items-center gap-3 bg-gradient-to-b from-black/80 via-black/40 to-transparent ${
+          miniMode ? "px-3 py-2.5" : "px-6 py-5"
+        } transition-opacity duration-300 ${
           hudVisible ? "opacity-100" : "pointer-events-none opacity-0"
         }`}
       >
         <button
           type="button"
           onClick={() => void handleClose()}
-          className="apple-glass flex items-center gap-1.5 rounded-full px-4 py-1.5 text-xs font-medium text-white transition hover:bg-white/20"
+          className="apple-glass flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-medium text-white transition hover:bg-white/20"
         >
           <span aria-hidden="true">←</span>
-          <span>Back</span>
+          {!miniMode && <span>Back</span>}
         </button>
 
-        <div className="min-w-0 flex-1">
-          <p className="truncate text-base font-semibold tracking-tight text-white drop-shadow">
+        <div className="min-w-0 flex-1" data-tauri-drag-region={miniMode ? true : undefined}>
+          <p className="truncate text-sm font-semibold tracking-tight text-white drop-shadow">
             {target.title}
           </p>
-          {target.subtitle && (
+          {target.subtitle && !miniMode && (
             <p className="truncate text-xs text-white/70">{target.subtitle}</p>
           )}
         </div>
 
-        {p2pStats && (
+        {p2pStats && !miniMode && (
           <div className="apple-glass rounded-full px-3.5 py-1.5 font-mono text-[11px] text-[#8CC8FF]">
             {p2pStats.peers} peers · {formatSpeed(p2pStats.download_speed_bps)} ·{" "}
             {Math.round(p2pStats.progress_percent)}%
           </div>
         )}
 
-        {target.showTestBar && (
+        <div className="flex items-center gap-1.5">
+          {!miniMode && (
+            <>
+              <button
+                type="button"
+                onClick={() => void handleTakeScreenshot()}
+                className="apple-glass rounded-full px-3 py-1.5 text-[11px] font-medium text-white/90 transition hover:bg-white/20"
+                title="Take Screenshot (F12)"
+              >
+                📷 Screenshot
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleToggleStats()}
+                className={`rounded-full px-3 py-1.5 text-[11px] font-medium transition ${
+                  statsEnabled
+                    ? "bg-white text-[#08090C]"
+                    : "apple-glass text-white/90 hover:bg-white/20"
+                }`}
+                title="Stats for Nerds (I)"
+              >
+                Stats
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleToggleAlwaysOnTop()}
+                className={`rounded-full px-3 py-1.5 text-[11px] font-medium transition ${
+                  alwaysOnTop
+                    ? "bg-[#0A84FF] text-white"
+                    : "apple-glass text-white/90 hover:bg-white/20"
+                }`}
+                title="Always on Top"
+              >
+                {alwaysOnTop ? "Pinned" : "Pin"}
+              </button>
+            </>
+          )}
+          <button
+            type="button"
+            onClick={() => void handleToggleMiniMode()}
+            className={`rounded-full px-3 py-1.5 text-[11px] font-medium transition ${
+              miniMode
+                ? "bg-white text-[#08090C]"
+                : "apple-glass text-white/90 hover:bg-white/20"
+            }`}
+            title={miniMode ? "Expand Window (P)" : "Mini-Player / PiP (P)"}
+          >
+            {miniMode ? "Expand" : "Mini"}
+          </button>
+        </div>
+
+        {target.showTestBar && !miniMode && (
           <div className="apple-glass flex flex-wrap items-center gap-2 rounded-full p-1.5 pl-4">
             <input
               type="text"
@@ -2190,6 +2372,67 @@ export function PlayerOverlay({
         </div>
       )}
 
+      {/* Stats for Nerds Overlay (I) */}
+      {statsEnabled && !miniMode && (
+        <div
+          onPointerDown={(e) => e.stopPropagation()}
+          onClick={(e) => e.stopPropagation()}
+          className="apple-glass fixed top-20 left-6 z-30 w-80 rounded-2xl p-3.5 font-mono text-[11px] text-white/90 shadow-2xl"
+        >
+          <div className="mb-2 flex items-center justify-between border-b border-white/10 pb-1.5 font-sans">
+            <span className="text-xs font-semibold text-white">Stats for Nerds (I)</span>
+            <button
+              type="button"
+              onClick={() => void handleToggleStats()}
+              className="text-xs text-white/55 hover:text-white"
+            >
+              ✕
+            </button>
+          </div>
+          {snapshot.stats ? (
+            <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1">
+              <dt className="text-white/50">Video</dt>
+              <dd className="truncate">
+                {snapshot.stats.video_codec ?? "—"} · {snapshot.stats.width}×{snapshot.stats.height}
+                {snapshot.stats.fps > 0 ? ` @ ${snapshot.stats.fps.toFixed(2)}fps` : ""}
+              </dd>
+              <dt className="text-white/50">Bitrate</dt>
+              <dd>
+                {snapshot.stats.video_bitrate_kbps
+                  ? `${Math.round(snapshot.stats.video_bitrate_kbps)} kbps`
+                  : "—"}
+              </dd>
+              <dt className="text-white/50">Decoder</dt>
+              <dd className="truncate">
+                {snapshot.stats.vo ?? "gpu"} · hwdec:{snapshot.stats.hwdec ?? "none"}
+              </dd>
+              <dt className="text-white/50">Dropped</dt>
+              <dd>{snapshot.stats.dropped_frames} frames</dd>
+              <dt className="text-white/50">Audio</dt>
+              <dd className="truncate">
+                {snapshot.stats.audio_codec ?? "—"}
+                {snapshot.stats.audio_channels ? ` (${snapshot.stats.audio_channels}ch)` : ""}
+              </dd>
+              <dt className="text-white/50">Cache</dt>
+              <dd>
+                {snapshot.stats.cache_duration_sec.toFixed(1)}s ·{" "}
+                {snapshot.stats.cache_total_mib.toFixed(1)} MiB
+              </dd>
+              {p2pStats && (
+                <>
+                  <dt className="text-[#8CC8FF]/80">P2P</dt>
+                  <dd className="text-[#8CC8FF]">
+                    {p2pStats.peers} peers · {formatSpeed(p2pStats.download_speed_bps)}
+                  </dd>
+                </>
+              )}
+            </dl>
+          ) : (
+            <p className="text-white/55">Sampling metrics...</p>
+          )}
+        </div>
+      )}
+
       {/* Compact Floating Toast */}
       {toastMessage && (
         <div className="apple-glass pointer-events-none fixed top-20 left-1/2 z-30 -translate-x-1/2 rounded-full px-4 py-1.5 text-xs font-medium text-white shadow-xl">
@@ -2279,7 +2522,7 @@ export function PlayerOverlay({
           {activePopover === "audio" && (
             <div className="apple-glass rounded-2xl p-3 shadow-2xl">
               <div className="mb-2 flex items-center justify-between px-2">
-                <span className="text-xs font-semibold text-white">Audio Tracks (A)</span>
+                <span className="text-xs font-semibold text-white">Audio (A)</span>
                 <button
                   type="button"
                   onClick={() => setActivePopover(null)}
@@ -2288,7 +2531,59 @@ export function PlayerOverlay({
                   ✕
                 </button>
               </div>
-              <div className="max-h-60 space-y-1 overflow-y-auto">
+
+              {/* Night Mode, Dialogue Boost & Audio Delay */}
+              <div className="mb-2.5 space-y-2 rounded-xl bg-white/[0.06] p-2.5 text-xs">
+                <div className="flex flex-wrap gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => void handleToggleAudioEnhancement("night")}
+                    className={`flex-1 rounded-lg px-2.5 py-1.5 text-[11px] font-medium transition ${
+                      snapshot.night_mode
+                        ? "bg-white text-[#08090C] font-semibold"
+                        : "bg-white/[0.08] text-white/80 hover:bg-white/[0.16]"
+                    }`}
+                  >
+                    {snapshot.night_mode ? "✓ Night Mode" : "Night Mode"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleToggleAudioEnhancement("dialogue")}
+                    className={`flex-1 rounded-lg px-2.5 py-1.5 text-[11px] font-medium transition ${
+                      snapshot.dialogue_boost
+                        ? "bg-white text-[#08090C] font-semibold"
+                        : "bg-white/[0.08] text-white/80 hover:bg-white/[0.16]"
+                    }`}
+                  >
+                    {snapshot.dialogue_boost ? "✓ Voice Boost" : "Voice Boost"}
+                  </button>
+                </div>
+                <div className="flex items-center justify-between pt-0.5">
+                  <span className="text-white/70">Audio Sync Delay</span>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => void handleAdjustAudioDelay(-0.1)}
+                      className="rounded-full bg-white/10 px-2 py-0.5 text-[11px] text-white hover:bg-white/20"
+                    >
+                      -0.1s
+                    </button>
+                    <span className="w-12 text-center font-mono text-[11px] text-white">
+                      {(snapshot.audio_delay_sec ?? 0) >= 0 ? "+" : ""}
+                      {(snapshot.audio_delay_sec ?? 0).toFixed(1)}s
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void handleAdjustAudioDelay(0.1)}
+                      className="rounded-full bg-white/10 px-2 py-0.5 text-[11px] text-white hover:bg-white/20"
+                    >
+                      +0.1s
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              <div className="max-h-52 space-y-1 overflow-y-auto">
                 <button
                   type="button"
                   onClick={() => {
@@ -2530,6 +2825,130 @@ export function PlayerOverlay({
                     })}
                   </>
                 )}
+
+                {snapshot.subtitle_tracks.length > 0 && (
+                  <>
+                    <p className="px-2 pt-2.5 pb-1 text-[10px] font-semibold uppercase tracking-wider text-[#8CC8FF]/80">
+                      Dual Subtitle (Top Secondary)
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void sendCommand({
+                          type: "select_secondary_subtitle_track",
+                          track_id: null,
+                        })
+                      }
+                      className={`flex w-full items-center justify-between rounded-xl px-3 py-1.5 text-left text-xs transition ${
+                        (snapshot.active_secondary_sub_id ?? null) === null
+                          ? "bg-white/20 text-white font-semibold"
+                          : "text-white/75 hover:bg-white/10"
+                      }`}
+                    >
+                      <span>Off (Single Subtitle Only)</span>
+                    </button>
+                    {snapshot.subtitle_tracks.map((t) => {
+                      const secSelected = snapshot.active_secondary_sub_id === t.id;
+                      return (
+                        <button
+                          key={`sec-${t.id}`}
+                          type="button"
+                          onClick={() =>
+                            void sendCommand({
+                              type: "select_secondary_subtitle_track",
+                              track_id: t.id,
+                            })
+                          }
+                          className={`flex w-full items-center justify-between rounded-xl px-3 py-1.5 text-left text-xs transition ${
+                            secSelected
+                              ? "bg-[#0A84FF] text-white font-semibold"
+                              : "text-white/75 hover:bg-white/10"
+                          }`}
+                        >
+                          <span className="truncate">
+                            {t.title ?? t.language ?? `Track #${t.id}`}
+                          </span>
+                          {t.language && (
+                            <span className="ml-2 shrink-0 text-[10px] uppercase opacity-70">
+                              {t.language}
+                            </span>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </>
+                )}
+              </div>
+            </div>
+          )}
+
+          {activePopover === "video" && (
+            <div className="apple-glass rounded-2xl p-3.5 shadow-2xl">
+              <div className="mb-2.5 flex items-center justify-between px-1">
+                <span className="text-xs font-semibold text-white">Picture Adjustments (V)</span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => handleUpdateVideoAdjustments(DEFAULT_VIDEO_ADJUSTMENTS)}
+                    className="rounded-full bg-white/10 px-2.5 py-0.5 text-[10px] text-white/80 hover:bg-white/20"
+                  >
+                    Reset
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setActivePopover(null)}
+                    className="text-xs text-white/50 hover:text-white"
+                  >
+                    ✕
+                  </button>
+                </div>
+              </div>
+              <div className="space-y-2.5 text-xs">
+                {(
+                  [
+                    { key: "brightness", label: "Brightness" },
+                    { key: "contrast", label: "Contrast" },
+                    { key: "saturation", label: "Saturation" },
+                    { key: "gamma", label: "Gamma" },
+                  ] as const
+                ).map((slider) => {
+                  const val =
+                    (snapshot.video_adjustments ?? DEFAULT_VIDEO_ADJUSTMENTS)[slider.key];
+                  return (
+                    <label key={slider.key} className="block space-y-1">
+                      <div className="flex justify-between text-[11px]">
+                        <span className="text-white/75">{slider.label}</span>
+                        <span className="font-mono text-white/60">
+                          {val > 0 ? `+${val}` : val}
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={-100}
+                        max={100}
+                        step={2}
+                        value={val}
+                        onChange={(e) =>
+                          handleUpdateVideoAdjustments({
+                            [slider.key]: Number(e.target.value),
+                          })
+                        }
+                        className="h-1 w-full cursor-pointer accent-[#0A84FF]"
+                      />
+                    </label>
+                  );
+                })}
+                <label className="flex cursor-pointer items-center justify-between pt-1 text-[11px] text-white/85">
+                  <span>Deinterlace</span>
+                  <input
+                    type="checkbox"
+                    checked={(snapshot.video_adjustments ?? DEFAULT_VIDEO_ADJUSTMENTS).deinterlace}
+                    onChange={(e) =>
+                      handleUpdateVideoAdjustments({ deinterlace: e.target.checked })
+                    }
+                    className="h-3.5 w-3.5 accent-[#0A84FF]"
+                  />
+                </label>
               </div>
             </div>
           )}
@@ -3045,25 +3464,30 @@ export function PlayerOverlay({
                 >
                   {snapshot.muted ? "Muted" : "Vol"}
                 </button>
-                <input
-                  type="range"
-                  min={0}
-                  max={200}
-                  step={5}
-                  value={snapshot.muted ? 0 : Math.round(snapshot.volume)}
-                  onChange={(e) =>
-                    void sendCommand({ type: "set_volume", volume: Number(e.target.value) })
-                  }
-                  aria-label="Volume"
-                  className="h-1 w-20 cursor-pointer accent-white"
-                />
-                <span className="w-8 text-right font-mono text-[10px] text-white/65">
-                  {snapshot.muted ? "0%" : `${Math.round(snapshot.volume)}%`}
-                </span>
+                {!miniMode && (
+                  <>
+                    <input
+                      type="range"
+                      min={0}
+                      max={200}
+                      step={5}
+                      value={snapshot.muted ? 0 : Math.round(snapshot.volume)}
+                      onChange={(e) =>
+                        void sendCommand({ type: "set_volume", volume: Number(e.target.value) })
+                      }
+                      aria-label="Volume"
+                      className="h-1 w-20 cursor-pointer accent-white"
+                    />
+                    <span className="w-8 text-right font-mono text-[10px] text-white/65">
+                      {snapshot.muted ? "0%" : `${Math.round(snapshot.volume)}%`}
+                    </span>
+                  </>
+                )}
               </div>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2">
+            {!miniMode && (
+              <div className="flex flex-wrap items-center gap-2">
               {episodesQueue.length > 0 && onReplaceTarget && (
                 <button
                   type="button"
@@ -3118,10 +3542,25 @@ export function PlayerOverlay({
                     ? "bg-white text-[#08090C]"
                     : "bg-white/[0.08] text-white/85 hover:bg-white/[0.16]"
                 }`}
-                title="Subtitles & Delay (S)"
+                title="Subtitles, Dual Sub & Delay (S)"
               >
                 Subtitles
               </button>
+
+              {!miniMode && (
+                <button
+                  type="button"
+                  onClick={() => togglePopover("video")}
+                  className={`rounded-full px-3.5 py-1.5 text-xs font-medium transition ${
+                    activePopover === "video"
+                      ? "bg-white text-[#08090C]"
+                      : "bg-white/[0.08] text-white/85 hover:bg-white/[0.16]"
+                  }`}
+                  title="Picture Adjustments (V)"
+                >
+                  Picture
+                </button>
+              )}
 
               {nextEpisode && onReplaceTarget && (
                 <button
@@ -3202,7 +3641,8 @@ export function PlayerOverlay({
               >
                 {isFullscreen ? "Exit Fullscreen" : "Fullscreen"}
               </button>
-            </div>
+              </div>
+            )}
           </div>
         </div>
       </footer>

@@ -812,6 +812,177 @@ export function SettingsView({
                   </div>
                 </div>
 
+                {/* Auto-Select / One-Click Play Rules */}
+                <div className="space-y-4 px-6 py-5">
+                  <div className="flex items-center justify-between gap-4">
+                    <div>
+                      <p className="text-xs font-medium text-white/90">
+                        One-Click Auto-Select Play
+                      </p>
+                      <p className="text-[11px] text-white/50">
+                        Automatically pick and start the best matching stream when clicking Play.
+                      </p>
+                    </div>
+                    <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-white/80">
+                      <input
+                        type="checkbox"
+                        checked={draft.auto_select_enabled}
+                        onChange={(e) => {
+                          setDraft((prev) => ({
+                            ...prev,
+                            auto_select_enabled: e.target.checked,
+                          }));
+                          setSaveMessage(null);
+                        }}
+                        className="h-4 w-4 accent-[#0A84FF]"
+                      />
+                      <span>{draft.auto_select_enabled ? "Enabled" : "Off"}</span>
+                    </label>
+                  </div>
+
+                  <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+                    <label className="space-y-1.5 text-xs">
+                      <span className="block font-medium text-white/75">
+                        Max Resolution Cap
+                      </span>
+                      <select
+                        value={draft.auto_select_max_resolution}
+                        onChange={(e) => {
+                          setDraft((prev) => ({
+                            ...prev,
+                            auto_select_max_resolution: e.target.value,
+                          }));
+                          setSaveMessage(null);
+                        }}
+                        className="w-full rounded-xl border border-white/[0.1] bg-[#08090C] px-3 py-2 text-xs text-white outline-none focus:border-[#0A84FF]"
+                      >
+                        <option value="any">Any Resolution (Prefer 4K)</option>
+                        <option value="2160p">Up to 4K (2160p)</option>
+                        <option value="1080p">Up to 1080p</option>
+                        <option value="720p">Up to 720p</option>
+                      </select>
+                    </label>
+
+                    <label className="space-y-1.5 text-xs">
+                      <span className="block font-medium text-white/75">
+                        Max File Size Limit (GB)
+                      </span>
+                      <input
+                        type="number"
+                        min={0.5}
+                        max={200}
+                        step={0.5}
+                        value={draft.auto_select_max_size_gb ?? ""}
+                        onChange={(e) => {
+                          const raw = e.target.value.trim();
+                          const parsed = raw ? Number(raw) : null;
+                          setDraft((prev) => ({
+                            ...prev,
+                            auto_select_max_size_gb:
+                              parsed && Number.isFinite(parsed) && parsed > 0 ? parsed : null,
+                          }));
+                          setSaveMessage(null);
+                        }}
+                        placeholder="Unlimited"
+                        className="w-full rounded-xl border border-white/[0.1] bg-[#08090C] px-3 py-2 text-xs text-white placeholder-white/35 outline-none focus:border-[#0A84FF]"
+                      />
+                    </label>
+                  </div>
+
+                  <div className="flex flex-wrap gap-4 text-xs text-white/80">
+                    <label className="inline-flex cursor-pointer items-center gap-2">
+                      <input
+                        type="checkbox"
+                        checked={draft.auto_select_prefer_cached}
+                        onChange={(e) => {
+                          setDraft((prev) => ({
+                            ...prev,
+                            auto_select_prefer_cached: e.target.checked,
+                          }));
+                          setSaveMessage(null);
+                        }}
+                        className="h-4 w-4 accent-[#0A84FF]"
+                      />
+                      <span>Prefer Cached / Direct streams</span>
+                    </label>
+                    <label className="inline-flex cursor-pointer items-center gap-2">
+                      <input
+                        type="checkbox"
+                        checked={draft.auto_select_exclude_dv}
+                        onChange={(e) => {
+                          setDraft((prev) => ({
+                            ...prev,
+                            auto_select_exclude_dv: e.target.checked,
+                          }));
+                          setSaveMessage(null);
+                        }}
+                        className="h-4 w-4 accent-[#0A84FF]"
+                      />
+                      <span>Exclude Dolby Vision (DV)</span>
+                    </label>
+                    <label className="inline-flex cursor-pointer items-center gap-2">
+                      <input
+                        type="checkbox"
+                        checked={draft.auto_select_exclude_hdr}
+                        onChange={(e) => {
+                          setDraft((prev) => ({
+                            ...prev,
+                            auto_select_exclude_hdr: e.target.checked,
+                          }));
+                          setSaveMessage(null);
+                        }}
+                        className="h-4 w-4 accent-[#0A84FF]"
+                      />
+                      <span>Exclude HDR</span>
+                    </label>
+                  </div>
+                </div>
+
+                {/* External Player Handoff */}
+                <div className="grid grid-cols-1 gap-4 px-6 py-5 md:grid-cols-2">
+                  <label className="space-y-1.5 text-xs">
+                    <span className="block font-medium text-white/75">
+                      External Player Handoff
+                    </span>
+                    <select
+                      value={draft.external_player_preset}
+                      onChange={(e) => {
+                        setDraft((prev) => ({
+                          ...prev,
+                          external_player_preset: e.target.value,
+                        }));
+                        setSaveMessage(null);
+                      }}
+                      className="w-full rounded-xl border border-white/[0.1] bg-[#08090C] px-3 py-2 text-xs text-white outline-none focus:border-[#0A84FF]"
+                    >
+                      <option value="none">Disabled (Built-in libmpv Only)</option>
+                      <option value="vlc">VLC Media Player</option>
+                      <option value="mpv">External mpv</option>
+                      <option value="mpc_hc">MPC-HC</option>
+                      <option value="custom">Custom Executable Path</option>
+                    </select>
+                  </label>
+
+                  <label className="space-y-1.5 text-xs">
+                    <span className="block font-medium text-white/75">
+                      Custom Executable Path (Optional Override)
+                    </span>
+                    <input
+                      type="text"
+                      value={draft.external_player_path ?? ""}
+                      onChange={(e) => {
+                        setDraft((prev) => ({
+                          ...prev,
+                          external_player_path: e.target.value.trim() || null,
+                        }));
+                        setSaveMessage(null);
+                      }}
+                      placeholder="C:\\Program Files\\VideoLAN\\VLC\\vlc.exe"
+                      className="w-full rounded-xl border border-white/[0.1] bg-[#08090C] px-3 py-2 font-mono text-xs text-white placeholder-white/35 outline-none focus:border-[#0A84FF]"
+                    />
+                  </label>
+                </div>
+
                 <div className="grid grid-cols-1 gap-4 px-6 py-5 md:grid-cols-2">
                   <label className="space-y-1.5 text-xs">
                     <div className="flex justify-between text-white/75">

@@ -15,9 +15,56 @@ pub const MAX_VOLUME: f64 = 200.0;
 pub const MIN_SPEED: f64 = 0.25;
 pub const MAX_SPEED: f64 = 4.0;
 
-/// Minimum and maximum supported subtitle delay in seconds (`-60s..=+60s`).
+/// Minimum and maximum supported subtitle/audio delay in seconds (`-60s..=+60s`).
 pub const MIN_SUBTITLE_DELAY_SEC: f64 = -60.0;
 pub const MAX_SUBTITLE_DELAY_SEC: f64 = 60.0;
+
+/// Minimum and maximum supported video picture adjustment slider value (`-100..=+100`).
+pub const MIN_VIDEO_ADJ: i32 = -100;
+pub const MAX_VIDEO_ADJ: i32 = 100;
+
+/// User-adjustable picture controls mapped directly to `libmpv` video properties.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VideoAdjustments {
+    pub brightness: i32,
+    pub contrast: i32,
+    pub saturation: i32,
+    pub gamma: i32,
+    pub deinterlace: bool,
+}
+
+impl VideoAdjustments {
+    pub fn clamped(self) -> Self {
+        Self {
+            brightness: self.brightness.clamp(MIN_VIDEO_ADJ, MAX_VIDEO_ADJ),
+            contrast: self.contrast.clamp(MIN_VIDEO_ADJ, MAX_VIDEO_ADJ),
+            saturation: self.saturation.clamp(MIN_VIDEO_ADJ, MAX_VIDEO_ADJ),
+            gamma: self.gamma.clamp(MIN_VIDEO_ADJ, MAX_VIDEO_ADJ),
+            deinterlace: self.deinterlace,
+        }
+    }
+}
+
+/// Builds a `libmpv` audio filter graph string for Night Mode and Dialogue Boost.
+pub fn build_audio_filter_graph(night_mode: bool, dialogue_boost: bool) -> String {
+    let mut filters = Vec::new();
+    if night_mode {
+        filters.push("dynaudnorm=f=150:g=15:p=0.9:m=10");
+    }
+    if dialogue_boost {
+        filters.push("equalizer=f=2200:t=q:w=1.2:g=5");
+    }
+    filters.join(",")
+}
+
+/// Clamps audio delay to `[-60.0, 60.0]` seconds, defaulting non-finite values to `0.0`.
+pub fn clamp_audio_delay(delay_sec: f64) -> f64 {
+    if !delay_sec.is_finite() {
+        return 0.0;
+    }
+    delay_sec.clamp(MIN_SUBTITLE_DELAY_SEC, MAX_SUBTITLE_DELAY_SEC)
+}
 
 /// Clamps volume to `[0.0, 200.0]`, defaulting non-finite values to `100.0`.
 pub fn clamp_volume(volume: f64) -> f64 {
@@ -75,6 +122,9 @@ pub enum PlayerCommand {
     SelectSubtitleTrack {
         track_id: Option<i64>,
     },
+    SelectSecondarySubtitleTrack {
+        track_id: Option<i64>,
+    },
     AddExternalSubtitle {
         url: String,
         title: Option<String>,
@@ -82,6 +132,16 @@ pub enum PlayerCommand {
     },
     SetSubtitleDelay {
         delay_sec: f64,
+    },
+    SetAudioDelay {
+        delay_sec: f64,
+    },
+    SetAudioEnhancement {
+        night_mode: bool,
+        dialogue_boost: bool,
+    },
+    SetVideoAdjustments {
+        adjustments: VideoAdjustments,
     },
     ApplySubtitleStyle {
         style: SubtitleStyle,
@@ -142,5 +202,35 @@ mod tests {
         let json = serde_json::to_string(&cmd).unwrap();
         let back: PlayerCommand = serde_json::from_str(&json).unwrap();
         assert_eq!(back, cmd);
+    }
+
+    #[test]
+    fn builds_audio_filter_graph_and_clamps_video_adjustments() {
+        use super::{build_audio_filter_graph, clamp_audio_delay, VideoAdjustments};
+
+        assert_eq!(build_audio_filter_graph(false, false), "");
+        assert_eq!(
+            build_audio_filter_graph(true, false),
+            "dynaudnorm=f=150:g=15:p=0.9:m=10"
+        );
+        assert_eq!(
+            build_audio_filter_graph(true, true),
+            "dynaudnorm=f=150:g=15:p=0.9:m=10,equalizer=f=2200:t=q:w=1.2:g=5"
+        );
+        assert_eq!(clamp_audio_delay(-99.0), -60.0);
+        assert_eq!(clamp_audio_delay(f64::NAN), 0.0);
+        let adj = VideoAdjustments {
+            brightness: -150,
+            contrast: 120,
+            saturation: 15,
+            gamma: -200,
+            deinterlace: true,
+        }
+        .clamped();
+        assert_eq!(adj.brightness, -100);
+        assert_eq!(adj.contrast, 100);
+        assert_eq!(adj.saturation, 15);
+        assert_eq!(adj.gamma, -100);
+        assert!(adj.deinterlace);
     }
 }
