@@ -1,103 +1,169 @@
-# nuvio-rs
+<div align="center">
+
+<a id="readme-top"></a>
+
+# Nuvio Desktop (`nuvio-rs`)
+
+**Fast, clean-room Rust + Tauri v2 Desktop Media Center**
+
+Embedded `libmpv` Video Player · Transparent Liquid Glass HUD · Stremio Addons · Offline Downloads · Watch Party · Built-in P2P
 
 <p align="center">
-  <strong>Fast, clean-room Rust + Tauri v2 Desktop Media Center</strong><br/>
-  Embedded <code>libmpv</code> video player · Transparent Liquid Glass HUD · Stremio Addons · Offline Downloads · Watch Party · Windows x64 &amp; ARM64
+  <a href="https://github.com/anshux1098/Nuvio-rs/releases/latest">
+    <img src="https://img.shields.io/github/v/release/anshux1098/Nuvio-rs?style=for-the-badge&logo=github&label=Release&color=0A84FF" alt="Latest Release" />
+  </a>
+  <a href="https://github.com/anshux1098/Nuvio-rs/actions/workflows/ci.yml">
+    <img src="https://img.shields.io/github/actions/workflow/status/anshux1098/Nuvio-rs/ci.yml?branch=main&style=for-the-badge&logo=githubactions&label=CI" alt="CI Status" />
+  </a>
+  <a href="https://github.com/anshux1098/Nuvio-rs/actions/workflows/release.yml">
+    <img src="https://img.shields.io/github/actions/workflow/status/anshux1098/Nuvio-rs/release.yml?style=for-the-badge&logo=windows&label=Windows%20Builds" alt="Release Builds" />
+  </a>
+  <img src="https://img.shields.io/badge/Platform-Windows%20x64%20%7C%20ARM64-0078D6?style=for-the-badge&logo=windows11&logoColor=white" alt="Windows x64 and ARM64" />
+  <img src="https://img.shields.io/badge/Rust%20%2B%20Tauri%20v2-DEA584?style=for-the-badge&logo=rust&logoColor=black" alt="Rust + Tauri v2" />
+  <a href="LICENSE">
+    <img src="https://img.shields.io/badge/License-MIT-22C55E?style=for-the-badge" alt="MIT License" />
+  </a>
 </p>
 
 <p align="center">
-  <a href="#-download--install">Download &amp; Install</a> ·
+  <a href="#-download--install"><strong>Download</strong></a> ·
   <a href="#-quick-start">Quick Start</a> ·
   <a href="#-features">Features</a> ·
   <a href="#-keyboard-shortcuts">Shortcuts</a> ·
-  <a href="#-trakt--profiles">Trakt &amp; Profiles</a> ·
-  <a href="#-build-from-source">Build from Source</a> ·
-  <a href="#-architecture">Architecture</a>
+  <a href="#-watch-party--offline-downloads">Watch Party &amp; Offline</a> ·
+  <a href="#-trakt-discord--profiles">Integrations</a> ·
+  <a href="#-architecture">Architecture</a> ·
+  <a href="#-faq--troubleshooting">FAQ</a> ·
+  <a href="#-build-from-source">Build from Source</a>
 </p>
+
+</div>
+
+---
+
+## Why Nuvio?
+
+`nuvio-rs` is a ground-up Rust desktop media center built for speed, low memory usage, and native Windows hardware integration — without Electron bloat.
+
+| | Capability | What You Get |
+| :---: | --- | --- |
+| 🎬 | **Embedded `libmpv` v3 Player** | Hardware-accelerated playback behind a frameless Liquid Glass HUD with Dual Subtitles, Picture Adjustments, Audio Night Mode / Voice Boost, Mini-Player PiP, Stats for Nerds, and Screenshots. |
+| 👥 | **Watch Party (`W`)** | Host a room directly on LAN via Nuvio's built-in WebSocket server or connect to any `ws://`/`wss://` relay for synced Play, Pause, Seek, Speed, and live room chat. |
+| 💾 | **Offline Downloads** | Save Direct/HTTP streams (with `HTTP 206` pause & resume) or P2P streams to local disk and watch offline anytime through the loopback range bridge. |
+| ⚡ | **Progressive Stremio Core + P2P** | Streams appear addon-by-addon with parsed file sizes, codec badges, Auto-Select rules, 4-hour link caching, and built-in `librqbit` sequential BitTorrent streaming. |
+| 🔗 | **Native Integrations** | Two-way **Trakt** OAuth sync (DPAPI-encrypted), **Discord Rich Presence** IPC, **Windows SMTC** media keys, **IntroDB + AniSkip** skip prompts, and **External Player** handoff (VLC / mpv / MPC-HC). |
+| 🖥️ | **Native Windows x64 & ARM64** | First-class builds for both `x86_64` and Snapdragon X / `aarch64` with zero `ring` / `aws-lc-sys` / `bindgen` toolchain friction and bundled `libmpv` DLLs. |
 
 ---
 
 ## 📦 Download & Install
 
-Grab the latest Windows release from [**GitHub Releases (`v3.0.0`)**](https://github.com/anshux1098/Nuvio-rs/releases/latest):
+Download the latest **`v3.0.0`** build directly from [**GitHub Releases**](https://github.com/anshux1098/Nuvio-rs/releases/tag/v3.0.0):
 
-| Architecture | Installer (Recommended) | Portable (No Install) | Checksums |
+| Architecture | NSIS Installer (Recommended) | Portable Archive (No Install) | Checksums |
 | --- | --- | --- | --- |
-| **Windows x64** (`x86_64`) | `Nuvio_3.0.0_x64-setup.exe` | `Nuvio_3.0.0_x64-portable.zip` | `SHA256SUMS.txt` |
-| **Windows ARM64** (Snapdragon X / `aarch64`) | `Nuvio_3.0.0_arm64-setup.exe` | `Nuvio_3.0.0_arm64-portable.zip` | `SHA256SUMS.txt` |
+| **Windows x64** (`x86_64`) | [**`Nuvio_3.0.0_x64-setup.exe`**](https://github.com/anshux1098/Nuvio-rs/releases/download/v3.0.0/Nuvio_3.0.0_x64-setup.exe) | [**`Nuvio_3.0.0_x64-portable.zip`**](https://github.com/anshux1098/Nuvio-rs/releases/download/v3.0.0/Nuvio_3.0.0_x64-portable.zip) | [`SHA256SUMS.txt`](https://github.com/anshux1098/Nuvio-rs/releases/download/v3.0.0/SHA256SUMS.txt) |
+| **Windows ARM64** (`aarch64` / Snapdragon X) | [**`Nuvio_3.0.0_arm64-setup.exe`**](https://github.com/anshux1098/Nuvio-rs/releases/download/v3.0.0/Nuvio_3.0.0_arm64-setup.exe) | [**`Nuvio_3.0.0_arm64-portable.zip`**](https://github.com/anshux1098/Nuvio-rs/releases/download/v3.0.0/Nuvio_3.0.0_arm64-portable.zip) | [`SHA256SUMS.txt`](https://github.com/anshux1098/Nuvio-rs/releases/download/v3.0.0/SHA256SUMS.txt) |
 
-### Choosing Installer vs. Portable
+> [!TIP]
+> **Installer vs. Portable**
+> - **NSIS Installer (`*-setup.exe`)**: Recommended for most users. Installs Nuvio Desktop, creates Start Menu shortcuts, and automatically registers the `stremio://` deep-link handler.
+> - **Portable ZIP (`*-portable.zip`)**: Extract anywhere and run `Nuvio.exe` immediately. Both `libmpv-2.dll` and `libmpv-wrapper.dll` are already bundled alongside the binary.
 
-- **NSIS Installer (`*-setup.exe`)**: Installs Nuvio Desktop, registers the `stremio://` deep-link handler automatically, and creates Start Menu shortcuts.
-- **Portable Archive (`*-portable.zip`)**: Extract anywhere and launch `Nuvio.exe` directly (`libmpv-2.dll` and `libmpv-wrapper.dll` are already bundled alongside `Nuvio.exe`).
-
-Verify your download hash against `SHA256SUMS.txt` in PowerShell:
-
-```powershell
-Get-FileHash .\Nuvio_3.0.0_x64-setup.exe -Algorithm SHA256
-```
-
-> **Note on Check for Updates**: You can check for newer releases in **Settings → Diagnostics → Check for Updates**, which detects your CPU architecture (`x64` vs. `ARM64`) and links directly to matching installers and portable `.zip` builds (or performs one-click in-app updates when signed `latest.json` artifacts are enabled).
+> [!NOTE]
+> **Verify Checksum (Optional)** — Confirm download integrity against `SHA256SUMS.txt` in PowerShell:
+> ```powershell
+> Get-FileHash .\Nuvio_3.0.0_x64-setup.exe -Algorithm SHA256
+> ```
+> You can also check for future updates anytime from **Settings → Diagnostics → Check for Updates** (automatically matches your CPU architecture).
 
 ---
 
 ## 🚀 Quick Start
 
-1. **Launch Nuvio**: On first startup, **Profile 1** automatically bootstraps **Cinemeta** so Home, Discover, Calendar, Search, and Metadata details work immediately.
-2. **Add Stream Addons**:
-   - Open the **Addons** tab (`7`) and paste any Stremio addon `manifest.json` `https://` URL, **or**
-   - Click any `stremio://` install link on the web (if installed via NSIS) — Nuvio focuses automatically and opens an installation confirmation banner.
-3. **Browse & Discover**:
-   - Use **Home** (`1`) for your Hero carousel, Continue Watching, and custom-ordered shelves.
-   - Use **Discover** (`2`) to browse addon catalogs filtered by media type, catalog, and genres/years with persistent filters and **Load More** pagination.
-   - Use **Calendar** (`3`) to track upcoming and recently aired episodes across series in your Library and Continue Watching.
-   - Press `Ctrl+K` anytime to open the **Command Palette** for instant local library/catalog search and quick navigation.
-4. **Watch, Save Offline, or Watch Together**:
-   - Open any title to view metadata, cast, episodes, trailers, **More Like This** recommendations, and auto-scored streams.
-   - Click any Direct/Cached HTTP or P2P stream to start native `libmpv` playback, click **Save ↓** to download for offline viewing in the **Downloads** (`6`) tab, or click **External ↗** to launch VLC / mpv / MPC-HC.
-   - Drop local `.mkv`/`.mp4`/`.webm`/`.avi` files directly into the window, or use **Library → Open File / WebDAV** for authenticated network shares.
+1. **Launch Nuvio**: On first startup, **Profile 1** automatically installs **Cinemeta**, so **Home**, **Discover**, **Calendar**, **Search**, and title details work out of the box.
+2. **Add Your Stream Addons**:
+   - Press `7` to open **Addons** and paste any Stremio addon `https://.../manifest.json` URL, **or**
+   - Click any `stremio://` install link in your browser (when installed via NSIS) — Nuvio focuses automatically and prompts you to confirm installation.
+3. **Explore & Organize**:
+   - **Home (`1`)**: Hero spotlight carousel, Continue Watching, and customizable catalog shelves.
+   - **Discover (`2`)**: Filter addon catalogs by media type, catalog, and genre/year with saved per-profile filter state.
+   - **Calendar (`3`)**: See episodes airing today, upcoming releases, and recently aired episodes across your Library & Continue Watching shows.
+   - **Command Palette (`Ctrl+K`)**: Instant offline FTS5 search across your library and catalogs plus quick navigation.
+4. **Play, Save Offline, or Watch Together**:
+   - Open any movie or episode to view trailers, cast, **More Like This** recommendations, and live-scored streams.
+   - Click a stream to play in embedded `libmpv`, click **`Save ↓`** to queue an offline download, or click **`External ↗`** to open in VLC / mpv / MPC-HC.
+   - Drag and drop local `.mkv` / `.mp4` / `.webm` / `.mov` / `.m4v` / `.ts` / `.avi` files anywhere onto the Nuvio window — or open HTTP/WebDAV URLs from **Library → Open File / WebDAV**.
 
 ---
 
 ## ✨ Features
 
-### Speed, Streaming & Offline Playback
-- **Progressive Stream Loading & Auto-Select Rules**: Streams appear addon-by-addon as they respond with parsed file sizes and codec/source badges. Configure automatic Hero Play selection rules (max resolution, max file size GB, prefer cached, exclude DV/HDR) in **Settings → Playback**.
-- **Built-in Offline Downloads Manager (`Downloads`)**: Save Direct/HTTP streams (with `HTTP 206` Range pause & resume and custom header support) or P2P torrent streams directly to local disk, track progress in real time, and play offline via the local HTTP range bridge.
-- **Local Files & HTTP/WebDAV Launcher**: Drag and drop local media files anywhere onto the Nuvio window (automatic `SxxExx` filename parsing) or open HTTP/WebDAV URLs with optional Basic Auth directly from **Library**.
-- **External Player Handoff**: Hand off streams directly to **VLC**, **mpv**, **MPC-HC**, or any custom executable path configured in Settings.
-- **Built-in P2P BitTorrent Engine (`librqbit`)**: Sequential piece streaming over a local HTTP `206 Partial Content` range bridge, persistent DHT, sparse NTFS allocation, and season-pack torrent handle reuse when switching episodes.
-- **Automatic Fallbacks & Pre-Fetching**: Falls back to the next playable stream if a link fails, pre-fetches next-episode streams at ~80% completion, and caches resolved direct links for 4 hours.
-- **SQLite FTS5 Search & Disk Image Cache**: Fast offline prefix search (`Ctrl+K`) and an LRU disk cache (`500 MiB` cap) for posters and backdrops.
+### ⚡ Streaming Core & Discovery
+- **Progressive Addon Fan-Out**: Streams stream in addon-by-addon as each responds instead of blocking on slow addons.
+- **Smart Scoring, File Size Parsing & Auto-Select Rules**: Filter streams by `All`, `Direct / Cached`, `P2P`, `4K`, `1080p`, and `HDR / DV`, with parsed GB/MB file sizes. Configure **Auto-Select** rules in **Settings → Playback** (max resolution, max size in GB, prefer cached, exclude Dolby Vision / HDR) so clicking the Hero Play button picks your ideal stream automatically.
+- **Built-in P2P BitTorrent Engine (`librqbit`)**: Sequential piece streaming over a local loopback HTTP `206 Partial Content` range bridge, persistent DHT routing table, sparse disk allocation, and live season-pack handle reuse when switching episodes.
+- **Automatic Fallbacks & Pre-Fetching**: Automatically fails over to the next playable stream on load error, pre-fetches next-episode streams at ~80% completion, and caches resolved direct links for 4 hours.
+- **Upcoming Calendar & More Like This**: Dedicated **Calendar** tab for show schedules plus **More Like This** recommendations (Trakt-powered with genre/franchise fallback) on every detail screen.
+- **SQLite FTS5 Search & Disk Image Cache**: Fast prefix search (`Ctrl+K`) and an LRU disk cache (`500 MiB` cap) for crisp, low-RAM artwork loading.
 
-### Embedded `libmpv` Player v3
-- **Transparent Liquid Glass HUD**: Frameless Windows 11 chrome while browsing and a hardware-accelerated `libmpv` surface behind transparent React controls during playback.
-- **Watch Party (`W`)**: Host a built-in WebSocket room directly on LAN or join an external `ws://`/`wss://` relay server with room codes, late-join catch-up, synchronized Play/Pause/Seek/Speed, and live room chat.
-- **Dual Subtitles & Audio Enhancements (`A` / `S`)**: Load secondary simultaneous subtitles (`secondary-sid`), toggle Night Mode (`dynaudnorm`), Voice/Dialogue Boost (`equalizer`), and fine-tune both Audio Delay and Subtitle Delay (`G`/`H`).
-- **Picture Adjustments & Frame Screenshots (`V` / `F12`)**: Tune Brightness, Contrast, Saturation, Gamma, Hue, and Deinterlacing live, or save subtitle-composited `.png` screenshots to `Pictures\Nuvio`.
-- **Mini-Player PiP & Always-on-Top (`P`)**: Pop into a compact `480×270` floating picture-in-picture window anchored to the bottom-right corner with restored full-window geometry on exit.
-- **Stats for Nerds (`I`)**: Real-time codec, resolution, estimated FPS, dropped frames, `vo`/`hwdec`, demuxer cache size, bitrate, and Windows working-set RAM telemetry overlay.
-- **In-Player Episodes Drawer (`E`), Chapters (`C`) & Source Switcher (`Q`)**: Switch seasons/episodes, jump chapters, or swap streams at your current timestamp without leaving playback.
-- **Per-Show Track Memory, Skip Prompts (`Enter`) & Smart Next Episode (`N`)**: Remembers preferred audio/subtitle tracks per title, detects Intro/Recap/Outro/Post-Credits via IntroDB + keyless AniSkip, and offers configurable sleep timers + cross-season auto-play next.
-- **Multi-GPU & Windows Hardware Integration**: Supports `low_memory` / `balanced` / `high_quality` profiles, Dolby Vision Profile 7 tone-mapping, NVIDIA RTX Super Resolution / RTX HDR, Windows **SMTC** media keys, and **Discord Rich Presence** IPC.
+### 🎬 Embedded `libmpv` v3 Player
+- **Transparent Liquid Glass HUD**: Hardware-accelerated `libmpv` renders directly behind transparent React controls with auto-hiding chrome.
+- **Dual Subtitles & Audio Enhancements (`A` / `S`)**:
+  - Enable a simultaneous **Secondary Subtitle** track (`secondary-sid`) alongside your primary internal or Stremio addon subtitle.
+  - Toggle **Night Mode** (`dynaudnorm` dynamic range compression) and **Dialogue Boost** (`equalizer`), plus fine-tune **Audio Delay** and **Subtitle Delay (`G` / `H`)**.
+- **Picture Adjustments & Screenshots (`V` / `F12`)**: Adjust Brightness, Contrast, Saturation, Gamma, Hue, and Deinterlacing live, or save subtitle-composited `.png` frames to `Pictures\Nuvio`.
+- **Mini-Player (PiP) & Always-on-Top (`P`)**: Pop into a compact `480×270` floating corner window and restore your previous full window geometry cleanly on exit.
+- **Stats for Nerds (`I`)**: Live telemetry overlay displaying video/audio codecs, resolution, estimated FPS, dropped frames, `vo` / `hwdec`, demuxer cache size, bitrate, and Windows working-set RAM.
+- **In-Player Drawers (`E`, `C`, `Q`)**: Switch episodes/seasons (`E`), jump chapters (`C`), or swap stream sources (`Q`) at your current timestamp without leaving playback.
+- **Hold-to-2x Speed, Skip Prompts & Sleep Timer**: Hold `Space` or mouse/touch (`>= 220ms`) for temporary `2x` speed; skip Intro / Recap / Outro / Post-Credits via **IntroDB + keyless AniSkip** (`Enter`); set Sleep Timers (`15m`, `30m`, `60m`, `End of Episode`); and enjoy cross-season Next Episode auto-play.
+- **Multi-GPU & HDR / RTX Support**:
+  - Configurable GPU profiles (`low_memory`, `balanced`, `high_quality`) and `auto_safe` / `software` hardware decoding with automatic fallback.
+  - **Dolby Vision Profile 7 Tone-Mapping** (`vo=gpu-next`, `target-colorspace-hint`, `hdr-compute-peak`).
+  - **NVIDIA RTX Video Super Resolution** & **RTX Video HDR** (`d3d11vpp` upscaling & `nvidia-true-hdr` on supported RTX GPUs).
 
-### Discovery, Calendar & Library Organization
-- **Upcoming Episodes Calendar (`Calendar`)**: Tracks recently aired and upcoming episodes across series in your Library and Continue Watching.
-- **More Like This Recommendations**: Displays Trakt-powered or genre/franchise-matched recommendations on title detail pages.
-- **Persistent Discover Filters & Library Filters**: Remembers Discover type/catalog/genre per profile and filters Library by `All`, `Movies`, `Series`, or `Unwatched` sorted by Recent, Title, or IMDb rating.
-- **Stremio Meta Trailers, Spoiler Blur & Ambient Mode**: In-app YouTube/direct trailer modal, optional unwatched episode spoiler blur, and configurable ambient backdrop screensaver.
+<details>
+<summary><strong>Local Media, External Players & UX Polish (Click to expand)</strong></summary>
+
+- **Drag-and-Drop Local Playback**: Drop `.mkv`, `.mp4`, `.webm`, `.mov`, `.m4v`, `.ts`, or `.avi` files anywhere onto Nuvio; filenames are automatically parsed for title and `SxxExx` episode info.
+- **HTTP / WebDAV Launcher**: Open direct network URLs or authenticated WebDAV streams (Basic Auth) from **Library → Open File / WebDAV**.
+- **External Player Handoff**: Configure **VLC**, **mpv**, **MPC-HC**, or a custom executable path in **Settings → Playback**, then click **`External ↗`** on any stream card.
+- **Unwatched Episode Spoiler Blur**: Optional toggle in Settings to blur episode thumbnails and hide synopses until watched.
+- **Ambient Idle Screensaver**: Fades into a clean backdrop slideshow when idle on browse screens (configurable in Settings).
+- **Windows SMTC Integration**: Hardware media keys and the Windows flyout control Play, Pause, Stop, Next, and Seek natively.
+
+</details>
+
+---
+
+## 👥 Watch Party & Offline Downloads
+
+### Watch Party (`W` inside Player)
+Watch movies and shows in sync with friends — no third-party account required:
+1. Open any video in Nuvio and press **`W`** (or click **Party** in the bottom bar).
+2. **Host a Room**: Enter a nickname (and optional custom room code) and click **Host Room**. Nuvio starts a lightweight built-in WebSocket room server and displays your shareable `ws://<lan-ip>:<port>/ws` address and room code (**Copy** with one click).
+3. **Join a Room**: Friends paste the host's `ws://` address (or any self-hosted `wss://` relay URL) + room code and click **Join Room**.
+4. **Stay in Sync**: Play, Pause, Seek (`←`/`→`, scrubber, chapters), and Speed changes broadcast automatically (with late-join catch-up and live room chat).
+
+> [!TIP]
+> Save your preferred default nickname and relay server URL in **Settings → Integrations → Watch Party Defaults** so they pre-fill automatically.
+
+### Offline Downloads (`6` / Downloads Tab)
+- Click **`Save ↓`** on any Direct/HTTP or enabled P2P stream card on a title's Detail page.
+- Track real-time transfer progress, **Pause**, **Resume** (with verified HTTP `206` byte-range resumption and P2P offset resumption), **Remove**, or **Open Folder ↗** from the **Downloads (`6`)** tab.
+- Click **Play Offline** on any completed download to stream locally via Nuvio's loopback range bridge — even with no internet connection.
 
 ---
 
 ## ⌨️ Keyboard Shortcuts
 
-### Browsing & Global
+### Global & Navigation
 | Shortcut | Action |
 | --- | --- |
-| `Ctrl+K` / `Cmd+K` | Open **Command Palette** (instant search + quick navigation) |
+| `Ctrl+K` / `Cmd+K` | Open **Command Palette** (instant search & quick actions) |
 | `/` | Jump to **Search** tab |
-| `1` – `8` | Switch tabs (`1` Home · `2` Discover · `3` Calendar · `4` Search · `5` Library · `6` Downloads · `7` Addons · `8` Settings) |
-| `Esc` | Close modals / Return from Detail view |
+| `1` – `8` | Switch tabs: `1` Home · `2` Discover · `3` Calendar · `4` Search · `5` Library · `6` Downloads · `7` Addons · `8` Settings |
+| `Esc` | Close active modal / Return from Detail view |
 
 ### Inside Video Player
 | Shortcut | Action |
@@ -108,41 +174,108 @@ Get-FileHash .\Nuvio_3.0.0_x64-setup.exe -Algorithm SHA256
 | `M` | Toggle Mute |
 | `F` | Toggle Fullscreen |
 | `P` | Toggle **Mini-Player (PiP)** |
-| `I` | Toggle **Stats for Nerds** |
+| `I` | Toggle **Stats for Nerds** telemetry |
 | `V` | Open **Picture Adjustments** popover |
 | `W` | Open **Watch Party** popover & chat |
 | `A` | Audio Tracks, Night Mode, Dialogue Boost & Audio Delay |
-| `S` | Primary & Dual Subtitles & Subtitle Delay |
+| `S` | Primary & Dual Subtitles + Subtitle Delay |
 | `E` | Episodes Drawer |
 | `C` | Chapters Drawer |
 | `Q` | In-Player Source Switcher |
 | `G` / `H` | Adjust Subtitle Delay (`-0.1s` / `+0.1s`) |
-| `F12` | Save Screenshot (`.png` to `Pictures\Nuvio`) |
+| `F12` | Save `.png` Screenshot to `Pictures\Nuvio` |
 | `Enter` | Skip active Intro / Recap / Outro / Post-Credits prompt |
 | `N` / `Shift+N` | Play Next Episode (when prompt active / anytime) |
 | `Esc` | Close active popover or exit player |
 
 ---
 
-## 🔄 Trakt & Profiles
+## 🔄 Trakt, Discord & Profiles
 
 ### Two-Way Trakt Sync
-Connect your Trakt account via **Device Code OAuth** in **Settings → Integrations**:
-- Set your Trakt Client ID & Client Secret in Settings (or via `NUVIO_TRAKT_CLIENT_ID` / `NUVIO_TRAKT_CLIENT_SECRET` environment variables). Tokens are encrypted at rest with **Windows DPAPI**.
-- **Playback Scrobbling**: Automatically sends `start`, `pause`, and `stop` scrobbles with duplicate suppression.
-- **Two-Way Sync (`Sync Two-Way Now`)**: Pulls remote Trakt watched movies/shows and watchlist into local SQLite, pushes local completed items and IMDb library saves back to Trakt, and auto-pushes incremental watched/library marks in the background.
+Connect in **Settings → Integrations** via **Device Code OAuth**:
+- Enter your Trakt Client ID & Secret in Settings (or set `NUVIO_TRAKT_CLIENT_ID` / `NUVIO_TRAKT_CLIENT_SECRET`). Tokens are encrypted at rest with **Windows DPAPI**.
+- **Automatic Scrobbling**: Sends `start`, `pause`, and `stop` scrobbles with duplicate suppression.
+- **Two-Way Sync (`Sync Two-Way Now`)**: Pulls remote watched history & watchlist into local SQLite and pushes local completions & IMDb library saves back to Trakt.
+
+### Discord Rich Presence
+- Toggle **Discord Rich Presence** in **Settings → Integrations** to broadcast your current movie/episode and remaining playback time over Discord's local IPC named pipe (pure Rust, zero external daemons). Optionally override the Discord Application ID.
 
 ### Multi-Profile Storage & Backups
-- Create up to **6 isolated profiles** with independent watch progress, libraries, subtitle styling, per-show track memory, offline downloads, and Trakt sessions (plus optional shared addons from Profile 1).
-- Export and import **non-secret JSON backups** from **Settings → Profiles** (Trakt credentials and OAuth tokens are never included in exports).
+- Create up to **6 isolated profiles**, each with independent watch progress, library, offline downloads, subtitle styling, per-show track memory, and Trakt tokens (with optional shared addons from Profile 1).
+- Export and import **non-secret JSON backups** from **Settings → Profiles** (OAuth secrets are never written to backup files).
 
-### Logs & Troubleshooting
-- Logs rotate daily in `<app_data_dir>/logs` (retaining 5 files) with automatic panic capture.
-- Open **Settings → Diagnostics** to copy a system summary, open the logs folder, clear the P2P torrent cache, or launch the built-in HLS test player.
+---
+
+## 🏗️ Architecture
+
+`nuvio-rs` enforces strict separation between UI-agnostic Rust crates and the thin Tauri v2 desktop shell:
+
+```mermaid
+flowchart LR
+    UI["React 19 + TypeScript + Tailwind\n(Browse Shell + Transparent PlayerOverlay)"]
+    IPC["apps/nuvio-tauri/src-tauri\nThin Tauri v2 IPC + SMTC + Discord RPC"]
+
+    CORE["crates/nuvio-core\nStremio Addons · Scorer · Trakt · IntroDB/AniSkip · Discord Frames"]
+    STORAGE["crates/nuvio-storage\nSQLite WAL · FTS5 · Downloads · DPAPI Secrets · Profiles"]
+    ENGINE["crates/nuvio-engine\nlibrqbit P2P · HTTP 206 Bridge · DownloadEngine · Watch Party WS"]
+    PLAYER["crates/nuvio-player\nlibmpv Config · Tracks/Chapters · Audio/Video Filters · Telemetry"]
+
+    UI <-->|"Tauri invoke / events"| IPC
+    IPC --> CORE
+    IPC --> STORAGE
+    IPC --> ENGINE
+    IPC --> PLAYER
+```
+
+| Crate / App | Responsibility |
+| --- | --- |
+| [`crates/nuvio-core`](crates/nuvio-core) | Stremio addon HTTP client (`manifest`, `catalog`, `meta`, `stream`, `subtitles`), `AddonAggregator` progressive fan-out, stream & size scoring, IntroDB & keyless AniSkip (`arm.haglund.dev`), Discord IPC frame encoding, and Trakt OAuth + related titles + scrobbling + two-way sync. |
+| [`crates/nuvio-storage`](crates/nuvio-storage) | Async SQLite persistence (`rusqlite` via `tokio::task::spawn_blocking`) for 6 profiles, addons, watch progress, library items, offline downloads metadata, per-show track prefs, FTS5 local search index, LRU image cache index, DPAPI-encrypted Trakt secrets, and JSON backups. |
+| [`crates/nuvio-engine`](crates/nuvio-engine) | `librqbit` P2P torrent engine (persistent DHT, sequential streaming, season-pack reuse), async HTTP Range & P2P `DownloadEngine`, Watch Party WebSocket host & client (`axum` + `tokio-tungstenite`), `LocalFileRangeSource`, and loopback HTTP `206` bridge. |
+| [`crates/nuvio-player`](crates/nuvio-player) | UI-agnostic `libmpv` config (multi-GPU profiles, DV7 tone-mapping, RTX VSR/HDR), subtitle styling, dual subtitles, audio filter graphs, video adjustments, track/chapter parsing, and telemetry snapshots. |
+| [`apps/nuvio-tauri`](apps/nuvio-tauri) | Thin Tauri v2 IPC adapter (`src-tauri`) + React/TypeScript/Tailwind frontend (`src`) with Home, Discover, Calendar, Search, Detail, Library, Downloads, Addons, Settings, and transparent `PlayerOverlay` views. |
+
+---
+
+## ❓ FAQ & Troubleshooting
+
+<details>
+<summary><strong>Windows SmartScreen shows "Windows protected your PC" on first install</strong></summary>
+
+Community builds are currently unsigned unless you sign locally with your own code-signing certificate. Click **More info → Run anyway**, and verify the file hash against [`SHA256SUMS.txt`](https://github.com/anshux1098/Nuvio-rs/releases/download/v3.0.0/SHA256SUMS.txt) before running.
+
+</details>
+
+<details>
+<summary><strong>Video shows an error about missing <code>libmpv-2.dll</code> or <code>libmpv-wrapper.dll</code></strong></summary>
+
+Release installers and portable ZIPs bundle both DLLs automatically. If you built from source, run `.\scripts\fetch-mpv.ps1 -CopyToDebug` so the architecture-matched DLLs (`x64` or `arm64`) are placed alongside your compiled executable.
+
+</details>
+
+<details>
+<summary><strong>Watch Party: Friends on another network can't reach my <code>ws://192.168.x.x</code> host URL</strong></summary>
+
+The built-in **Host Room** server binds on your local network (ideal for LAN, Tailscale, ZeroTier, or port-forwarded setups). For friends over the open internet without port forwarding, either tunnel your host port or paste any self-hosted `wss://` WebSocket relay URL into **Server WebSocket URL**.
+
+</details>
+
+<details>
+<summary><strong>Where are logs, downloads, and cache files stored?</strong></summary>
+
+- **Logs**: Rotate daily in `<app_data_dir>\logs` (retaining 5 files) with automatic panic capture. Open **Settings → Diagnostics → Open Logs Folder** for one-click access.
+- **Offline Downloads**: Stored in `<app_data_dir>\downloads` (accessible via **Downloads → Open Folder ↗**).
+- **Torrent Cache**: Stored in `<app_cache_dir>\torrents` and can be cleared anytime from **Settings → Diagnostics → Clear Torrent Cache** or the **Command Palette (`Ctrl+K`)**.
+
+</details>
 
 ---
 
 ## 🛠️ Build from Source
+
+<details>
+<summary><strong>Prerequisites, Local Dev, Packaging & CI Verification (Click to expand)</strong></summary>
 
 ### Prerequisites (Windows x64 or ARM64)
 - **Rust** stable toolchain (`rustup`) targeting `x86_64-pc-windows-msvc` or `aarch64-pc-windows-msvc`
@@ -150,8 +283,7 @@ Connect your Trakt account via **Device Code OAuth** in **Settings → Integrati
 - **Visual Studio 2022/2026 Build Tools** with C++ Desktop workload (MSVC) and Windows SDK
 
 ### 1. Fetch `libmpv` Runtime DLLs
-
-Download and verify `libmpv-wrapper.dll` and `libmpv-2.dll` (pinned releases checked via SHA-256 and PE machine headers `0x8664` / `0xAA64`; excluded from Git):
+Download and verify pinned `libmpv-wrapper.dll` and `libmpv-2.dll` (checked via SHA-256 and PE machine headers `0x8664` / `0xAA64`; excluded from Git):
 
 ```powershell
 # Auto-detects host CPU architecture (arm64 or x64) and copies DLLs to target\debug
@@ -187,6 +319,7 @@ Installers are output to `target/<target>/release/bundle/nsis/`.
 
 ```powershell
 npm --prefix apps/nuvio-tauri run build
+cargo check --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo tree -i ring
@@ -195,22 +328,18 @@ cargo tree -i aws-lc-sys
 
 ### 5. Dual-Arch GitHub Releases CI
 
-[`.github/workflows/release.yml`](.github/workflows/release.yml) builds both **x64** (`windows-latest` / `x86_64-pc-windows-msvc`) and **ARM64** (`windows-11-vs2026-arm` / `aarch64-pc-windows-msvc`) targets, verifies tag-vs-`tauri.conf.json` version parity, DLL PE headers, and zero `ring` / `aws-lc-sys` / `bindgen` dependencies, and packages both NSIS installers (`*-setup.exe`), portable archives (`*-portable.zip`), and `SHA256SUMS.txt`:
+[`.github/workflows/release.yml`](.github/workflows/release.yml) builds both **x64** (`windows-latest` / `x86_64-pc-windows-msvc`) and **ARM64** (`windows-11-vs2026-arm` / `aarch64-pc-windows-msvc`), enforces tag-vs-`tauri.conf.json` version parity, verifies DLL PE headers and zero `ring` / `aws-lc-sys` / `bindgen` dependencies, and publishes NSIS installers, portable ZIPs, and `SHA256SUMS.txt`:
 
-- **Manual dry-run**: Trigger `Actions → Release Windows Installers → Run workflow` (`gh workflow run release.yml`).
-- **Tagged release**: Push a `v*` tag (`git tag v3.0.0 && git push origin v3.0.0`).
-- **Signed Auto-Updater (`latest.json`)**: To enable signed Tauri v2 in-app updates on `v*` releases, generate keys (`npm --prefix apps/nuvio-tauri run tauri signer generate`) and add `TAURI_SIGNING_PRIVATE_KEY`, `TAURI_SIGNING_PUBLIC_KEY` (plus `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` if passphrase-protected) in **Repository Settings → Secrets and variables → Actions**.
+- **Manual dry-run**: `Actions → Release Windows Installers → Run workflow` (`gh workflow run release.yml`).
+- **Tagged release**: `git tag -a v3.0.0 -m "Release v3.0.0" && git push origin v3.0.0`.
+- **Signed Auto-Updater (`latest.json`)**: Generate keys via `npm --prefix apps/nuvio-tauri run tauri signer generate` and add `TAURI_SIGNING_PRIVATE_KEY`, `TAURI_SIGNING_PUBLIC_KEY` (and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` if needed) in **Repository Settings → Secrets and variables → Actions**.
+
+</details>
 
 ---
 
-## 🏗️ Architecture
+## 📄 License
 
-`nuvio-rs` enforces strict separation between headless core crates and the desktop shell:
+Distributed under the **MIT License**.
 
-| Crate / App | Responsibility |
-| --- | --- |
-| [`crates/nuvio-core`](crates/nuvio-core) | Stremio addon HTTP client (`manifest`, `catalog`, `meta`, `stream`, `subtitles`), `AddonAggregator` progressive fan-out, stream & size scoring, IntroDB & keyless AniSkip (`arm.haglund.dev`), Discord IPC frame encoding, and Trakt OAuth + related titles + scrobbling + two-way sync. |
-| [`crates/nuvio-storage`](crates/nuvio-storage) | Async SQLite persistence (`rusqlite` via `tokio::task::spawn_blocking`) for 6 profiles, addons, watch progress, library items, offline downloads metadata, per-show track prefs, FTS5 local search index, LRU image cache index, DPAPI-encrypted Trakt secrets, and JSON backups. |
-| [`crates/nuvio-engine`](crates/nuvio-engine) | `librqbit` P2P torrent engine (persistent DHT, sequential streaming, season-pack reuse), async HTTP Range & P2P `DownloadEngine`, Watch Party WebSocket host & client (`axum` + `tokio-tungstenite`), local file range source, and loopback HTTP `206` bridge. |
-| [`crates/nuvio-player`](crates/nuvio-player) | UI-agnostic `libmpv` config (multi-GPU profiles, DV7 tone-mapping, RTX VSR/HDR), subtitle styling, dual subtitles, audio filter graphs, video adjustments, track/chapter parsing, and telemetry snapshots. |
-| [`apps/nuvio-tauri`](apps/nuvio-tauri) | Thin Tauri v2 IPC shell (`src-tauri`) + React/TypeScript/Tailwind frontend (`src`) with Home, Discover, Calendar, Search, Detail, Library, Downloads, Addons, Settings, and transparent `PlayerOverlay` views. |
+<p align="right">(<a href="#readme-top">back to top ↑</a>)</p>
