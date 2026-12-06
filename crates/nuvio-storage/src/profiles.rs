@@ -381,6 +381,10 @@ impl ProfileRepository {
                     )));
                 }
                 tx.execute(
+                    "DELETE FROM local_search_fts WHERE profile_id = ?1",
+                    [profile_index],
+                )?;
+                tx.execute(
                     "DELETE FROM profiles WHERE profile_index = ?1",
                     [profile_index],
                 )?;

@@ -7,6 +7,7 @@ export type CommandPaletteActionId =
   | "nav_home"
   | "nav_discover"
   | "nav_calendar"
+  | "nav_search"
   | "nav_library"
   | "nav_downloads"
   | "nav_addons"
@@ -42,6 +43,13 @@ const QUICK_ACTIONS: QuickAction[] = [
     label: "Upcoming Calendar",
     subtitle: "Episode airing schedule from your saved & watched series",
     keywords: "calendar upcoming schedule airing episodes shows",
+    badge: "View",
+  },
+  {
+    id: "nav_search",
+    label: "Search",
+    subtitle: "Search movies, series & anime across all addons",
+    keywords: "search find movies series anime query",
     badge: "View",
   },
   {

@@ -144,11 +144,13 @@ fn plan_mpv_header_ops(header_list: &[String], had_custom_headers: bool) -> Vec<
         String::new(),
     ));
     let mut has_referer = false;
+    let mut has_user_agent = false;
 
     for header in header_list {
         if let Some((k, v)) = header.split_once(':') {
             let val = v.trim();
             if k.trim().eq_ignore_ascii_case("user-agent") {
+                has_user_agent = true;
                 ops.push(MpvHeaderOp::SetStringProp("user-agent", val.to_string()));
                 continue;
             }
@@ -163,6 +165,9 @@ fn plan_mpv_header_ops(header_list: &[String], had_custom_headers: bool) -> Vec<
 
     if had_custom_headers && !has_referer {
         ops.push(MpvHeaderOp::SetStringProp("referrer", String::new()));
+    }
+    if had_custom_headers && !has_user_agent {
+        ops.push(MpvHeaderOp::SetStringProp("user-agent", String::new()));
     }
     ops
 }
@@ -410,7 +415,7 @@ pub fn map_mpv_error(err: &tauri_plugin_libmpv::Error) -> PlayerErrorPayload {
         | tauri_plugin_libmpv::Error::Libloading(_)
         | tauri_plugin_libmpv::Error::CreateInstance => PlayerErrorPayload {
             code: "MPV_BINARY_MISSING".to_string(),
-            message: "Native libmpv binary could not be loaded. Place Windows ARM64 libmpv-2.dll / mpv-2.dll (and libmpv-wrapper.dll required by tauri-plugin-libmpv) alongside the executable.".to_string(),
+            message: "Native libmpv binary could not be loaded. Place libmpv-2.dll / mpv-2.dll (and libmpv-wrapper.dll required by tauri-plugin-libmpv) alongside the executable.".to_string(),
             detail,
             dll_search_paths,
         },
@@ -451,6 +456,14 @@ async fn ensure_initialized<R: Runtime>(
     config: Option<MpvLaunchConfig>,
 ) -> Result<(), PlayerErrorPayload> {
     let _init_guard = state.init_lock.lock().await;
+    ensure_initialized_locked(app, state, config).await
+}
+
+async fn ensure_initialized_locked<R: Runtime>(
+    app: &AppHandle<R>,
+    state: &PlayerSessionState,
+    config: Option<MpvLaunchConfig>,
+) -> Result<(), PlayerErrorPayload> {
     if state.is_initialized() {
         return Ok(());
     }
@@ -782,13 +795,19 @@ async fn query_snapshot<R: Runtime>(
             &parsed.audio_tracks,
             parsed.active_audio_id,
         );
+        let active_secondary_sub_id =
+            resolve_active_track_id(get_str("secondary-sid").as_deref(), &parsed.subtitle_tracks, None);
+        let fallback_primary_sub = parsed
+            .subtitle_tracks
+            .iter()
+            .find(|t| t.selected && Some(t.id) != active_secondary_sub_id)
+            .map(|t| t.id)
+            .or(parsed.active_sub_id);
         let active_sub_id = resolve_active_track_id(
             get_str("sid").as_deref(),
             &parsed.subtitle_tracks,
-            parsed.active_sub_id,
+            fallback_primary_sub,
         );
-        let active_secondary_sub_id =
-            resolve_active_track_id(get_str("secondary-sid").as_deref(), &parsed.subtitle_tracks, None);
 
         let stats = if include_stats {
             let video_bitrate_bps = get_f64("video-bitrate", 0.0);
@@ -873,6 +892,7 @@ pub async fn player_command<R: Runtime>(
     state: State<'_, PlayerSessionState>,
     mut command: PlayerCommand,
 ) -> Result<PlayerSnapshot, PlayerErrorPayload> {
+    let _init_guard = state.init_lock.lock().await;
     let validated_track_prop = match map_track_selection_command(&command) {
         Some((prop, res)) => Some((prop, res?)),
         None => None,
@@ -886,7 +906,7 @@ pub async fn player_command<R: Runtime>(
     match &mut command {
         PlayerCommand::LoadUrl { url, .. } => {
             *url = validate_playable_url(url)?;
-            ensure_initialized(&app, &state, None).await?;
+            ensure_initialized_locked(&app, &state, None).await?;
         }
         PlayerCommand::AddExternalSubtitle { url, .. } => {
             *url = validate_playable_url(url)?;
@@ -934,6 +954,9 @@ pub async fn player_command<R: Runtime>(
     };
     let headers_active_to_persist = validated_headers.as_ref().map(|list| !list.is_empty());
     let had_custom_headers = state.custom_headers_active();
+    if headers_active_to_persist == Some(true) {
+        state.set_custom_headers_active(true);
+    }
     let current_aspect = state.aspect_mode();
 
     run_mpv_blocking(move || {
@@ -969,11 +992,12 @@ pub async fn player_command<R: Runtime>(
                 mpv.set_property("keepaspect", &json!(keepaspect), MAIN_WINDOW_LABEL)?;
                 mpv.set_property("panscan", &json!(panscan), MAIN_WINDOW_LABEL)?;
                 mpv.set_property("video-unscaled", &json!("no"), MAIN_WINDOW_LABEL)?;
-                if let Err(err) = mpv.command(
+                let res = mpv.command(
                     "loadfile",
                     &vec![json!(url), json!("replace")],
                     MAIN_WINDOW_LABEL,
-                ) {
+                );
+                if let Err(err) = res {
                     tracing::warn!("[nuvio-player] mpv loadfile failed for {sanitized_target}: {err:?}");
                     return Err(err);
                 }
@@ -1136,7 +1160,7 @@ pub async fn destroy_player_if_initialized<R: Runtime>(
         smtc.clear();
     }
     if let Some(discord) = app.try_state::<DiscordRpcController>() {
-        discord.clear();
+        discord.clear_async().await;
     }
     Ok(())
 }
@@ -1184,6 +1208,7 @@ pub async fn player_set_mini_mode<R: Runtime>(
     state: State<'_, PlayerSessionState>,
     enabled: bool,
 ) -> Result<bool, String> {
+    let _init_guard = state.init_lock.lock().await;
     let Some(win) = app.get_webview_window(MAIN_WINDOW_LABEL) else {
         return Err("Main window unavailable".to_string());
     };
@@ -1200,6 +1225,7 @@ pub async fn player_set_mini_mode<R: Runtime>(
         let maximized = win.is_maximized().unwrap_or(false);
         if maximized {
             let _ = win.unmaximize();
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
         }
         let size = win
             .outer_size()
@@ -1303,8 +1329,14 @@ pub async fn player_take_screenshot<R: Runtime>(
     let app_clone = app.clone();
     let path_for_mpv = path_str.clone();
 
+    std::fs::create_dir_all(&dir).map_err(|e| PlayerErrorPayload {
+        code: "MPV_SCREENSHOT_ERROR".to_string(),
+        message: format!("Failed to create screenshots folder: {e}"),
+        detail: dir.to_string_lossy().into_owned(),
+        dll_search_paths: Vec::new(),
+    })?;
+
     run_mpv_blocking(move || {
-        let _ = std::fs::create_dir_all(&dir);
         app_clone.mpv().command(
             "screenshot-to-file",
             &vec![json!(path_for_mpv), json!("subtitles")],
@@ -1523,6 +1555,7 @@ mod tests {
             vec![
                 MpvHeaderOp::SetStringProp("http-header-fields", String::new()),
                 MpvHeaderOp::SetStringProp("referrer", String::new()),
+                MpvHeaderOp::SetStringProp("user-agent", String::new()),
             ]
         );
 

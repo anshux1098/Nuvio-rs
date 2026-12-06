@@ -117,11 +117,16 @@ mod dpapi {
             return Err(StorageError::Io(std::io::Error::last_os_error()));
         }
         // SAFETY: `data_out.pb_data` was allocated by `CryptProtectData` with `cb_data` bytes.
-        let result = unsafe {
-            let slice = std::slice::from_raw_parts(data_out.pb_data, data_out.cb_data as usize);
-            let out = slice.to_vec();
-            LocalFree(data_out.pb_data.cast());
-            out
+        let result = if data_out.pb_data.is_null() {
+            Vec::new()
+        } else {
+            unsafe {
+                let slice =
+                    std::slice::from_raw_parts(data_out.pb_data, data_out.cb_data as usize);
+                let out = slice.to_vec();
+                LocalFree(data_out.pb_data.cast());
+                out
+            }
         };
         Ok(result)
     }
@@ -154,11 +159,16 @@ mod dpapi {
             return Err(StorageError::Io(std::io::Error::last_os_error()));
         }
         // SAFETY: `data_out.pb_data` was allocated by `CryptUnprotectData` with `cb_data` bytes.
-        let result = unsafe {
-            let slice = std::slice::from_raw_parts(data_out.pb_data, data_out.cb_data as usize);
-            let out = slice.to_vec();
-            LocalFree(data_out.pb_data.cast());
-            out
+        let result = if data_out.pb_data.is_null() {
+            Vec::new()
+        } else {
+            unsafe {
+                let slice =
+                    std::slice::from_raw_parts(data_out.pb_data, data_out.cb_data as usize);
+                let out = slice.to_vec();
+                LocalFree(data_out.pb_data.cast());
+                out
+            }
         };
         Ok(result)
     }

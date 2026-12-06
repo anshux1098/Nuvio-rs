@@ -110,6 +110,24 @@ export function App() {
 
   const scrollContainerRef = useRef<HTMLElement | null>(null);
   const globalToastTimerRef = useRef<number | null>(null);
+  const playerTargetRef = useRef<PlayerLaunchTarget | null>(null);
+  const savedScrollTopRef = useRef<number>(0);
+  const resumeInFlightRef = useRef<boolean>(false);
+
+  const launchPlayerTarget = useCallback((next: PlayerLaunchTarget) => {
+    const prev = playerTargetRef.current;
+    if (!prev && scrollContainerRef.current) {
+      savedScrollTopRef.current = scrollContainerRef.current.scrollTop;
+    }
+    if (prev?.p2pSessionId && prev.p2pSessionId !== next.p2pSessionId) {
+      void invoke("engine_stop_session", { sessionId: prev.p2pSessionId }).catch(() => {});
+    }
+    if (prev?.localSessionId && prev.localSessionId !== next.localSessionId) {
+      void invoke("local_media_unregister", { sessionId: prev.localSessionId }).catch(() => {});
+    }
+    playerTargetRef.current = next;
+    setPlayerTarget(next);
+  }, []);
 
   const showGlobalToast = useCallback((message: string) => {
     setGlobalToast(message);
@@ -131,9 +149,18 @@ export function App() {
 
   // Strict transparent-root rule: opaque #08090C while browsing, transparent ONLY when PlayerOverlay is open.
   useEffect(() => {
+    playerTargetRef.current = playerTarget;
     const bg = playerTarget ? "transparent" : "#08090C";
     document.documentElement.style.backgroundColor = bg;
     document.body.style.backgroundColor = bg;
+    if (!playerTarget && scrollContainerRef.current) {
+      const savedTop = savedScrollTopRef.current;
+      requestAnimationFrame(() => {
+        if (scrollContainerRef.current) {
+          scrollContainerRef.current.scrollTop = savedTop;
+        }
+      });
+    }
   }, [playerTarget]);
 
   const refreshBootstrap = useCallback(async (forceRefresh = false) => {
@@ -244,7 +271,7 @@ export function App() {
       ) {
         event.preventDefault();
         setDetailRoute(null);
-      } else if (event.key >= "1" && event.key <= "7") {
+      } else if (event.key >= "1" && event.key <= String(TAB_ORDER.length)) {
         const nextTab = TAB_ORDER[Number(event.key) - 1];
         if (nextTab) {
           event.preventDefault();
@@ -335,6 +362,10 @@ export function App() {
           setDetailRoute(null);
           setActiveTab("calendar");
           break;
+        case "nav_search":
+          setDetailRoute(null);
+          setActiveTab("search");
+          break;
         case "nav_library":
           setDetailRoute(null);
           setActiveTab("library");
@@ -398,7 +429,7 @@ export function App() {
               res.season_number != null && res.episode_number != null
                 ? `S${res.season_number}E${res.episode_number} · Local File`
                 : res.file_name;
-            setPlayerTarget({
+            launchPlayerTarget({
               url: res.stream_url,
               title: res.parsed_title || res.file_name,
               subtitle,
@@ -430,7 +461,7 @@ export function App() {
       active = false;
       unlisten?.();
     };
-  }, [showGlobalToast]);
+  }, [launchPlayerTarget, showGlobalToast]);
 
   const handleProfileSwitch = async (profileIndex: number) => {
     try {
@@ -455,6 +486,8 @@ export function App() {
   };
 
   const handleResumeProgress = async (entry: WatchProgressEntry) => {
+    if (resumeInFlightRef.current) return;
+    resumeInFlightRef.current = true;
     const resolvedIdentity = resolveEpisodeIdentity({
       contentId: entry.content_id,
       videoId: entry.video_id,
@@ -475,7 +508,7 @@ export function App() {
         cacheKey: linkCacheKey,
       }).catch(() => null);
       if (cachedLink && cachedLink.url) {
-        setPlayerTarget({
+        launchPlayerTarget({
           url: cachedLink.url,
           headers: Object.keys(cachedLink.headers ?? {}).length > 0 ? cachedLink.headers : null,
           linkCacheKey,
@@ -552,7 +585,7 @@ export function App() {
           },
         }).catch(() => {});
 
-        setPlayerTarget({
+        launchPlayerTarget({
           url: firstHttpUrl,
           headers,
           linkCacheKey,
@@ -592,7 +625,7 @@ export function App() {
           fileMustInclude:
             matchedStream.fileMustInclude ?? matchedStream.behaviorHints?.filename ?? null,
         });
-        setPlayerTarget({
+        launchPlayerTarget({
           url: p2p.stream_url,
           headers: null,
           linkCacheKey,
@@ -619,11 +652,12 @@ export function App() {
         });
         return;
       }
+      setDetailRoute({ mediaType: entry.content_type, id: entry.content_id });
     } catch {
-      // Fallback to Detail screen
+      setDetailRoute({ mediaType: entry.content_type, id: entry.content_id });
+    } finally {
+      resumeInFlightRef.current = false;
     }
-
-    setDetailRoute({ mediaType: entry.content_type, id: entry.content_id });
   };
 
   const handleLaunchTestPlayer = useCallback(() => {
@@ -658,7 +692,7 @@ export function App() {
             target={playerTarget}
             settings={bootstrap?.settings ?? DEFAULT_PLAYER_SETTINGS}
             traktConnected={bootstrap?.trakt_connected ?? false}
-            onReplaceTarget={(next) => setPlayerTarget(next)}
+            onReplaceTarget={(next) => launchPlayerTarget(next)}
             onClose={handleClosePlayer}
           />
         </Suspense>
@@ -844,23 +878,6 @@ export function App() {
         )}
       </main>
 
-      {dragOverlayActive && (
-        <div className="pointer-events-none fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-md">
-          <div className="apple-glass rounded-3xl border border-[#0A84FF]/60 px-10 py-8 text-center shadow-2xl">
-            <p className="text-lg font-semibold text-white">Drop Media File to Play</p>
-            <p className="mt-1 text-xs text-white/65">
-              Supports .mkv, .mp4, .webm, .mov, .m4v, .ts, .avi via embedded libmpv
-            </p>
-          </div>
-        </div>
-      )}
-
-      {globalToast && (
-        <div className="apple-glass pointer-events-none fixed bottom-6 left-1/2 z-50 -translate-x-1/2 rounded-full px-4 py-1.5 text-xs font-medium text-white shadow-xl">
-          {globalToast}
-        </div>
-      )}
-
       <CommandPalette
         open={commandPaletteOpen}
         onClose={() => setCommandPaletteOpen(false)}
@@ -876,6 +893,23 @@ export function App() {
           onDismiss={() => setScreensaverActive(false)}
         />
       </div>
+
+      {dragOverlayActive && (
+        <div className="pointer-events-none fixed inset-0 z-[70] flex items-center justify-center bg-black/75 backdrop-blur-md">
+          <div className="apple-glass rounded-3xl border border-[#0A84FF]/60 px-10 py-8 text-center shadow-2xl">
+            <p className="text-lg font-semibold text-white">Drop Media File to Play</p>
+            <p className="mt-1 text-xs text-white/65">
+              Supports .mkv, .mp4, .webm, .mov, .m4v, .ts, .avi via embedded libmpv
+            </p>
+          </div>
+        </div>
+      )}
+
+      {globalToast && (
+        <div className="apple-glass pointer-events-none fixed bottom-6 left-1/2 z-[70] -translate-x-1/2 rounded-full px-4 py-1.5 text-xs font-medium text-white shadow-xl">
+          {globalToast}
+        </div>
+      )}
     </>
   );
 }

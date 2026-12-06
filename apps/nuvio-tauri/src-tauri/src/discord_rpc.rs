@@ -2,7 +2,7 @@
 
 use std::io::{Read, Write};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use nuvio_core::{
     build_handshake_payload, build_set_activity_payload, encode_ipc_frame, DiscordActivityInput,
@@ -20,6 +20,7 @@ struct PipeSession {
 #[derive(Clone, Default)]
 pub struct DiscordRpcController {
     session: Arc<Mutex<Option<PipeSession>>>,
+    op_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 fn read_frame_response(stream: &mut impl Read) {
@@ -133,25 +134,46 @@ fn send_activity_sync(
 }
 
 impl DiscordRpcController {
-    /// Updates or clears Discord Rich Presence without blocking the async executor or UI thread.
+    /// Updates or clears Discord Rich Presence strictly in call order without blocking UI/executor threads.
     pub fn update_async(&self, client_id: String, activity: Option<DiscordActivityInput>) {
-        let session = Arc::clone(&self.session);
-        tokio::task::spawn_blocking(move || {
-            send_activity_sync(&session, &client_id, activity.as_ref());
+        let controller = self.clone();
+        tokio::spawn(async move {
+            let _op = controller.op_lock.lock().await;
+            let session = Arc::clone(&controller.session);
+            let _ = tokio::time::timeout(
+                Duration::from_secs(3),
+                tokio::task::spawn_blocking(move || {
+                    send_activity_sync(&session, &client_id, activity.as_ref());
+                }),
+            )
+            .await;
         });
     }
 
-    /// Clears any active Discord Rich Presence activity asynchronously.
-    pub fn clear(&self) {
+    /// Clears active Discord Rich Presence and returns once finished or timed out.
+    pub async fn clear_async(&self) {
+        let _op = self.op_lock.lock().await;
         let session = Arc::clone(&self.session);
-        tokio::task::spawn_blocking(move || {
-            let existing_id = session
-                .lock()
-                .ok()
-                .and_then(|guard| guard.as_ref().map(|s| s.client_id.clone()));
-            if let Some(cid) = existing_id {
-                send_activity_sync(&session, &cid, None);
-            }
+        let _ = tokio::time::timeout(
+            Duration::from_millis(800),
+            tokio::task::spawn_blocking(move || {
+                let existing_id = session
+                    .lock()
+                    .ok()
+                    .and_then(|guard| guard.as_ref().map(|s| s.client_id.clone()));
+                if let Some(cid) = existing_id {
+                    send_activity_sync(&session, &cid, None);
+                }
+            }),
+        )
+        .await;
+    }
+
+    /// Fires async Discord Rich Presence clear cleanly in background.
+    pub fn clear(&self) {
+        let controller = self.clone();
+        tokio::spawn(async move {
+            controller.clear_async().await;
         });
     }
 }

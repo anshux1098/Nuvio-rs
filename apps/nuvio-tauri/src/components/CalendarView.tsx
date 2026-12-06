@@ -125,15 +125,22 @@ export function CalendarView({ onOpenDetail }: CalendarViewProps) {
   }, [loadCalendar]);
 
   const now = new Date();
-  const startTodayMs = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
-  const endTodayMs = startTodayMs + 86_400_000;
+  const todayIso = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(
+    now.getDate()
+  ).padStart(2, "0")}`;
 
-  const todayItems = items.filter(
-    (e) => e.released_epoch_ms >= startTodayMs && e.released_epoch_ms < endTodayMs
-  );
-  const upcomingItems = items.filter((e) => e.released_epoch_ms >= endTodayMs);
+  const episodeIsoDate = (ep: CalendarEpisodeItem) => {
+    const raw = ep.released_iso?.trim();
+    if (raw && /^\d{4}-\d{2}-\d{2}/.test(raw)) {
+      return raw.slice(0, 10);
+    }
+    return new Date(ep.released_epoch_ms).toISOString().slice(0, 10);
+  };
+
+  const todayItems = items.filter((e) => episodeIsoDate(e) === todayIso);
+  const upcomingItems = items.filter((e) => episodeIsoDate(e) > todayIso);
   const recentItems = [...items]
-    .filter((e) => e.released_epoch_ms < startTodayMs)
+    .filter((e) => episodeIsoDate(e) < todayIso)
     .sort((a, b) => b.released_epoch_ms - a.released_epoch_ms);
 
   return (

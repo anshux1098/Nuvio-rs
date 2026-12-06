@@ -512,7 +512,7 @@ impl TorrentEngine {
             }
         }
 
-        self.stop_all().await?;
+        self.stop_all_unlocked().await?;
 
         let (magnet, trackers) = build_magnet_uri_and_trackers(&req)?;
         let tracker_count = trackers.len();
@@ -749,32 +749,46 @@ impl TorrentEngine {
         })
     }
 
-    /// Stops and removes `session_id`, deleting cached files from disk.
+    /// Stops and removes `session_id`, deleting cached files only if no sibling session shares `torrent_id`.
     pub async fn stop_session(&self, session_id: &str) -> EngineResult<bool> {
-        let removed = self.active.write().await.remove(session_id);
-        let Some(entry) = removed else {
-            return Ok(false);
+        let (removed, still_in_use) = {
+            let mut guard = self.active.write().await;
+            let Some(entry) = guard.remove(session_id) else {
+                return Ok(false);
+            };
+            let shared = guard.values().any(|other| other.torrent_id == entry.torrent_id);
+            (entry, shared)
         };
-        self.session
-            .delete(TorrentIdOrHash::Id(entry.torrent_id), true)
-            .await
-            .map_err(|e| EngineError::P2p(format!("failed to stop torrent session: {e:#}")))?;
+        if !still_in_use {
+            self.session
+                .delete(TorrentIdOrHash::Id(removed.torrent_id), true)
+                .await
+                .map_err(|e| EngineError::P2p(format!("failed to stop torrent session: {e:#}")))?;
+        }
         Ok(true)
     }
 
-    /// Stops and deletes all active torrent sessions.
-    pub async fn stop_all(&self) -> EngineResult<()> {
+    async fn stop_all_unlocked(&self) -> EngineResult<()> {
         let entries: Vec<TorrentSessionHandle> = {
             let mut guard = self.active.write().await;
             guard.drain().map(|(_, v)| v).collect()
         };
+        let mut seen_torrents = HashSet::new();
         for entry in entries {
-            let _ = self
-                .session
-                .delete(TorrentIdOrHash::Id(entry.torrent_id), true)
-                .await;
+            if seen_torrents.insert(entry.torrent_id) {
+                let _ = self
+                    .session
+                    .delete(TorrentIdOrHash::Id(entry.torrent_id), true)
+                    .await;
+            }
         }
         Ok(())
+    }
+
+    /// Stops and deletes all active torrent sessions safely serialized with `start_stream`.
+    pub async fn stop_all(&self) -> EngineResult<()> {
+        let _start_guard = self.start_lock.lock().await;
+        self.stop_all_unlocked().await
     }
 
     /// Returns total disk bytes currently used in `cache_dir` (excluding `dht.json`).
@@ -788,7 +802,8 @@ impl TorrentEngine {
 
     /// Stops active sessions and sweeps all cached torrent files while preserving `dht.json`.
     pub async fn clear_cache(&self) -> EngineResult<u64> {
-        self.stop_all().await?;
+        let _start_guard = self.start_lock.lock().await;
+        self.stop_all_unlocked().await?;
         sweep_orphan_cache(&self.cache_dir).await
     }
 }

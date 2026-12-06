@@ -381,6 +381,9 @@ export function DetailView({
     setSelectedEpisode(null);
     setStreamGroups([]);
     setStreamNotice(null);
+    setActionError(null);
+    setStreamTab("all");
+    setActiveChips([]);
 
     invoke<MetaResponse>("meta_fetch", { mediaType, id: contentId })
       .then((res) => {
@@ -1079,7 +1082,7 @@ export function DetailView({
             <button
               type="button"
               data-focusable="true"
-              disabled={p2pStartingTitle !== null}
+              disabled={p2pStartingTitle !== null || loadingStreams}
               onClick={() => {
                 if (topPlayableStream) {
                   void handleSelectStream(topPlayableStream);
@@ -1415,6 +1418,7 @@ export function DetailView({
                           {canDownload && (
                             <button
                               type="button"
+                              data-focusable="true"
                               disabled={p2pStartingTitle !== null}
                               onClick={() => void handleQueueDownload(stream)}
                               title="Save stream for offline playback"
@@ -1427,6 +1431,7 @@ export function DetailView({
                           {canExternal && (
                             <button
                               type="button"
+                              data-focusable="true"
                               disabled={p2pStartingTitle !== null}
                               onClick={() => void handleLaunchExternalPlayer(stream)}
                               title={`Open in ${settings?.external_player_preset ?? "External Player"}`}

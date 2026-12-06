@@ -1463,12 +1463,12 @@ export function SettingsView({
                       type="checkbox"
                       checked={draft.discord_rpc_enabled}
                       onChange={async (e) => {
-                        const next = { ...draft, discord_rpc_enabled: e.target.checked };
-                        setDraft(next);
+                        const enabled = e.target.checked;
+                        setDraft((prev) => ({ ...prev, discord_rpc_enabled: enabled }));
                         setSaveMessage(null);
                         try {
                           const saved = await invoke<PlayerSettings>("settings_save", {
-                            settings: next,
+                            settings: { ...initialSettings, discord_rpc_enabled: enabled },
                           });
                           onSettingsChanged(saved);
                           if (!saved.discord_rpc_enabled) {
@@ -1747,7 +1747,7 @@ export function SettingsView({
                   <div>
                     <p className="text-xs font-semibold text-white">Application Updates</p>
                     <p className="mt-0.5 text-xs text-white/50">
-                      Current version: <span className="font-mono text-white/75">v{diagSummary?.app_version ?? "2.0.0"}</span>
+                      Current version: <span className="font-mono text-white/75">v{diagSummary?.app_version ?? "3.0.0"}</span>
                     </p>
                   </div>
                   <button

@@ -141,9 +141,15 @@ export function DiscoverView({
   });
 
   useEffect(() => {
-    setSelectedType(settings.discover_last_type ?? "all");
-    setSelectedCatalogKey(settings.discover_last_catalog_key ?? "");
-    setSelectedGenre(settings.discover_last_genre ?? null);
+    if (settings.discover_last_type !== null) {
+      setSelectedType(settings.discover_last_type);
+    }
+    if (settings.discover_last_catalog_key !== null) {
+      setSelectedCatalogKey(settings.discover_last_catalog_key);
+    }
+    if (settings.discover_last_genre !== null) {
+      setSelectedGenre(settings.discover_last_genre);
+    }
   }, [profileIndex, settings.discover_last_catalog_key, settings.discover_last_genre, settings.discover_last_type]);
 
   const persistFilters = (nextType: string, nextCatalog: string, nextGenre: string | null) => {
@@ -309,7 +315,9 @@ export function DiscoverView({
                 type="button"
                 onClick={() => {
                   setSelectedType(mt);
-                  persistFilters(mt, selectedCatalogKey, selectedGenre);
+                  setSelectedCatalogKey("");
+                  setSelectedGenre(null);
+                  persistFilters(mt, "", null);
                 }}
                 className={`rounded-full px-3.5 py-1 text-xs font-medium transition ${
                   selectedType === mt

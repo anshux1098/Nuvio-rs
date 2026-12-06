@@ -172,9 +172,10 @@ struct RoomState {
     last_state: Option<WatchPartySyncPayload>,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct HostHub {
     rooms: Arc<RwLock<HashMap<String, RoomState>>>,
+    shutdown_rx: watch::Receiver<bool>,
 }
 
 struct ActiveHost {
@@ -193,6 +194,7 @@ struct ActiveClient {
 pub struct WatchPartyManager {
     host: Arc<Mutex<Option<ActiveHost>>>,
     client: Arc<Mutex<Option<ActiveClient>>>,
+    op_lock: Arc<Mutex<()>>,
     ui_tx: mpsc::UnboundedSender<WatchPartyUiEvent>,
 }
 
@@ -209,6 +211,7 @@ impl WatchPartyManager {
         let mgr = Self {
             host: Arc::new(Mutex::new(None)),
             client: Arc::new(Mutex::new(None)),
+            op_lock: Arc::new(Mutex::new(())),
             ui_tx,
         };
         (mgr, ui_rx)
@@ -221,23 +224,28 @@ impl WatchPartyManager {
         nickname: String,
         port: Option<u16>,
     ) -> EngineResult<WatchPartyStatus> {
-        self.leave().await;
+        let _op_guard = self.op_lock.lock().await;
+        self.leave_unlocked().await;
 
         let normalized_room = normalize_room_code(room_code);
         let bind_port = port.unwrap_or(0);
         let listener = TcpListener::bind(("0.0.0.0", bind_port)).await?;
         let local_addr = listener.local_addr()?;
 
-        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
-        let hub = HostHub::default();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let hub = HostHub {
+            rooms: Arc::new(RwLock::new(HashMap::new())),
+            shutdown_rx: shutdown_rx.clone(),
+        };
         let router = Router::new()
             .route("/ws", get(handle_ws_upgrade))
             .with_state(hub);
 
+        let mut server_shutdown = shutdown_rx;
         tokio::spawn(async move {
             let _ = axum::serve(listener, router)
                 .with_graceful_shutdown(async move {
-                    let _ = shutdown_rx.wait_for(|v| *v).await;
+                    wait_shutdown(&mut server_shutdown).await;
                 })
                 .await;
         });
@@ -248,7 +256,7 @@ impl WatchPartyManager {
         });
 
         let connect_url = format!("ws://127.0.0.1:{}/ws", local_addr.port());
-        let lan_ip = discover_lan_ip().unwrap_or_else(|| "127.0.0.1".to_string());
+        let lan_ip = discover_lan_ip().await.unwrap_or_else(|| "127.0.0.1".to_string());
         let share_url = format!("ws://{lan_ip}:{}/ws", local_addr.port());
 
         match self
@@ -270,7 +278,8 @@ impl WatchPartyManager {
         room_code: String,
         nickname: String,
     ) -> EngineResult<WatchPartyStatus> {
-        self.leave().await;
+        let _op_guard = self.op_lock.lock().await;
+        self.leave_unlocked().await;
 
         let normalized_url = normalize_ws_server_url(&server_url)?;
         let normalized_room = normalize_room_code(Some(room_code));
@@ -323,6 +332,11 @@ impl WatchPartyManager {
 
     /// Disconnects from any joined room and shuts down any locally hosted room server.
     pub async fn leave(&self) {
+        let _op_guard = self.op_lock.lock().await;
+        self.leave_unlocked().await;
+    }
+
+    async fn leave_unlocked(&self) {
         if let Some(active) = self.client.lock().await.take() {
             let _ = active.shutdown_tx.send(true);
         }
@@ -489,6 +503,11 @@ impl WatchPartyManager {
                                     }
                                 }
                             }
+                            Some(Ok(ClientWsMessage::Ping(payload))) => {
+                                if ws_sink.send(ClientWsMessage::Pong(payload)).await.is_err() {
+                                    break;
+                                }
+                            }
                             Some(Ok(ClientWsMessage::Close(_))) | Some(Err(_)) | None => {
                                 break;
                             }
@@ -533,6 +552,7 @@ async fn handle_ws_upgrade(
 async fn handle_host_socket(socket: WebSocket, hub: HostHub) {
     let (mut ws_tx, mut ws_rx) = socket.split();
     let (peer_tx, mut peer_rx) = mpsc::unbounded_channel::<String>();
+    let mut host_shutdown_rx = hub.shutdown_rx.clone();
 
     let writer_task = tokio::spawn(async move {
         while let Some(msg) = peer_rx.recv().await {
@@ -540,11 +560,20 @@ async fn handle_host_socket(socket: WebSocket, hub: HostHub) {
                 break;
             }
         }
+        let _ = ws_tx.close().await;
     });
 
     let mut joined: Option<(String, String, String)> = None;
 
-    while let Some(Ok(frame)) = ws_rx.next().await {
+    loop {
+        let frame = tokio::select! {
+            _ = wait_shutdown(&mut host_shutdown_rx) => break,
+            next = ws_rx.next() => match next {
+                Some(Ok(f)) => f,
+                _ => break,
+            }
+        };
+
         let AxumWsMessage::Text(text) = frame else {
             if matches!(frame, AxumWsMessage::Close(_)) {
                 break;
@@ -562,12 +591,22 @@ async fn handle_host_socket(socket: WebSocket, hub: HostHub) {
                 nickname,
                 client_id,
             } => {
+                if let Some((prev_code, prev_id, prev_nick)) = joined.take() {
+                    remove_peer_from_room(&hub, &prev_code, &prev_id, &prev_nick).await;
+                }
+
                 let code = normalize_room_code(Some(room_code));
+                let clean_nick: String = nickname.trim().chars().take(32).collect();
+                let clean_nick = if clean_nick.is_empty() {
+                    "Guest".to_string()
+                } else {
+                    clean_nick
+                };
                 let (peer_count, last_state, existing_peers) = {
                     let mut rooms = hub.rooms.write().await;
                     let room = rooms.entry(code.clone()).or_default();
                     room.peers
-                        .insert(client_id.clone(), (nickname.clone(), peer_tx.clone()));
+                        .insert(client_id.clone(), (clean_nick.clone(), peer_tx.clone()));
                     let count = room.peers.len();
                     let recipients = room
                         .peers
@@ -578,7 +617,7 @@ async fn handle_host_socket(socket: WebSocket, hub: HostHub) {
                     (count, room.last_state.clone(), recipients)
                 };
 
-                joined = Some((code.clone(), client_id.clone(), nickname.clone()));
+                joined = Some((code.clone(), client_id.clone(), clean_nick.clone()));
 
                 if let Ok(welcome_json) = serde_json::to_string(&WatchPartyWireMessage::Welcome {
                     room_code: code.clone(),
@@ -591,7 +630,7 @@ async fn handle_host_socket(socket: WebSocket, hub: HostHub) {
 
                 if let Ok(event_json) = serde_json::to_string(&WatchPartyWireMessage::PeerEvent {
                     room_code: code,
-                    nickname,
+                    nickname: clean_nick,
                     peer_count,
                     kind: "joined".to_string(),
                 }) {
@@ -600,19 +639,17 @@ async fn handle_host_socket(socket: WebSocket, hub: HostHub) {
                     }
                 }
             }
-            WatchPartyWireMessage::Sync {
-                room_code,
-                sender_id,
-                sender_name,
-                state,
-            } => {
+            WatchPartyWireMessage::Sync { state, .. } => {
+                let Some((ref code, ref client_id, ref nick)) = joined else {
+                    continue;
+                };
                 let recipients = {
                     let mut rooms = hub.rooms.write().await;
-                    if let Some(room) = rooms.get_mut(&room_code) {
+                    if let Some(room) = rooms.get_mut(code) {
                         room.last_state = Some(state.clone());
                         room.peers
                             .iter()
-                            .filter(|(id, _)| *id != &sender_id)
+                            .filter(|(id, _)| *id != client_id)
                             .map(|(_, (_, tx))| tx.clone())
                             .collect::<Vec<_>>()
                     } else {
@@ -620,9 +657,9 @@ async fn handle_host_socket(socket: WebSocket, hub: HostHub) {
                     }
                 };
                 if let Ok(json) = serde_json::to_string(&WatchPartyWireMessage::Sync {
-                    room_code,
-                    sender_id,
-                    sender_name,
+                    room_code: code.clone(),
+                    sender_id: client_id.clone(),
+                    sender_name: nick.clone(),
                     state,
                 }) {
                     for tx in recipients {
@@ -630,17 +667,14 @@ async fn handle_host_socket(socket: WebSocket, hub: HostHub) {
                     }
                 }
             }
-            WatchPartyWireMessage::Chat {
-                room_code,
-                sender_id,
-                sender_name,
-                text,
-                ts_ms,
-            } => {
+            WatchPartyWireMessage::Chat { text, ts_ms, .. } => {
+                let Some((ref code, ref client_id, ref nick)) = joined else {
+                    continue;
+                };
                 let recipients = {
                     let rooms = hub.rooms.read().await;
                     rooms
-                        .get(&room_code)
+                        .get(code)
                         .map(|room| {
                             room.peers
                                 .values()
@@ -650,9 +684,9 @@ async fn handle_host_socket(socket: WebSocket, hub: HostHub) {
                         .unwrap_or_default()
                 };
                 if let Ok(json) = serde_json::to_string(&WatchPartyWireMessage::Chat {
-                    room_code,
-                    sender_id,
-                    sender_name,
+                    room_code: code.clone(),
+                    sender_id: client_id.clone(),
+                    sender_name: nick.clone(),
                     text,
                     ts_ms,
                 }) {
@@ -666,43 +700,48 @@ async fn handle_host_socket(socket: WebSocket, hub: HostHub) {
     }
 
     if let Some((code, client_id, nickname)) = joined {
-        let (remaining_count, recipients) = {
-            let mut rooms = hub.rooms.write().await;
-            if let Some(room) = rooms.get_mut(&code) {
-                room.peers.remove(&client_id);
-                let count = room.peers.len();
-                let txs = room
-                    .peers
-                    .values()
-                    .map(|(_, tx)| tx.clone())
-                    .collect::<Vec<_>>();
-                if count == 0 {
-                    rooms.remove(&code);
-                }
-                (count, txs)
-            } else {
-                (0, Vec::new())
-            }
-        };
-
-        if let Ok(event_json) = serde_json::to_string(&WatchPartyWireMessage::PeerEvent {
-            room_code: code,
-            nickname,
-            peer_count: remaining_count,
-            kind: "left".to_string(),
-        }) {
-            for tx in recipients {
-                let _ = tx.send(event_json.clone());
-            }
-        }
+        remove_peer_from_room(&hub, &code, &client_id, &nickname).await;
     }
 
-    writer_task.abort();
+    drop(peer_tx);
+    let _ = tokio::time::timeout(Duration::from_millis(250), writer_task).await;
 }
 
-fn discover_lan_ip() -> Option<String> {
-    let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
-    sock.connect("8.8.8.8:80").ok()?;
+async fn remove_peer_from_room(hub: &HostHub, code: &str, client_id: &str, nickname: &str) {
+    let (remaining_count, recipients) = {
+        let mut rooms = hub.rooms.write().await;
+        if let Some(room) = rooms.get_mut(code) {
+            room.peers.remove(client_id);
+            let count = room.peers.len();
+            let txs = room
+                .peers
+                .values()
+                .map(|(_, tx)| tx.clone())
+                .collect::<Vec<_>>();
+            if count == 0 {
+                rooms.remove(code);
+            }
+            (count, txs)
+        } else {
+            (0, Vec::new())
+        }
+    };
+
+    if let Ok(event_json) = serde_json::to_string(&WatchPartyWireMessage::PeerEvent {
+        room_code: code.to_string(),
+        nickname: nickname.to_string(),
+        peer_count: remaining_count,
+        kind: "left".to_string(),
+    }) {
+        for tx in recipients {
+            let _ = tx.send(event_json.clone());
+        }
+    }
+}
+
+async fn discover_lan_ip() -> Option<String> {
+    let sock = tokio::net::UdpSocket::bind("0.0.0.0:0").await.ok()?;
+    sock.connect("8.8.8.8:80").await.ok()?;
     Some(sock.local_addr().ok()?.ip().to_string())
 }
 

@@ -538,6 +538,18 @@ impl AppState {
             .map(|p| p.profile_index)
             .map_err(|e| e.to_string())
     }
+
+    async fn effective_addon_profile_index(&self) -> Result<i32, String> {
+        let profile = ProfileRepository::new(self.db.clone())
+            .get_active_profile()
+            .await
+            .map_err(|e| e.to_string())?;
+        if profile.uses_primary_addons {
+            Ok(PRIMARY_PROFILE_INDEX)
+        } else {
+            Ok(profile.profile_index)
+        }
+    }
 }
 
 async fn init_or_get_p2p_runtime(
@@ -860,7 +872,7 @@ pub async fn addon_install(
         .await
         .map_err(|e| e.to_string())?;
 
-    let profile_index = state.active_profile_index().await?;
+    let profile_index = state.effective_addon_profile_index().await?;
     let repo = AddonRepository::new(state.db.clone());
     let existing = repo.list_addons(profile_index).await.map_err(|e| e.to_string())?;
     let next_order = existing
@@ -903,7 +915,7 @@ pub async fn addon_toggle(
     url: String,
     enabled: bool,
 ) -> Result<bool, String> {
-    let profile_index = state.active_profile_index().await?;
+    let profile_index = state.effective_addon_profile_index().await?;
     AddonRepository::new(state.db.clone())
         .set_addon_enabled(profile_index, &url, enabled)
         .await
@@ -912,7 +924,7 @@ pub async fn addon_toggle(
 
 #[tauri::command]
 pub async fn addon_remove(state: State<'_, AppState>, url: String) -> Result<bool, String> {
-    let profile_index = state.active_profile_index().await?;
+    let profile_index = state.effective_addon_profile_index().await?;
     AddonRepository::new(state.db.clone())
         .remove_addon(profile_index, &url)
         .await
@@ -924,7 +936,7 @@ pub async fn addon_reorder(
     state: State<'_, AppState>,
     ordered_urls: Vec<String>,
 ) -> Result<Vec<InstalledAddon>, String> {
-    let profile_index = state.active_profile_index().await?;
+    let profile_index = state.effective_addon_profile_index().await?;
     let repo = AddonRepository::new(state.db.clone());
     repo.reorder_addons(profile_index, &ordered_urls)
         .await
@@ -2281,7 +2293,10 @@ pub async fn diagnostics_summary(state: State<'_, AppState>) -> Result<Diagnosti
 
 #[tauri::command]
 pub async fn diagnostics_open_logs_folder(state: State<'_, AppState>) -> Result<(), String> {
-    open_directory(&state.log_dir)
+    let dir = state.log_dir.clone();
+    tokio::task::spawn_blocking(move || open_directory(&dir))
+        .await
+        .map_err(|e| format!("Failed to open logs folder task: {e}"))?
 }
 
 #[tauri::command]
@@ -2438,14 +2453,12 @@ pub async fn open_in_external_player(
         .get_typed_player_settings(profile_index)
         .await
         .map_err(|e| e.to_string())?;
-    let exe = resolve_external_player_exe(
-        &settings.external_player_preset,
-        settings.external_player_path.as_deref(),
-    )?;
-
+    let preset_clone = settings.external_player_preset.clone();
+    let custom_path_clone = settings.external_player_path.clone();
     let target_url = parsed.to_string();
     let preset_lower = settings.external_player_preset.trim().to_ascii_lowercase();
     tokio::task::spawn_blocking(move || {
+        let exe = resolve_external_player_exe(&preset_clone, custom_path_clone.as_deref())?;
         let mut cmd = std::process::Command::new(&exe);
         cmd.arg(&target_url);
         if preset_lower == "mpv" {
@@ -2930,7 +2943,7 @@ pub async fn app_check_update<R: Runtime>(app: AppHandle<R>) -> Result<UpdateChe
                         latest_version: current_version,
                         update_available: false,
                         release_url:
-                            "https://github.com/akashdh11/nuvio-rs/releases/latest".to_string(),
+                            "https://github.com/anshux1098/Nuvio-rs/releases/latest".to_string(),
                         download_url: None,
                         asset_name: None,
                         portable_url: None,
@@ -3087,11 +3100,13 @@ pub async fn downloads_start(
         }
     }
 
+    static DOWNLOAD_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
-    let id = format!("dl-{ts:x}");
+    let seq = DOWNLOAD_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let id = format!("dl-{ts:x}-{seq:x}");
     let fallback_name = if let (Some(s), Some(e)) = (input.season_number, input.episode_number) {
         format!("{} S{:02}E{:02}", input.title, s, e)
     } else {
@@ -3163,14 +3178,15 @@ pub async fn downloads_start(
 }
 
 #[tauri::command]
-pub async fn downloads_pause(
+pub async fn downloads_pause<R: Runtime>(
+    app: AppHandle<R>,
     state: State<'_, AppState>,
     id: String,
 ) -> Result<Option<OfflineDownloadRecord>, String> {
     let was_active = state.download_engine.pause(&id).await;
     let repo = DownloadsRepository::new(state.db.clone());
     if !was_active {
-        return repo
+        let updated = repo
             .update_state(
                 id,
                 DOWNLOAD_STATUS_PAUSED,
@@ -3181,7 +3197,11 @@ pub async fn downloads_pause(
                 None,
             )
             .await
-            .map_err(|e| e.to_string());
+            .map_err(|e| e.to_string())?;
+        if let Some(ref rec) = updated {
+            let _ = app.emit_to("main", DOWNLOADS_UPDATED_EVENT, rec);
+        }
+        return Ok(updated);
     }
     repo.get(id).await.map_err(|e| e.to_string())
 }
@@ -3241,23 +3261,24 @@ pub async fn downloads_resume(
 
 #[tauri::command]
 pub async fn downloads_remove(state: State<'_, AppState>, id: String) -> Result<bool, String> {
-    let was_active = state.download_engine.pause(&id).await;
-    if was_active {
-        tokio::time::sleep(Duration::from_millis(180)).await;
-    }
+    let _ = state
+        .download_engine
+        .pause_and_wait(&id, Duration::from_secs(2))
+        .await;
     let repo = DownloadsRepository::new(state.db.clone());
     let removed = repo.delete(&id).await.map_err(|e| e.to_string())?;
     let Some(record) = removed else {
         return Ok(false);
     };
     let path = PathBuf::from(record.file_path);
-    for _ in 0..5 {
+    for _ in 0..8 {
         match tokio::fs::remove_file(&path).await {
-            Ok(()) => break,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+            Ok(()) => return Ok(true),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(true),
             Err(_) => tokio::time::sleep(Duration::from_millis(120)).await,
         }
     }
+    tracing::warn!(path = %path.display(), "could not delete download file immediately (still in use)");
     Ok(true)
 }
 
@@ -3304,7 +3325,10 @@ pub async fn downloads_open_folder(state: State<'_, AppState>) -> Result<(), Str
     tokio::fs::create_dir_all(&state.downloads_dir)
         .await
         .map_err(|e| format!("Failed to create downloads folder: {e}"))?;
-    open_directory(&state.downloads_dir)
+    let dir = state.downloads_dir.clone();
+    tokio::task::spawn_blocking(move || open_directory(&dir))
+        .await
+        .map_err(|e| format!("Failed to open downloads folder task: {e}"))?
 }
 
 #[tauri::command]

@@ -404,7 +404,7 @@ export function PlayerOverlay({
   useEffect(() => {
     if (
       (targetEpisodesQueue && targetEpisodesQueue.length > 0) ||
-      targetContentType.toLowerCase() !== "series" ||
+      !["series", "tv", "anime"].includes(targetContentType.toLowerCase()) ||
       !targetContentId
     ) {
       return;
@@ -728,12 +728,19 @@ export function PlayerOverlay({
           nextP2pSessionId = p2p.session_id;
         }
 
+        if (!mountedRef.current || closedExplicitlyRef.current) {
+          if (nextP2pSessionId) {
+            void invoke("engine_stop_session", { sessionId: nextP2pSessionId }).catch(() => {});
+          }
+          return;
+        }
         onReplaceTarget({
           ...target,
           url: nextUrl,
           headers: nextHeaders,
           fallbackStreams: remaining,
           p2pSessionId: nextP2pSessionId,
+          localSessionId: null,
           preferredStreamHint: {
             preferP2p: !isHttp,
             resolution: nextStream.score?.resolution ?? targetPreferredHint?.resolution ?? null,
@@ -813,70 +820,75 @@ export function PlayerOverlay({
       });
     }
 
-    listen<{ event?: string; reason?: string; error?: string }>("mpv-event-main", (event) => {
-      if (!mounted) return;
-      const payload = event.payload;
-      if (!payload) return;
-      if (payload.event === "file-loaded") {
-        loadingNewStreamRef.current = false;
-        void invoke<PlayerSnapshot>("player_snapshot")
-          .then((fresh) => {
-            if (mounted && !loadingNewStreamRef.current) {
-              setSnapshot(fresh);
-            }
-          })
-          .catch(() => {});
-      } else if (
-        payload.event === "end-file" &&
-        (payload.reason === "error" || Boolean(payload.error))
-      ) {
-        loadingNewStreamRef.current = false;
-        void attemptFallbackStream({
-          code: "MPV_LOAD_FAILED",
-          message: payload.error || "Stream failed to load in player",
-          detail: activeUrlRef.current,
-          dll_search_paths: [],
-        });
-      }
-    })
-      .then((fn) => {
-        if (!mounted) {
-          fn();
-          return;
-        }
-        unlistenMpvEvent = fn;
-      })
-      .catch(() => {});
-
-    listen<PlayerSnapshot>("player://snapshot", (event) => {
-      if (!mounted) return;
-      if (loadingNewStreamRef.current) {
-        if (event.payload.duration_sec === 0) {
-          setSnapshot(event.payload);
-        }
-        return;
-      }
-      setSnapshot(event.payload);
-      if (event.payload.error) {
-        void attemptFallbackStream({
-          code: "MPV_RUNTIME_ERROR",
-          message: event.payload.error,
-          detail: "",
-          dll_search_paths: [],
-        });
-      }
-    })
-      .then((fn) => {
-        if (!mounted) {
-          fn();
-          return;
-        }
-        unlistenSnapshot = fn;
-      })
-      .catch(() => {});
-
     (async () => {
       try {
+        try {
+          const fn = await listen<{ event?: string; reason?: string; error?: string }>(
+            "mpv-event-main",
+            (event) => {
+              if (!mounted) return;
+              const payload = event.payload;
+              if (!payload) return;
+              if (payload.event === "file-loaded") {
+                loadingNewStreamRef.current = false;
+                void invoke<PlayerSnapshot>("player_snapshot")
+                  .then((fresh) => {
+                    if (mounted && !loadingNewStreamRef.current) {
+                      setSnapshot(fresh);
+                    }
+                  })
+                  .catch(() => {});
+              } else if (
+                payload.event === "end-file" &&
+                (payload.reason === "error" || Boolean(payload.error))
+              ) {
+                loadingNewStreamRef.current = false;
+                void attemptFallbackStream({
+                  code: "MPV_LOAD_FAILED",
+                  message: payload.error || "Stream failed to load in player",
+                  detail: activeUrlRef.current,
+                  dll_search_paths: [],
+                });
+              }
+            }
+          );
+          if (!mounted) {
+            fn();
+            return;
+          }
+          unlistenMpvEvent = fn;
+        } catch {
+          // Ignore listener errors outside Tauri
+        }
+
+        try {
+          const fn = await listen<PlayerSnapshot>("player://snapshot", (event) => {
+            if (!mounted) return;
+            if (loadingNewStreamRef.current) {
+              if (event.payload.duration_sec === 0) {
+                setSnapshot(event.payload);
+              }
+              return;
+            }
+            setSnapshot(event.payload);
+            if (event.payload.error) {
+              void attemptFallbackStream({
+                code: "MPV_RUNTIME_ERROR",
+                message: event.payload.error,
+                detail: "",
+                dll_search_paths: [],
+              });
+            }
+          });
+          if (!mounted) {
+            fn();
+            return;
+          }
+          unlistenSnapshot = fn;
+        } catch {
+          // Ignore listener errors outside Tauri
+        }
+
         await invoke<PlayerInitStatus>("player_init", {
           config: {
             graphics_profile: settings.graphics_profile,
@@ -1352,6 +1364,9 @@ export function PlayerOverlay({
             position_sec: Math.max(0, remote.position_sec),
           });
         }
+        if (remote.speed > 0 && Math.abs(current.speed - remote.speed) > 0.05) {
+          void sendCommand({ type: "set_speed", speed: remote.speed });
+        }
         showToast(
           `${payload.sender_name} synced ${remote.playing ? "▶" : "❚❚"} @ ${formatTime(remote.position_sec)}`
         );
@@ -1792,6 +1807,12 @@ export function PlayerOverlay({
           }
         }
 
+        if (!mountedRef.current || closedExplicitlyRef.current) {
+          if (nextP2pSessionId) {
+            void invoke("engine_stop_session", { sessionId: nextP2pSessionId }).catch(() => {});
+          }
+          return;
+        }
         setActivePopover(null);
         showToast("Switched stream source");
         onReplaceTarget({
@@ -1799,6 +1820,7 @@ export function PlayerOverlay({
           url: nextUrl,
           headers: nextHeaders,
           p2pSessionId: nextP2pSessionId,
+          localSessionId: null,
           resumePositionMs,
           preferredStreamHint: {
             preferP2p: !isHttp,
@@ -2024,6 +2046,12 @@ export function PlayerOverlay({
           )
           .slice(0, 5);
 
+        if (!mountedRef.current || closedExplicitlyRef.current) {
+          if (nextP2pSessionId) {
+            void invoke("engine_stop_session", { sessionId: nextP2pSessionId }).catch(() => {});
+          }
+          return;
+        }
         setActivePopover(null);
         onReplaceTarget({
           ...target,
@@ -2038,6 +2066,7 @@ export function PlayerOverlay({
           videoId: ep.videoId,
           imdbId: nextIdentity.imdbId,
           p2pSessionId: nextP2pSessionId,
+          localSessionId: null,
           backdrop: ep.backdrop ?? target.backdrop ?? null,
           seasonNumber: nextIdentity.season,
           episodeNumber: nextIdentity.episode,
@@ -2196,23 +2225,38 @@ export function PlayerOverlay({
   };
 
   useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      const el = event.target as HTMLElement | null;
-      if (
-        el &&
-        (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT")
-      ) {
-        return;
+    const isTextEditable = (targetEl: HTMLElement | null): boolean => {
+      if (!targetEl) return false;
+      if (targetEl.isContentEditable) return true;
+      if (targetEl.tagName === "TEXTAREA" || targetEl.tagName === "SELECT") return true;
+      if (targetEl.tagName === "INPUT") {
+        const inputType = (targetEl as HTMLInputElement).type?.toLowerCase();
+        return inputType !== "range" && inputType !== "checkbox" && inputType !== "button";
       }
+      return false;
+    };
+
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.ctrlKey || event.metaKey || event.altKey) return;
+      const el = event.target as HTMLElement | null;
+      const typing = isTextEditable(el);
       const ks = keyStateRef.current;
       if (event.code === "Escape") {
         event.preventDefault();
+        event.stopPropagation();
+        if (typing && el) {
+          el.blur();
+          return;
+        }
         if (activePopoverRef.current !== null) {
           setActivePopover(null);
         } else {
           void handleClose();
         }
-      } else if (
+        return;
+      }
+      if (typing) return;
+      if (
         event.shiftKey &&
         (event.key === "n" || event.key === "N") &&
         ks.nextEpisode &&
@@ -2230,7 +2274,12 @@ export function PlayerOverlay({
       ) {
         event.preventDefault();
         void handlePlayNextEpisode();
-      } else if (event.code === "Enter" && ks.activeSkipSegment && !ks.skipAutoHidden) {
+      } else if (
+        event.code === "Enter" &&
+        activePopoverRef.current === null &&
+        ks.activeSkipSegment &&
+        !ks.skipAutoHidden
+      ) {
         event.preventDefault();
         handleSkipSegment();
       } else if (event.code === "Space") {
@@ -2242,11 +2291,15 @@ export function PlayerOverlay({
       } else if (event.code === "ArrowLeft") {
         event.preventDefault();
         resetIdleTimer();
-        void sendCommand({ type: "seek_relative", delta_sec: -10 });
+        void sendCommand({ type: "seek_relative", delta_sec: -10 }).then((next) => {
+          if (next) broadcastWatchPartySync(next, next.paused, next.position_sec);
+        });
       } else if (event.code === "ArrowRight") {
         event.preventDefault();
         resetIdleTimer();
-        void sendCommand({ type: "seek_relative", delta_sec: 10 });
+        void sendCommand({ type: "seek_relative", delta_sec: 10 }).then((next) => {
+          if (next) broadcastWatchPartySync(next, next.paused, next.position_sec);
+        });
       } else if (event.key === "m" || event.key === "M") {
         event.preventDefault();
         resetIdleTimer();
@@ -2308,10 +2361,7 @@ export function PlayerOverlay({
 
     const onKeyUp = (event: KeyboardEvent) => {
       const el = event.target as HTMLElement | null;
-      if (
-        el &&
-        (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT")
-      ) {
+      if (isTextEditable(el)) {
         return;
       }
       if (event.code === "Space") {
@@ -2399,6 +2449,9 @@ export function PlayerOverlay({
 
   return (
     <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Video Player"
       onMouseMove={resetIdleTimer}
       onMouseDown={resetIdleTimer}
       className={`fixed inset-0 z-50 flex h-screen w-screen flex-col justify-between overflow-hidden bg-transparent ${
@@ -3451,6 +3504,7 @@ export function PlayerOverlay({
                       type="button"
                       onClick={() => {
                         void sendCommand({ type: "seek_absolute", position_sec: ch.time_sec });
+                        broadcastWatchPartySync(snapshotRef.current, snapshotRef.current.paused, ch.time_sec);
                         setActivePopover(null);
                       }}
                       className={`flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2 text-left text-xs transition ${
@@ -3526,6 +3580,7 @@ export function PlayerOverlay({
                       type="button"
                       onClick={() => {
                         void sendCommand({ type: "set_speed", speed: rate });
+                        broadcastWatchPartySync({ ...snapshotRef.current, speed: rate });
                         setActivePopover(null);
                       }}
                       className={`rounded-xl py-2 text-xs font-medium transition ${
@@ -3846,7 +3901,11 @@ export function PlayerOverlay({
 
               <button
                 type="button"
-                onClick={() => void sendCommand({ type: "seek_relative", delta_sec: -10 })}
+                onClick={() =>
+                  void sendCommand({ type: "seek_relative", delta_sec: -10 }).then((next) => {
+                    if (next) broadcastWatchPartySync(next, next.paused, next.position_sec);
+                  })
+                }
                 className="rounded-full bg-white/[0.08] px-3 py-1.5 text-xs font-medium text-white/85 transition hover:bg-white/[0.16]"
                 title="Seek -10s (ArrowLeft)"
               >
@@ -3855,7 +3914,11 @@ export function PlayerOverlay({
 
               <button
                 type="button"
-                onClick={() => void sendCommand({ type: "seek_relative", delta_sec: 10 })}
+                onClick={() =>
+                  void sendCommand({ type: "seek_relative", delta_sec: 10 }).then((next) => {
+                    if (next) broadcastWatchPartySync(next, next.paused, next.position_sec);
+                  })
+                }
                 className="rounded-full bg-white/[0.08] px-3 py-1.5 text-xs font-medium text-white/85 transition hover:bg-white/[0.16]"
                 title="Seek +10s (ArrowRight)"
               >

@@ -154,7 +154,7 @@ export function DownloadsView({ onPlayTarget }: DownloadsViewProps) {
         headers: null,
         title: item.title,
         subtitle:
-          item.season_number && item.episode_number
+          item.season_number !== null && item.episode_number !== null
             ? `S${item.season_number} E${item.episode_number}${item.episode_title ? ` · ${item.episode_title}` : ""}`
             : item.file_name,
         contentId: item.content_id,

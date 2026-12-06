@@ -40,6 +40,12 @@ jobs:
           if ([string]::IsNullOrWhiteSpace($conf.version)) {
             throw "Missing version in apps/nuvio-tauri/src-tauri/tauri.conf.json"
           }
+          if ($env:GITHUB_REF_NAME -match '^v(\d+\.\d+\.\d+.*)$') {
+            $tagVer = $Matches[1]
+            if ($conf.version -ne $tagVer) {
+              throw "Tag version '$tagVer' does not match tauri.conf.json version '$($conf.version)'!"
+            }
+          }
           "version=$($conf.version)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           Write-Host "Resolved app version: $($conf.version)"
 

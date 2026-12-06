@@ -1,18 +1,19 @@
 //! Asynchronous offline download transfer engine (HTTP Range resume & P2P stream saving).
 
 use std::collections::HashMap;
+use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::{mpsc, watch, Mutex, Semaphore};
 
 use crate::error::{EngineError, EngineResult};
 use crate::p2p::{P2pStartRequest, TorrentEngine};
 
-const PROGRESS_EMIT_BYTES: u64 = 256 * 1024;
-const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(300);
+const PROGRESS_EMIT_BYTES: u64 = 512 * 1024;
+const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(500);
 
 /// Lifecycle events emitted by [`DownloadEngine`] for persistent DB & UI updates.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,12 +61,19 @@ pub struct DownloadTransferRequest {
     pub p2p_temp_dir: PathBuf,
 }
 
-/// Manages background offline downloads with bounded concurrency and HTTP Range resume.
+#[derive(Clone)]
+struct ActiveTask {
+    cancel_tx: watch::Sender<bool>,
+    done_rx: watch::Receiver<bool>,
+}
+
+/// Manages background offline downloads with bounded concurrency and HTTP/P2P resume.
 #[derive(Clone)]
 pub struct DownloadEngine {
     http: reqwest_013::Client,
     p2p_engine: Arc<Mutex<Option<Arc<TorrentEngine>>>>,
-    active_tokens: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
+    p2p_download_lock: Arc<Mutex<()>>,
+    active_tasks: Arc<Mutex<HashMap<String, ActiveTask>>>,
     semaphore: Arc<Semaphore>,
     event_tx: mpsc::UnboundedSender<DownloadTransferEvent>,
 }
@@ -88,82 +96,117 @@ impl DownloadEngine {
         let engine = Self {
             http,
             p2p_engine: Arc::new(Mutex::new(None)),
-            active_tokens: Arc::new(Mutex::new(HashMap::new())),
+            p2p_download_lock: Arc::new(Mutex::new(())),
+            active_tasks: Arc::new(Mutex::new(HashMap::new())),
             semaphore: Arc::new(Semaphore::new(2)),
             event_tx,
         };
         (engine, event_rx)
     }
 
-    /// Queues a download transfer if not already active/queued.
+    /// Queues a download transfer, waiting briefly if an earlier cancellation for `id` is wrapping up.
     pub async fn enqueue(&self, req: DownloadTransferRequest) -> EngineResult<()> {
-        let cancel_rx = {
-            let mut guard = self.active_tokens.lock().await;
-            if guard.contains_key(&req.id) {
-                return Ok(());
+        let (cancel_rx, done_tx) = {
+            let mut guard = self.active_tasks.lock().await;
+            if let Some(existing) = guard.get(&req.id).cloned() {
+                if !*existing.cancel_tx.borrow() {
+                    return Ok(());
+                }
+                drop(guard);
+                let mut wait_rx = existing.done_rx;
+                let _ = tokio::time::timeout(Duration::from_secs(2), wait_rx.wait_for(|v| *v)).await;
+                guard = self.active_tasks.lock().await;
+                if guard.contains_key(&req.id) {
+                    return Ok(());
+                }
             }
-            let (tx, rx) = watch::channel(false);
-            guard.insert(req.id.clone(), tx);
-            rx
+            let (cancel_tx, cancel_rx) = watch::channel(false);
+            let (done_tx, done_rx) = watch::channel(false);
+            guard.insert(req.id.clone(), ActiveTask { cancel_tx, done_rx });
+            (cancel_rx, done_tx)
         };
 
         let engine = self.clone();
         tokio::spawn(async move {
             let mut cancel_wait = cancel_rx.clone();
             let _permit = tokio::select! {
-                _ = wait_cancelled(&mut cancel_wait) => {
+                _ = wait_flag(&mut cancel_wait) => {
                     let bytes = tokio::fs::metadata(&req.target_path).await.map(|m| m.len()).unwrap_or(0);
                     let _ = engine.event_tx.send(DownloadTransferEvent::Paused {
                         id: req.id.clone(),
                         bytes_downloaded: bytes,
                         total_bytes: None,
                     });
-                    engine.active_tokens.lock().await.remove(&req.id);
+                    engine.finish_task(&req.id, &done_tx).await;
                     return;
                 }
                 permit = engine.semaphore.acquire() => match permit {
                     Ok(p) => p,
                     Err(_) => {
-                        engine.active_tokens.lock().await.remove(&req.id);
+                        engine.finish_task(&req.id, &done_tx).await;
                         return;
                     }
                 }
             };
 
             if req.source_kind.eq_ignore_ascii_case("p2p") {
-                engine.run_p2p_download(req, cancel_rx).await;
+                engine.run_p2p_download(req, cancel_rx, done_tx).await;
             } else {
-                engine.run_http_download(req, cancel_rx).await;
+                engine.run_http_download(req, cancel_rx, done_tx).await;
             }
         });
 
         Ok(())
     }
 
+    async fn finish_task(&self, id: &str, done_tx: &watch::Sender<bool>) {
+        self.active_tasks.lock().await.remove(id);
+        let _ = done_tx.send(true);
+    }
+
     /// Requests pause/cancellation of an active or queued download.
     pub async fn pause(&self, id: &str) -> bool {
-        let guard = self.active_tokens.lock().await;
-        if let Some(tx) = guard.get(id) {
-            let _ = tx.send(true);
+        let guard = self.active_tasks.lock().await;
+        if let Some(task) = guard.get(id) {
+            let _ = task.cancel_tx.send(true);
             true
         } else {
             false
         }
     }
 
+    /// Requests pause/cancellation and waits up to `timeout` for the task & file handle to exit cleanly.
+    pub async fn pause_and_wait(&self, id: &str, timeout: Duration) -> bool {
+        let task_opt = {
+            let guard = self.active_tasks.lock().await;
+            guard.get(id).cloned()
+        };
+        let Some(mut task) = task_opt else {
+            return false;
+        };
+        let _ = task.cancel_tx.send(true);
+        let _ = tokio::time::timeout(timeout, wait_flag(&mut task.done_rx)).await;
+        true
+    }
+
     /// Cancels all active downloads cleanly on shutdown.
     pub async fn cancel_all(&self) {
-        let guard = self.active_tokens.lock().await;
-        for tx in guard.values() {
-            let _ = tx.send(true);
+        let tasks: Vec<ActiveTask> = {
+            let guard = self.active_tasks.lock().await;
+            guard.values().cloned().collect()
+        };
+        for task in &tasks {
+            let _ = task.cancel_tx.send(true);
         }
-        drop(guard);
+        for mut task in tasks {
+            let _ = tokio::time::timeout(Duration::from_millis(400), wait_flag(&mut task.done_rx)).await;
+        }
         if let Some(p2p) = self.p2p_engine.lock().await.take() {
             let _ = p2p.stop_all().await;
         }
     }
 
-    /// Computes total disk bytes used in `dir`.
+    /// Computes total disk bytes used in `dir` (excluding internal `.p2p_tmp` staging directory).
     pub async fn directory_size_bytes(dir: impl AsRef<Path>) -> EngineResult<u64> {
         let path = dir.as_ref().to_path_buf();
         tokio::task::spawn_blocking(move || dir_size_sync(&path))
@@ -181,10 +224,15 @@ impl DownloadEngine {
         Ok(created)
     }
 
-    async fn run_http_download(&self, req: DownloadTransferRequest, cancel_rx: watch::Receiver<bool>) {
+    async fn run_http_download(
+        &self,
+        req: DownloadTransferRequest,
+        cancel_rx: watch::Receiver<bool>,
+        done_tx: watch::Sender<bool>,
+    ) {
         let id = req.id.clone();
         let outcome = self.execute_http_transfer(&req, cancel_rx).await;
-        self.active_tokens.lock().await.remove(&id);
+        self.finish_task(&id, &done_tx).await;
 
         match outcome {
             Ok(TransferEnd::Completed {
@@ -254,7 +302,7 @@ impl DownloadEngine {
         }
 
         let mut resp = tokio::select! {
-            _ = wait_cancelled(&mut cancel_rx) => {
+            _ = wait_flag(&mut cancel_rx) => {
                 return Ok(TransferEnd::Paused { bytes_downloaded: existing_bytes, total_bytes: None });
             }
             res = builder.send() => res.map_err(|e| (existing_bytes, None, format!("HTTP request failed: {e}")))?,
@@ -263,36 +311,50 @@ impl DownloadEngine {
         let status = resp.status();
         let (mut downloaded, total_bytes, mut file) =
             if status == reqwest_013::StatusCode::PARTIAL_CONTENT && existing_bytes > 0 {
-                let total = parse_content_range_total(
+                let (range_start, total) = parse_content_range(
                     resp.headers()
                         .get(reqwest_013::header::CONTENT_RANGE)
                         .and_then(|v| v.to_str().ok()),
-                )
-                .or_else(|| resp.content_length().map(|len| existing_bytes + len));
-                let file = tokio::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&req.target_path)
-                    .await
-                    .map_err(|e| {
-                        (
-                            existing_bytes,
-                            total,
-                            format!("failed to open download file: {e}"),
-                        )
-                    })?;
-                (existing_bytes, total, file)
+                );
+                let total = total.or_else(|| resp.content_length().map(|len| existing_bytes + len));
+                if range_start == Some(existing_bytes) || range_start.is_none() {
+                    let file = tokio::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(&req.target_path)
+                        .await
+                        .map_err(|e| {
+                            (
+                                existing_bytes,
+                                total,
+                                format!("failed to open download file: {e}"),
+                            )
+                        })?;
+                    (existing_bytes, total, file)
+                } else if range_start == Some(0) {
+                    let file = tokio::fs::File::create(&req.target_path)
+                        .await
+                        .map_err(|e| (0, total, format!("failed to recreate download file: {e}")))?;
+                    (0u64, total, file)
+                } else {
+                    return Err((
+                        existing_bytes,
+                        total,
+                        "server returned mismatched Content-Range start offset".to_string(),
+                    ));
+                }
             } else if status == reqwest_013::StatusCode::RANGE_NOT_SATISFIABLE && existing_bytes > 0
             {
-                if let Some(total) = parse_content_range_total(
+                let (_, total) = parse_content_range(
                     resp.headers()
                         .get(reqwest_013::header::CONTENT_RANGE)
                         .and_then(|v| v.to_str().ok()),
-                ) {
-                    if total == existing_bytes {
+                );
+                if let Some(total_len) = total {
+                    if total_len == existing_bytes {
                         return Ok(TransferEnd::Completed {
                             bytes_downloaded: existing_bytes,
-                            total_bytes: Some(total),
+                            total_bytes: Some(total_len),
                         });
                     }
                 }
@@ -326,7 +388,7 @@ impl DownloadEngine {
 
         loop {
             let chunk = tokio::select! {
-                _ = wait_cancelled(&mut cancel_rx) => {
+                _ = wait_flag(&mut cancel_rx) => {
                     let _ = file.flush().await;
                     return Ok(TransferEnd::Paused { bytes_downloaded: downloaded, total_bytes });
                 }
@@ -342,7 +404,7 @@ impl DownloadEngine {
             downloaded += bytes.len() as u64;
 
             if downloaded.saturating_sub(last_emit_bytes) >= PROGRESS_EMIT_BYTES
-                || last_emit_time.elapsed() >= PROGRESS_EMIT_INTERVAL
+                && last_emit_time.elapsed() >= PROGRESS_EMIT_INTERVAL
             {
                 last_emit_bytes = downloaded;
                 last_emit_time = Instant::now();
@@ -364,10 +426,15 @@ impl DownloadEngine {
         })
     }
 
-    async fn run_p2p_download(&self, req: DownloadTransferRequest, cancel_rx: watch::Receiver<bool>) {
+    async fn run_p2p_download(
+        &self,
+        req: DownloadTransferRequest,
+        cancel_rx: watch::Receiver<bool>,
+        done_tx: watch::Sender<bool>,
+    ) {
         let id = req.id.clone();
         let outcome = self.execute_p2p_transfer(&req, cancel_rx).await;
-        self.active_tokens.lock().await.remove(&id);
+        self.finish_task(&id, &done_tx).await;
 
         match outcome {
             Ok(TransferEnd::Completed {
@@ -406,10 +473,23 @@ impl DownloadEngine {
         req: &DownloadTransferRequest,
         mut cancel_rx: watch::Receiver<bool>,
     ) -> Result<TransferEnd, (u64, Option<u64>, String)> {
+        let _p2p_guard = tokio::select! {
+            _ = wait_flag(&mut cancel_rx) => {
+                let bytes = tokio::fs::metadata(&req.target_path).await.map(|m| m.len()).unwrap_or(0);
+                return Ok(TransferEnd::Paused { bytes_downloaded: bytes, total_bytes: None });
+            }
+            g = self.p2p_download_lock.lock() => g,
+        };
+
+        let existing_bytes = tokio::fs::metadata(&req.target_path)
+            .await
+            .map(|m| m.len())
+            .unwrap_or(0);
+
         let p2p = self
             .get_or_init_p2p(&req.p2p_temp_dir)
             .await
-            .map_err(|e| (0, None, e.to_string()))?;
+            .map_err(|e| (existing_bytes, None, e.to_string()))?;
 
         let start_req = P2pStartRequest {
             magnet_uri: req
@@ -424,8 +504,11 @@ impl DownloadEngine {
         };
 
         let handle = tokio::select! {
-            _ = wait_cancelled(&mut cancel_rx) => return Ok(TransferEnd::Paused { bytes_downloaded: 0, total_bytes: None }),
-            res = p2p.start_stream(start_req) => res.map_err(|e| (0, None, e.to_string()))?,
+            _ = wait_flag(&mut cancel_rx) => {
+                let _ = p2p.stop_all().await;
+                return Ok(TransferEnd::Paused { bytes_downloaded: existing_bytes, total_bytes: None });
+            }
+            res = p2p.start_stream(start_req) => res.map_err(|e| (existing_bytes, None, e.to_string()))?,
         };
 
         let opened = p2p.open_stream(&handle.session_id).await;
@@ -433,30 +516,59 @@ impl DownloadEngine {
             Ok(res) => res,
             Err(err) => {
                 let _ = p2p.stop_session(&handle.session_id).await;
-                return Err((0, None, err.to_string()));
+                return Err((existing_bytes, None, err.to_string()));
             }
         };
+
+        let total_bytes = (file_len > 0).then_some(file_len);
+        if file_len > 0 && existing_bytes >= file_len {
+            let _ = p2p.stop_session(&handle.session_id).await;
+            return Ok(TransferEnd::Completed {
+                bytes_downloaded: existing_bytes,
+                total_bytes: Some(file_len),
+            });
+        }
 
         if let Some(parent) = req.target_path.parent() {
             if let Err(e) = tokio::fs::create_dir_all(parent).await {
                 let _ = p2p.stop_session(&handle.session_id).await;
                 return Err((
-                    0,
-                    Some(file_len),
+                    existing_bytes,
+                    total_bytes,
                     format!("failed to create download directory: {e}"),
                 ));
             }
         }
 
-        let mut file = match tokio::fs::File::create(&req.target_path).await {
-            Ok(f) => f,
-            Err(e) => {
+        let (mut file, mut downloaded) = if existing_bytes > 0 {
+            if let Err(e) = reader.seek(SeekFrom::Start(existing_bytes)).await {
                 let _ = p2p.stop_session(&handle.session_id).await;
-                return Err((0, Some(file_len), format!("failed to create target file: {e}")));
+                return Err((
+                    existing_bytes,
+                    total_bytes,
+                    format!("failed to seek P2P resume offset: {e}"),
+                ));
             }
+            let f = tokio::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&req.target_path)
+                .await
+                .map_err(|e| {
+                    (
+                        existing_bytes,
+                        total_bytes,
+                        format!("failed to open resume file: {e}"),
+                    )
+                })?;
+            (f, existing_bytes)
+        } else {
+            let f = tokio::fs::File::create(&req.target_path).await.map_err(|e| {
+                (0, total_bytes, format!("failed to create target file: {e}"))
+            })?;
+            (f, 0u64)
         };
 
-        let total_bytes = (file_len > 0).then_some(file_len);
         let _ = self.event_tx.send(DownloadTransferEvent::Started {
             id: req.id.clone(),
             total_bytes,
@@ -464,13 +576,12 @@ impl DownloadEngine {
         });
 
         let mut buf = vec![0u8; 64 * 1024];
-        let mut downloaded: u64 = 0;
-        let mut last_emit_bytes = 0u64;
+        let mut last_emit_bytes = downloaded;
         let mut last_emit_time = Instant::now();
 
         loop {
             let n = tokio::select! {
-                _ = wait_cancelled(&mut cancel_rx) => {
+                _ = wait_flag(&mut cancel_rx) => {
                     let _ = file.flush().await;
                     let _ = p2p.stop_session(&handle.session_id).await;
                     return Ok(TransferEnd::Paused { bytes_downloaded: downloaded, total_bytes });
@@ -494,7 +605,7 @@ impl DownloadEngine {
             downloaded += n as u64;
 
             if downloaded.saturating_sub(last_emit_bytes) >= PROGRESS_EMIT_BYTES
-                || last_emit_time.elapsed() >= PROGRESS_EMIT_INTERVAL
+                && last_emit_time.elapsed() >= PROGRESS_EMIT_INTERVAL
             {
                 last_emit_bytes = downloaded;
                 last_emit_time = Instant::now();
@@ -516,7 +627,7 @@ impl DownloadEngine {
     }
 }
 
-async fn wait_cancelled(rx: &mut watch::Receiver<bool>) {
+async fn wait_flag(rx: &mut watch::Receiver<bool>) {
     if *rx.borrow() {
         return;
     }
@@ -534,13 +645,28 @@ enum TransferEnd {
     },
 }
 
-fn parse_content_range_total(header_val: Option<&str>) -> Option<u64> {
-    let (_, total_part) = header_val?.trim().split_once('/')?;
-    let trimmed = total_part.trim();
-    if trimmed == "*" {
-        return None;
-    }
-    trimmed.parse::<u64>().ok()
+fn parse_content_range(header_val: Option<&str>) -> (Option<u64>, Option<u64>) {
+    let Some(raw) = header_val else {
+        return (None, None);
+    };
+    let Some((range_spec, total_part)) = raw.trim().split_once('/') else {
+        return (None, None);
+    };
+    let total = {
+        let t = total_part.trim();
+        if t == "*" {
+            None
+        } else {
+            t.parse::<u64>().ok()
+        }
+    };
+    let start = range_spec
+        .trim()
+        .strip_prefix("bytes")
+        .map(str::trim)
+        .and_then(|s| s.split_once('-'))
+        .and_then(|(start_str, _)| start_str.trim().parse::<u64>().ok());
+    (start, total)
 }
 
 fn dir_size_sync(path: &Path) -> EngineResult<u64> {
@@ -550,6 +676,9 @@ fn dir_size_sync(path: &Path) -> EngineResult<u64> {
     let mut total = 0u64;
     for entry in std::fs::read_dir(path)? {
         let entry = entry?;
+        if entry.file_name() == ".p2p_tmp" {
+            continue;
+        }
         let meta = entry.metadata()?;
         if meta.is_file() {
             total = total.saturating_add(meta.len());
@@ -572,11 +701,14 @@ mod tests {
     };
 
     #[test]
-    fn parses_content_range_total_safely() {
-        assert_eq!(parse_content_range_total(Some("bytes 100-199/500")), Some(500));
-        assert_eq!(parse_content_range_total(Some("bytes */1024")), Some(1024));
-        assert_eq!(parse_content_range_total(Some("bytes 0-10/*")), None);
-        assert_eq!(parse_content_range_total(None), None);
+    fn parses_content_range_start_and_total_safely() {
+        assert_eq!(
+            parse_content_range(Some("bytes 100-199/500")),
+            (Some(100), Some(500))
+        );
+        assert_eq!(parse_content_range(Some("bytes */1024")), (None, Some(1024)));
+        assert_eq!(parse_content_range(Some("bytes 0-10/*")), (Some(0), None));
+        assert_eq!(parse_content_range(None), (None, None));
     }
 
     #[tokio::test]
@@ -603,7 +735,12 @@ mod tests {
                                             StatusCode::PARTIAL_CONTENT,
                                             [(
                                                 header::CONTENT_RANGE,
-                                                format!("bytes {}-{}/{}", start, data.len() - 1, data.len()),
+                                                format!(
+                                                    "bytes {}-{}/{}",
+                                                    start,
+                                                    data.len() - 1,
+                                                    data.len()
+                                                ),
                                             )],
                                             Body::from(slice),
                                         )

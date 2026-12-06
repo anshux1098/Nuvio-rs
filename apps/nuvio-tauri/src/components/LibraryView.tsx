@@ -106,8 +106,13 @@ export function LibraryView({
     .filter((item) => {
       if (filterType === "all") return true;
       if (filterType === "unwatched") {
-        const prefix = `${item.content_id}_`;
-        return !watchedKeys.some((k) => k === item.content_id || k.startsWith(prefix));
+        if (item.content_type.toLowerCase() === "movie") {
+          return !watchedKeys.includes(item.content_id);
+        }
+        return !watchedKeys.includes(item.content_id);
+      }
+      if (filterType === "series") {
+        return ["series", "tv", "anime"].includes(item.content_type.toLowerCase());
       }
       return item.content_type.toLowerCase() === filterType;
     })
@@ -158,14 +163,26 @@ export function LibraryView({
       if (/^https?:\/\//i.test(raw)) {
         let headers: Record<string, string> | null = null;
         if (openAuthUser.trim() || openAuthPass.trim()) {
-          const token = btoa(`${openAuthUser}:${openAuthPass}`);
+          const rawCreds = `${openAuthUser}:${openAuthPass}`;
+          const bytes = new TextEncoder().encode(rawCreds);
+          let binary = "";
+          bytes.forEach((b) => {
+            binary += String.fromCharCode(b);
+          });
+          const token = btoa(binary);
           headers = { Authorization: `Basic ${token}` };
         }
         const fileName = raw.split("/").pop()?.split("?")[0] || "Network Stream";
+        let decodedTitle = fileName;
+        try {
+          decodedTitle = decodeURIComponent(fileName);
+        } catch {
+          decodedTitle = fileName;
+        }
         onPlayTarget({
           url: raw,
           headers,
-          title: decodeURIComponent(fileName),
+          title: decodedTitle,
           subtitle: "Network / WebDAV Stream",
           contentId: "",
           contentType: "movie",
@@ -334,7 +351,9 @@ export function LibraryView({
 
       {filtered.length === 0 ? (
         <div className="apple-glass rounded-2xl p-10 text-center text-sm text-white/55">
-          Your library is empty. Open any title and click &ldquo;Add to Library&rdquo;.
+          {items.length === 0
+            ? 'Your library is empty. Open any title and click "Add to Library".'
+            : "No saved items match the active filter."}
         </div>
       ) : (
         <div className="grid grid-cols-2 gap-6 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6">

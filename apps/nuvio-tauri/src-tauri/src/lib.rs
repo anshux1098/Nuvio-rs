@@ -129,11 +129,16 @@ pub fn run() {
         })
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { .. } = event {
+                static CLOSE_ONCE: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                if CLOSE_ONCE.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    return;
+                }
                 let app_handle = window.app_handle().clone();
                 tauri::async_runtime::spawn(async move {
                     let _ = destroy_player_if_initialized(&app_handle).await;
                     if let Some(discord) = app_handle.try_state::<DiscordRpcController>() {
-                        discord.clear();
+                        discord.clear_async().await;
                     }
                     app_handle.state::<AppState>().shutdown().await;
                 });
@@ -229,7 +234,7 @@ pub fn run() {
                 let _ = tokio::time::timeout(std::time::Duration::from_secs(3), async {
                     let _ = destroy_player_if_initialized(app_handle).await;
                     if let Some(discord) = app_handle.try_state::<DiscordRpcController>() {
-                        discord.clear();
+                        discord.clear_async().await;
                     }
                     app_handle.state::<AppState>().shutdown().await;
                 })
