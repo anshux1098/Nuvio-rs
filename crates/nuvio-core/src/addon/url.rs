@@ -213,15 +213,26 @@ pub fn build_catalog_url(
     )
 }
 
-/// Constructs an episode video ID (`<contentId>:<season>:<episode>`) when season and episode are present.
+/// Constructs an episode video ID (`<contentId>:<season>:<episode>`, or `<prefix>:<id>:<episode>`
+/// for 2-part `kitsu:` / `mal:` / `anilist:` anime IDs).
 pub fn build_episode_video_id(
     content_id: &str,
     season: Option<u32>,
     episode: Option<u32>,
 ) -> String {
+    let trimmed = content_id.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if (lower.starts_with("kitsu:") || lower.starts_with("mal:") || lower.starts_with("anilist:"))
+        && trimmed.split(':').count() == 2
+    {
+        return match episode {
+            Some(e) => format!("{trimmed}:{e}"),
+            None => trimmed.to_string(),
+        };
+    }
     match (season, episode) {
-        (Some(s), Some(e)) => format!("{content_id}:{s}:{e}"),
-        _ => content_id.to_string(),
+        (Some(s), Some(e)) => format!("{trimmed}:{s}:{e}"),
+        _ => trimmed.to_string(),
     }
 }
 

@@ -132,7 +132,20 @@ export function useSpatialNav({ enabled, containerRef, onEscape }: UseSpatialNav
       }
     };
 
+    const isContainerVisible = () => {
+      const container = containerRef?.current;
+      return !container || container.getClientRects().length > 0;
+    };
+
+    const hasExternalModal = () => {
+      const modal = document.querySelector('[aria-modal="true"]');
+      if (!modal) return false;
+      const container = containerRef?.current;
+      return !container || !container.contains(modal);
+    };
+
     const onKeyDown = (event: KeyboardEvent) => {
+      if (!isContainerVisible() || hasExternalModal()) return;
       if (isTypingTarget(event.target)) return;
       if (event.metaKey || event.ctrlKey || event.altKey) return;
 
@@ -165,6 +178,7 @@ export function useSpatialNav({ enabled, containerRef, onEscape }: UseSpatialNav
         case "Escape":
           if (onEscape) {
             event.preventDefault();
+            event.stopPropagation();
             onEscape();
           }
           break;
@@ -185,7 +199,7 @@ export function useSpatialNav({ enabled, containerRef, onEscape }: UseSpatialNav
         return;
       }
 
-      if (now - lastActionAt >= GAMEPAD_REPEAT_MS) {
+      if (isContainerVisible() && !hasExternalModal() && now - lastActionAt >= GAMEPAD_REPEAT_MS) {
         const up = activePad.buttons[12]?.pressed || (activePad.axes[1] ?? 0) < -STICK_DEADZONE;
         const down = activePad.buttons[13]?.pressed || (activePad.axes[1] ?? 0) > STICK_DEADZONE;
         const left = activePad.buttons[14]?.pressed || (activePad.axes[0] ?? 0) < -STICK_DEADZONE;

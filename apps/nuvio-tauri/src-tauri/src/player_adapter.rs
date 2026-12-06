@@ -50,6 +50,7 @@ pub struct PlayerSessionState {
 struct PlayerSessionInner {
     initialized: bool,
     aspect_mode: AspectMode,
+    custom_headers_active: bool,
     last_error: Option<String>,
     last_emitted_snapshot: Option<PlayerSnapshot>,
 }
@@ -101,6 +102,48 @@ fn sanitize_http_headers(
         out.push(format!("{key}: {val}"));
     }
     Ok(out)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MpvHeaderOp {
+    SetStringProp(&'static str, String),
+    AppendHeaderField(String),
+}
+
+/// Translates sanitized `"Key: Value"` headers into scalar-only `libmpv` operations
+/// (`libmpv-wrapper` rejects array `Value`s in `set_property`).
+fn plan_mpv_header_ops(header_list: &[String], had_custom_headers: bool) -> Vec<MpvHeaderOp> {
+    let mut ops = Vec::new();
+    if !had_custom_headers && header_list.is_empty() {
+        return ops;
+    }
+
+    ops.push(MpvHeaderOp::SetStringProp(
+        "http-header-fields",
+        String::new(),
+    ));
+    let mut has_referer = false;
+
+    for header in header_list {
+        if let Some((k, v)) = header.split_once(':') {
+            let val = v.trim();
+            if k.trim().eq_ignore_ascii_case("user-agent") {
+                ops.push(MpvHeaderOp::SetStringProp("user-agent", val.to_string()));
+                continue;
+            }
+            if k.trim().eq_ignore_ascii_case("referer") {
+                has_referer = true;
+                ops.push(MpvHeaderOp::SetStringProp("referrer", val.to_string()));
+                continue;
+            }
+        }
+        ops.push(MpvHeaderOp::AppendHeaderField(header.clone()));
+    }
+
+    if had_custom_headers && !has_referer {
+        ops.push(MpvHeaderOp::SetStringProp("referrer", String::new()));
+    }
+    ops
 }
 
 fn should_emit_snapshot(last: &Option<PlayerSnapshot>, next: &PlayerSnapshot) -> bool {
@@ -183,7 +226,21 @@ impl PlayerSessionState {
             guard.initialized = initialized;
             if !initialized {
                 guard.last_emitted_snapshot = None;
+                guard.custom_headers_active = false;
             }
+        }
+    }
+
+    fn custom_headers_active(&self) -> bool {
+        self.inner
+            .lock()
+            .map(|guard| guard.custom_headers_active)
+            .unwrap_or(false)
+    }
+
+    fn set_custom_headers_active(&self, active: bool) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.custom_headers_active = active;
         }
     }
 
@@ -205,6 +262,9 @@ impl PlayerSessionState {
             })
             .unwrap_or(true);
         if changed {
+            if !self.is_initialized() {
+                return false;
+            }
             let _ = app.emit_to(MAIN_WINDOW_LABEL, PLAYER_SNAPSHOT_EVENT, snapshot);
             if let Some(smtc) = app.try_state::<SmtcController>() {
                 smtc.set_playback(snapshot.paused, snapshot.position_sec, false);
@@ -264,18 +324,8 @@ pub fn build_mpv_config(launch_config: &MpvLaunchConfig) -> Result<MpvConfig, St
     let payload = json!({
         "initialOptions": launch_config.to_mpv_options(),
         "observedProperties": {
-            "time-pos": "double",
-            "duration": "double",
-            "demuxer-cache-duration": "double",
-            "pause": "flag",
-            "volume": "double",
-            "mute": "flag",
-            "speed": "double",
             "track-list": "string",
             "chapter-list": "string",
-            "aid": "string",
-            "sid": "string",
-            "sub-delay": "double",
             "eof-reached": "flag"
         }
     });
@@ -537,8 +587,14 @@ fn start_snapshot_emitter<R: Runtime>(app: AppHandle<R>) {
             if !session.is_initialized() {
                 break;
             }
+            if cancel.is_cancelled() || !session.is_initialized() {
+                break;
+            }
             match query_snapshot(&app, &session).await {
                 Ok(snapshot) => {
+                    if cancel.is_cancelled() || !session.is_initialized() {
+                        break;
+                    }
                     session.emit_snapshot_if_changed(&app, &snapshot);
                     if !snapshot.paused && last_telemetry_at.elapsed() >= TELEMETRY_INTERVAL {
                         last_telemetry_at = Instant::now();
@@ -586,6 +642,17 @@ async fn query_snapshot<R: Runtime>(
                 .and_then(|v| v.as_bool())
                 .unwrap_or(default)
         };
+        let paused = match mpv.get_property(
+            "pause".to_string(),
+            "flag".to_string(),
+            MAIN_WINDOW_LABEL,
+        ) {
+            Ok(val) => val.as_bool().unwrap_or(true),
+            Err(err @ tauri_plugin_libmpv::Error::InstanceNotFound(_)) => {
+                return Err(err);
+            }
+            Err(_) => true,
+        };
 
         let position_sec = get_f64("time-pos", 0.0).max(0.0);
         let duration_sec = get_f64("duration", 0.0).max(0.0);
@@ -595,7 +662,6 @@ async fn query_snapshot<R: Runtime>(
         } else {
             position_sec + cache_ahead
         };
-        let paused = get_bool("pause", true);
         let volume = clamp_volume(get_f64("volume", 100.0));
         let muted = get_bool("mute", false);
         let speed = clamp_speed(get_f64("speed", 1.0));
@@ -735,6 +801,8 @@ pub async fn player_command<R: Runtime>(
         PlayerCommand::SetAspectMode { mode } => Some(*mode),
         _ => None,
     };
+    let headers_active_to_persist = validated_headers.as_ref().map(|list| !list.is_empty());
+    let had_custom_headers = state.custom_headers_active();
     let current_aspect = state.aspect_mode();
 
     run_mpv_blocking(move || {
@@ -753,7 +821,20 @@ pub async fn player_command<R: Runtime>(
                 tracing::info!("[nuvio-player] LoadUrl target={sanitized_target}");
                 let (keepaspect, panscan) = current_aspect.mpv_properties();
                 let header_list = validated_headers.unwrap_or_default();
-                mpv.set_property("http-header-fields", &json!(header_list), MAIN_WINDOW_LABEL)?;
+                for op in plan_mpv_header_ops(&header_list, had_custom_headers) {
+                    match op {
+                        MpvHeaderOp::SetStringProp(prop, val) => {
+                            mpv.set_property(prop, &json!(val), MAIN_WINDOW_LABEL)?;
+                        }
+                        MpvHeaderOp::AppendHeaderField(header) => {
+                            mpv.command(
+                                "change-list",
+                                &vec![json!("http-header-fields"), json!("append"), json!(header)],
+                                MAIN_WINDOW_LABEL,
+                            )?;
+                        }
+                    }
+                }
                 mpv.set_property("keepaspect", &json!(keepaspect), MAIN_WINDOW_LABEL)?;
                 mpv.set_property("panscan", &json!(panscan), MAIN_WINDOW_LABEL)?;
                 mpv.set_property("video-unscaled", &json!("no"), MAIN_WINDOW_LABEL)?;
@@ -852,6 +933,9 @@ pub async fn player_command<R: Runtime>(
     if let Some(mode) = aspect_to_persist {
         state.set_aspect_mode(mode);
     }
+    if let Some(active) = headers_active_to_persist {
+        state.set_custom_headers_active(active);
+    }
     state.set_last_error(None);
 
     let snapshot = query_snapshot(&app, &state).await?;
@@ -914,8 +998,9 @@ mod tests {
     use nuvio_player::{MpvLaunchConfig, PlayerSnapshot};
 
     use super::{
-        build_mpv_config, map_mpv_error, map_track_selection_command, resolve_active_track_id,
-        sanitize_http_headers, should_emit_snapshot, validate_playable_url,
+        build_mpv_config, map_mpv_error, map_track_selection_command, plan_mpv_header_ops,
+        resolve_active_track_id, sanitize_http_headers, should_emit_snapshot,
+        validate_playable_url, MpvHeaderOp,
     };
 
     #[test]
@@ -1103,5 +1188,33 @@ mod tests {
         let mut bad_headers = std::collections::BTreeMap::new();
         bad_headers.insert("Referer".to_string(), "https://evil\r\nX-Injected: 1".to_string());
         assert!(sanitize_http_headers(Some(&bad_headers)).is_err());
+    }
+
+    #[test]
+    fn plans_scalar_mpv_header_ops_without_json_arrays() {
+        assert!(plan_mpv_header_ops(&[], false).is_empty());
+
+        assert_eq!(
+            plan_mpv_header_ops(&[], true),
+            vec![
+                MpvHeaderOp::SetStringProp("http-header-fields", String::new()),
+                MpvHeaderOp::SetStringProp("referrer", String::new()),
+            ]
+        );
+
+        let custom = vec![
+            "User-Agent: Nuvio/2.0".to_string(),
+            "Referer: https://cdn.example/".to_string(),
+            "Authorization: Bearer tok123".to_string(),
+        ];
+        assert_eq!(
+            plan_mpv_header_ops(&custom, false),
+            vec![
+                MpvHeaderOp::SetStringProp("http-header-fields", String::new()),
+                MpvHeaderOp::SetStringProp("user-agent", "Nuvio/2.0".to_string()),
+                MpvHeaderOp::SetStringProp("referrer", "https://cdn.example/".to_string()),
+                MpvHeaderOp::AppendHeaderField("Authorization: Bearer tok123".to_string()),
+            ]
+        );
     }
 }

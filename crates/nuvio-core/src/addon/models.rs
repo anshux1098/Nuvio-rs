@@ -143,6 +143,21 @@ where
     Ok(Option::<Vec<T>>::deserialize(deserializer)?.unwrap_or_default())
 }
 
+fn deserialize_map_null_default<'de, D>(deserializer: D) -> Result<BTreeMap<String, String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<BTreeMap<String, String>>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+fn deserialize_struct_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 // ---------------------------------------------------------------------------
 // Manifest
 // ---------------------------------------------------------------------------
@@ -239,17 +254,45 @@ impl ManifestCatalog {
         let has_search = self
             .extra
             .iter()
-            .any(|e| e.name.eq_ignore_ascii_case("search"));
+            .any(|e| e.name.eq_ignore_ascii_case("search"))
+            || self
+                .extra_required
+                .iter()
+                .any(|name| name.trim().eq_ignore_ascii_case("search"));
         let other_required = self
             .extra
             .iter()
-            .any(|e| !e.name.eq_ignore_ascii_case("search") && e.is_required);
+            .any(|e| !e.name.eq_ignore_ascii_case("search") && e.is_required)
+            || self.extra_required.iter().any(|name| {
+                let n = name.trim();
+                !n.is_empty() && !n.eq_ignore_ascii_case("search")
+            });
         has_search && !other_required
     }
 
     /// Discover catalogs do not require `search`, have no unknown required extras,
     /// and only allow required `genre` when `options` is non-empty.
     pub fn is_discover_catalog(&self) -> bool {
+        for req_name in &self.extra_required {
+            let trimmed = req_name.trim();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("skip") {
+                continue;
+            }
+            if trimmed.eq_ignore_ascii_case("search") {
+                return false;
+            }
+            if trimmed.eq_ignore_ascii_case("genre") {
+                let has_genre_opts = self
+                    .extra
+                    .iter()
+                    .any(|e| e.name.eq_ignore_ascii_case("genre") && !e.options.is_empty());
+                if !has_genre_opts {
+                    return false;
+                }
+                continue;
+            }
+            return false;
+        }
         for extra in &self.extra {
             if !extra.is_required {
                 continue;
@@ -330,6 +373,7 @@ pub struct Manifest {
     pub resources: Vec<ManifestResource>,
     #[serde(deserialize_with = "deserialize_vec_null_default")]
     pub catalogs: Vec<ManifestCatalog>,
+    #[serde(deserialize_with = "deserialize_struct_null_default")]
     pub behavior_hints: BehaviorHints,
 }
 
@@ -580,7 +624,9 @@ impl CatalogResponse {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ProxyHeaders {
+    #[serde(deserialize_with = "deserialize_map_null_default")]
     pub request: BTreeMap<String, String>,
+    #[serde(deserialize_with = "deserialize_map_null_default")]
     pub response: BTreeMap<String, String>,
 }
 
@@ -589,6 +635,7 @@ pub struct ProxyHeaders {
 #[serde(default, rename_all = "camelCase")]
 pub struct StreamBehaviorHints {
     pub binge_group: Option<String>,
+    #[serde(deserialize_with = "deserialize_bool_null_default")]
     pub not_web_ready: bool,
     pub video_hash: Option<String>,
     #[serde(deserialize_with = "deserialize_opt_u64_tolerant")]
@@ -607,6 +654,7 @@ pub struct ClientResolve {
     #[serde(deserialize_with = "deserialize_opt_u32_tolerant")]
     pub file_idx: Option<u32>,
     pub magnet_uri: Option<String>,
+    #[serde(deserialize_with = "deserialize_vec_null_default")]
     pub sources: Vec<String>,
     pub torrent_name: Option<String>,
     pub filename: Option<String>,
@@ -639,10 +687,12 @@ pub struct StreamItem {
     pub file_idx: Option<u32>,
     pub external_url: Option<String>,
     pub yt_id: Option<String>,
+    #[serde(deserialize_with = "deserialize_vec_null_default")]
     pub sources: Vec<String>,
     #[serde(rename = "type")]
     pub stream_type: Option<String>,
     pub nzb_url: Option<String>,
+    #[serde(deserialize_with = "deserialize_vec_null_default")]
     pub servers: Vec<String>,
     pub file_must_include: Option<String>,
     pub behavior_hints: Option<StreamBehaviorHints>,
@@ -661,6 +711,9 @@ impl StreamItem {
     }
 
     fn normalize(mut self) -> Option<Self> {
+        self.url = self.url.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(ToOwned::to_owned);
+        self.info_hash = self.info_hash.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(ToOwned::to_owned);
+        self.external_url = self.external_url.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(ToOwned::to_owned);
         self.yt_id = self.yt_id.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(ToOwned::to_owned);
         self.nzb_url = self.nzb_url.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(ToOwned::to_owned);
         self.stream_type = self
@@ -867,7 +920,8 @@ impl MetaResponse {
                 id,
                 media_type,
                 name,
-                imdb_id: trimmed_non_empty(meta_obj.get("imdb_id")),
+                imdb_id: trimmed_non_empty(meta_obj.get("imdb_id"))
+                    .or_else(|| trimmed_non_empty(meta_obj.get("imdbId"))),
                 poster: trimmed_non_empty(meta_obj.get("poster")),
                 background,
                 logo: trimmed_non_empty(meta_obj.get("logo")),

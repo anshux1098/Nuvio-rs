@@ -169,7 +169,7 @@ impl WatchProgressRepository {
                     ON CONFLICT(profile_id, progress_key) DO UPDATE SET
                         video_id = excluded.video_id,
                         title = excluded.title,
-                        poster = excluded.poster,
+                        poster = COALESCE(excluded.poster, watch_progress.poster),
                         backdrop = COALESCE(excluded.backdrop, watch_progress.backdrop),
                         episode_title = excluded.episode_title,
                         position_ms = excluded.position_ms,

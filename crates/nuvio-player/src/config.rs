@@ -212,12 +212,34 @@ impl MpvLaunchConfig {
                 self.demuxer_max_back_bytes.as_str()
             };
             opts.insert("vo".to_string(), json!(vo));
+            opts.insert("gpu-api".to_string(), json!(self.gpu_api));
             opts.insert("hwdec".to_string(), json!(effective_hwdec));
+            opts.insert(
+                "hwdec-extra-frames".to_string(),
+                json!(self.hwdec_extra_frames),
+            );
+            opts.insert("vd-lavc-threads".to_string(), json!(self.vd_lavc_threads));
+            opts.insert("scale".to_string(), json!(self.scale));
+            opts.insert("dscale".to_string(), json!(self.dscale));
+            opts.insert("cscale".to_string(), json!(self.cscale));
+            opts.insert(
+                "linear-downscaling".to_string(),
+                json!(self.linear_downscaling),
+            );
+            opts.insert("hdr-compute-peak".to_string(), json!(self.hdr_compute_peak));
+            opts.insert("fbo-format".to_string(), json!(self.fbo_format));
+            opts.insert("dither-depth".to_string(), json!(self.dither_depth));
+            opts.insert("icc-profile-auto".to_string(), json!(self.icc_profile_auto));
             opts.insert("demuxer-max-bytes".to_string(), json!(demuxer_max_bytes));
             opts.insert(
                 "demuxer-max-back-bytes".to_string(),
                 json!(demuxer_max_back_bytes),
             );
+            opts.insert(
+                "demuxer-readahead-secs".to_string(),
+                json!(self.demuxer_readahead_secs.max(30)),
+            );
+            opts.insert("cache-secs".to_string(), json!(self.cache_secs.max(30)));
         } else if self.graphics_profile == GraphicsProfile::Balanced {
             let max_bytes = if self.demuxer_max_bytes == "32MiB" {
                 "64MiB"
@@ -280,6 +302,9 @@ impl MpvLaunchConfig {
         let rtx_sr = self.nvidia_rtx_super_resolution_enabled;
         let rtx_hdr = self.nvidia_rtx_hdr_enabled;
         if (rtx_sr || rtx_hdr) && effective_hwdec != "no" {
+            if rtx_hdr && self.vo == "gpu" {
+                opts.insert("vo".to_string(), json!("gpu-next,gpu"));
+            }
             opts.insert("gpu-api".to_string(), json!("d3d11"));
             opts.insert("hwdec".to_string(), json!("d3d11va"));
             opts.insert("d3d11-adapter".to_string(), json!("NVIDIA"));

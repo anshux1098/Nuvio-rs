@@ -2,15 +2,17 @@
 //!
 //! Security guardrail: DPAPI-encrypted Trakt credentials/tokens are NEVER exported or overwritten.
 
+use std::collections::HashSet;
+
+use nuvio_core::addon::normalize_manifest_url;
+use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 use crate::addons::{AddonRepository, InstalledAddonInput};
 use crate::db::{now_epoch_ms, StorageDatabase};
 use crate::error::{StorageError, StorageResult};
-use crate::profiles::{
-    CreateProfileInput, ProfileRepository, UpdateProfileInput, MAX_PROFILES, PRIMARY_PROFILE_INDEX,
-};
-use crate::settings::{PlayerSettings, SettingsRepository};
+use crate::profiles::{ProfileRepository, MAX_PROFILES, PRIMARY_PROFILE_INDEX};
+use crate::settings::{PlayerSettings, SettingsRepository, TYPED_PLAYER_SETTINGS_NAMESPACE};
 
 pub const NUVIO_BACKUP_VERSION: u32 = 1;
 
@@ -107,6 +109,23 @@ pub async fn import_backup(
         )));
     }
 
+    let mut seen_indices = HashSet::with_capacity(payload.profiles.len());
+    struct PreparedProfile {
+        profile_index: i32,
+        name: String,
+        avatar_color_hex: String,
+        avatar_id: Option<String>,
+        avatar_url: Option<String>,
+        uses_primary_addons: bool,
+        pin_enabled: bool,
+        is_active: bool,
+        addons: Vec<InstalledAddonInput>,
+        settings_json: String,
+    }
+
+    let mut prepared = Vec::with_capacity(payload.profiles.len());
+    let mut active_profile_idx = PRIMARY_PROFILE_INDEX;
+
     for entry in &payload.profiles {
         if !(PRIMARY_PROFILE_INDEX..=MAX_PROFILES).contains(&entry.profile_index) {
             return Err(StorageError::InvalidInput(format!(
@@ -114,74 +133,185 @@ pub async fn import_backup(
                 entry.profile_index
             )));
         }
-        if entry.name.trim().is_empty() {
+        if !seen_indices.insert(entry.profile_index) {
+            return Err(StorageError::InvalidInput(format!(
+                "duplicate profile_index {} in backup",
+                entry.profile_index
+            )));
+        }
+        let name = entry.name.trim().to_string();
+        if name.is_empty() {
             return Err(StorageError::InvalidInput(format!(
                 "profile {} in backup has empty name",
                 entry.profile_index
             )));
         }
-    }
 
-    let profile_repo = ProfileRepository::new(db.clone());
-    let addon_repo = AddonRepository::new(db.clone());
-    let settings_repo = SettingsRepository::new(db.clone());
+        let mut normalized_addons = Vec::with_capacity(entry.addons.len());
+        for (idx, addon) in entry.addons.iter().enumerate() {
+            let url = normalize_manifest_url(&addon.manifest_url)
+                .map_err(|e| StorageError::InvalidInput(e.to_string()))?
+                .to_string();
+            normalized_addons.push(InstalledAddonInput {
+                manifest_url: url,
+                enabled: addon.enabled,
+                sort_order: if addon.sort_order >= 0 {
+                    addon.sort_order
+                } else {
+                    idx as i32
+                },
+            });
+        }
 
-    let mut active_profile_idx = PRIMARY_PROFILE_INDEX;
-    let mut restored_count = 0usize;
-
-    for entry in &payload.profiles {
+        let settings_json = serde_json::to_string(&entry.settings)?;
+        let avatar_color_hex = {
+            let trimmed = entry.avatar_color_hex.trim();
+            if trimmed.is_empty() {
+                "#1E88E5".to_string()
+            } else {
+                trimmed.to_string()
+            }
+        };
+        let uses_primary_addons = if entry.profile_index == PRIMARY_PROFILE_INDEX {
+            false
+        } else {
+            entry.uses_primary_addons
+        };
         if entry.is_active {
             active_profile_idx = entry.profile_index;
         }
 
-        if profile_repo
-            .get_profile(entry.profile_index)
-            .await?
-            .is_some()
-        {
-            profile_repo
-                .update_profile(
-                    entry.profile_index,
-                    UpdateProfileInput {
-                        name: Some(entry.name.clone()),
-                        avatar_color_hex: Some(entry.avatar_color_hex.clone()),
-                        avatar_id: Some(entry.avatar_id.clone()),
-                        avatar_url: Some(entry.avatar_url.clone()),
-                        uses_primary_addons: Some(entry.uses_primary_addons),
-                        pin_enabled: Some(entry.pin_enabled),
-                    },
+        prepared.push(PreparedProfile {
+            profile_index: entry.profile_index,
+            name,
+            avatar_color_hex,
+            avatar_id: entry.avatar_id.clone(),
+            avatar_url: entry.avatar_url.clone(),
+            uses_primary_addons,
+            pin_enabled: entry.pin_enabled,
+            is_active: entry.is_active,
+            addons: normalized_addons,
+            settings_json,
+        });
+    }
+
+    db.with_conn(move |conn| {
+        let tx = conn.transaction()?;
+        let now = now_epoch_ms();
+        let mut restored_count = 0usize;
+
+        for entry in &prepared {
+            let exists: Option<i32> = tx
+                .query_row(
+                    "SELECT profile_index FROM profiles WHERE profile_index = ?1",
+                    [entry.profile_index],
+                    |row| row.get(0),
                 )
-                .await?;
-        } else {
-            profile_repo
-                .create_profile(CreateProfileInput {
-                    profile_index: Some(entry.profile_index),
-                    name: entry.name.clone(),
-                    avatar_color_hex: Some(entry.avatar_color_hex.clone()),
-                    avatar_id: entry.avatar_id.clone(),
-                    avatar_url: entry.avatar_url.clone(),
-                    uses_primary_addons: entry.uses_primary_addons,
-                    pin_enabled: entry.pin_enabled,
-                })
-                .await?;
+                .optional()?;
+
+            if exists.is_some() {
+                tx.execute(
+                    "
+                    UPDATE profiles
+                    SET name = ?1,
+                        avatar_color_hex = ?2,
+                        avatar_id = ?3,
+                        avatar_url = ?4,
+                        uses_primary_addons = ?5,
+                        pin_enabled = ?6,
+                        updated_at_ms = ?7
+                    WHERE profile_index = ?8
+                    ",
+                    params![
+                        entry.name,
+                        entry.avatar_color_hex,
+                        entry.avatar_id,
+                        entry.avatar_url,
+                        entry.uses_primary_addons as i32,
+                        entry.pin_enabled as i32,
+                        now,
+                        entry.profile_index,
+                    ],
+                )?;
+            } else {
+                tx.execute(
+                    "
+                    INSERT INTO profiles (
+                        profile_index, name, avatar_color_hex, avatar_id, avatar_url,
+                        uses_primary_addons, pin_enabled, is_active, created_at_ms, updated_at_ms
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?8)
+                    ",
+                    params![
+                        entry.profile_index,
+                        entry.name,
+                        entry.avatar_color_hex,
+                        entry.avatar_id,
+                        entry.avatar_url,
+                        entry.uses_primary_addons as i32,
+                        entry.pin_enabled as i32,
+                        now,
+                    ],
+                )?;
+            }
+
+            tx.execute(
+                "DELETE FROM installed_addons WHERE profile_id = ?1",
+                [entry.profile_index],
+            )?;
+            for addon in &entry.addons {
+                tx.execute(
+                    "
+                    INSERT INTO installed_addons (profile_id, manifest_url, enabled, sort_order)
+                    VALUES (?1, ?2, ?3, ?4)
+                    ON CONFLICT(profile_id, manifest_url) DO UPDATE SET
+                        enabled = excluded.enabled,
+                        sort_order = excluded.sort_order
+                    ",
+                    params![
+                        entry.profile_index,
+                        addon.manifest_url,
+                        addon.enabled as i32,
+                        addon.sort_order,
+                    ],
+                )?;
+            }
+
+            tx.execute(
+                "
+                INSERT INTO profile_settings (profile_id, namespace, payload_json, updated_at_ms)
+                VALUES (?1, ?2, ?3, ?4)
+                ON CONFLICT(profile_id, namespace) DO UPDATE SET
+                    payload_json = excluded.payload_json,
+                    updated_at_ms = excluded.updated_at_ms
+                ",
+                params![
+                    entry.profile_index,
+                    TYPED_PLAYER_SETTINGS_NAMESPACE,
+                    entry.settings_json,
+                    now,
+                ],
+            )?;
+            let _ = entry.is_active;
+            restored_count += 1;
         }
 
-        addon_repo
-            .replace_profile_addons(entry.profile_index, &entry.addons)
-            .await?;
-        settings_repo
-            .save_typed_player_settings(entry.profile_index, &entry.settings)
-            .await?;
-        restored_count += 1;
-    }
+        let active_exists: Option<i32> = tx
+            .query_row(
+                "SELECT profile_index FROM profiles WHERE profile_index = ?1",
+                [active_profile_idx],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if active_exists.is_some() {
+            tx.execute("UPDATE profiles SET is_active = 0", [])?;
+            tx.execute(
+                "UPDATE profiles SET is_active = 1, updated_at_ms = ?1 WHERE profile_index = ?2",
+                params![now, active_profile_idx],
+            )?;
+        }
 
-    if profile_repo
-        .get_profile(active_profile_idx)
-        .await?
-        .is_some()
-    {
-        profile_repo.set_active_profile(active_profile_idx).await?;
-    }
-
-    Ok(restored_count)
+        tx.commit()?;
+        Ok(restored_count)
+    })
+    .await
 }

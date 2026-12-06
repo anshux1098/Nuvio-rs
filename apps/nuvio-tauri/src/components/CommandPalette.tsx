@@ -100,6 +100,7 @@ export function CommandPalette({
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [actionBusy, setActionBusy] = useState(false);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const listContainerRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     if (!open) {
@@ -254,6 +255,15 @@ export function CommandPalette({
 
   useEffect(() => {
     if (!open) return;
+    const container = listContainerRef.current;
+    const target = container?.querySelector<HTMLElement>(
+      `[data-palette-index="${selectedIndex}"]`
+    );
+    target?.scrollIntoView({ block: "nearest" });
+  }, [open, selectedIndex, entries.length]);
+
+  useEffect(() => {
+    if (!open) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         event.preventDefault();
@@ -322,7 +332,7 @@ export function CommandPalette({
           </kbd>
         </div>
 
-        <div className="max-h-[55vh] overflow-y-auto p-2">
+        <div ref={listContainerRef} className="max-h-[55vh] overflow-y-auto p-2">
           {entries.length === 0 ? (
             <div className="px-4 py-8 text-center text-xs text-white/50">
               {searching ? "Searching addons..." : "No matching commands or titles."}
@@ -335,6 +345,7 @@ export function CommandPalette({
                   return (
                     <button
                       key={entry.key}
+                      data-palette-index={idx}
                       type="button"
                       disabled={actionBusy}
                       onMouseEnter={() => setSelectedIndex(idx)}
@@ -372,6 +383,7 @@ export function CommandPalette({
                 return (
                   <button
                     key={entry.key}
+                    data-palette-index={idx}
                     type="button"
                     onMouseEnter={() => setSelectedIndex(idx)}
                     onClick={() => void executeEntry(entry)}

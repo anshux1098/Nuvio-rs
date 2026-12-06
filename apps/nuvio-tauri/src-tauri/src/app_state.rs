@@ -81,6 +81,7 @@ struct DiskImageCacheResolver {
     repo: ImageCacheRepository,
     cache_dir: PathBuf,
     http: reqwest::Client,
+    in_flight: Mutex<HashMap<String, std::sync::Weak<Mutex<()>>>>,
 }
 
 impl DiskImageCacheResolver {
@@ -94,8 +95,35 @@ impl DiskImageCacheResolver {
             repo: ImageCacheRepository::new(db),
             cache_dir,
             http,
+            in_flight: Mutex::new(HashMap::new()),
         }
     }
+}
+
+fn has_known_image_magic(bytes: &[u8]) -> bool {
+    bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47])
+        || bytes.starts_with(&[0xFF, 0xD8, 0xFF])
+        || (bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP")
+        || bytes.starts_with(b"GIF8")
+        || bytes.starts_with(b"BM")
+}
+
+fn dir_size_bytes_sync(dir: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if meta.is_file() {
+            total = total.saturating_add(meta.len());
+        } else if meta.is_dir() {
+            total = total.saturating_add(dir_size_bytes_sync(&entry.path()));
+        }
+    }
+    total
 }
 
 #[async_trait]
@@ -110,6 +138,21 @@ impl ImageCacheResolver for DiskImageCacheResolver {
                 "image url must be http or https".to_string(),
             ));
         }
+
+        let url_lock = {
+            let mut map = self.in_flight.lock().await;
+            if map.len() > 1024 {
+                map.retain(|_, v| v.strong_count() > 0);
+            }
+            if let Some(existing) = map.get(trimmed).and_then(|w| w.upgrade()) {
+                existing
+            } else {
+                let created = Arc::new(Mutex::new(()));
+                map.insert(trimmed.to_string(), Arc::downgrade(&created));
+                created
+            }
+        };
+        let _per_url_guard = url_lock.lock().await;
 
         if let Ok(Some(entry)) = self.repo.get_entry(trimmed).await {
             if let Ok(bytes) = tokio::fs::read(&entry.file_path).await {
@@ -143,17 +186,38 @@ impl ImageCacheResolver for DiskImageCacheResolver {
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .map(|s| s.split(';').next().unwrap_or(s).trim().to_string());
+        if let Some(ref ct) = mime_hint {
+            let lower = ct.to_ascii_lowercase();
+            let is_image_ct = lower.starts_with("image/");
+            let is_octet =
+                lower == "application/octet-stream" || lower == "binary/octet-stream";
+            if !is_image_ct && !is_octet {
+                return Err(EngineError::Resolution(format!(
+                    "unexpected non-image content-type: {ct}"
+                )));
+            }
+        }
         let bytes = resp
             .bytes()
             .await
             .map_err(|e| EngineError::Resolution(format!("image body read failed: {e}")))?;
-        if bytes.len() > MAX_IMAGE_BYTES {
+        if bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES {
             return Err(EngineError::Resolution(
-                "image exceeds 10 MiB cap".to_string(),
+                "image empty or exceeds 10 MiB cap".to_string(),
             ));
         }
         let vec_bytes = bytes.to_vec();
-        let mime = mime_hint.unwrap_or_else(|| infer_image_mime(&vec_bytes, trimmed));
+        let lower_hint = mime_hint.as_deref().map(str::to_ascii_lowercase);
+        if !matches!(lower_hint.as_deref(), Some(s) if s.starts_with("image/"))
+            && !has_known_image_magic(&vec_bytes)
+        {
+            return Err(EngineError::Resolution(
+                "response body is not a recognized image format".to_string(),
+            ));
+        }
+        let mime = mime_hint
+            .filter(|s| s.to_ascii_lowercase().starts_with("image/"))
+            .unwrap_or_else(|| infer_image_mime(&vec_bytes, trimmed));
 
         let file_path = self.cache_dir.join(format!("{}.img", hash_url_hex(trimmed)));
         if tokio::fs::create_dir_all(&self.cache_dir).await.is_ok()
@@ -173,6 +237,9 @@ impl ImageCacheResolver for DiskImageCacheResolver {
                 .await
             {
                 for stale_url in evicted {
+                    if stale_url == trimmed {
+                        continue;
+                    }
                     let stale_path = self
                         .cache_dir
                         .join(format!("{}.img", hash_url_hex(&stale_url)));
@@ -210,7 +277,7 @@ pub struct AppState {
     pub addon_aggregator: AddonAggregator,
     pub introdb_client: IntroDbClient,
     pub aniskip_client: AniSkipClient,
-    pub trakt_service: TraktScrobbleService,
+    pub trakt_service: Arc<TraktScrobbleService>,
     pub db: StorageDatabase,
     pub manifest_cache: RwLock<HashMap<String, Manifest>>,
     pub meta_cache: RwLock<HashMap<String, (Instant, MetaResponse)>>,
@@ -252,7 +319,7 @@ impl AppState {
             addon_client,
             introdb_client: IntroDbClient::new(),
             aniskip_client: AniSkipClient::new(),
-            trakt_service: TraktScrobbleService::new(TraktClient::new()),
+            trakt_service: Arc::new(TraktScrobbleService::new(TraktClient::new())),
             db,
             manifest_cache: RwLock::new(HashMap::new()),
             meta_cache: RwLock::new(HashMap::new()),
@@ -1058,9 +1125,8 @@ pub async fn library_toggle(
         let ct = saved.content_type.trim().to_ascii_lowercase();
         if cid.starts_with("tt") && (ct == "movie" || ct == "series") {
             let db = state.db.clone();
-            let client = state.trakt_service.client().clone();
+            let service = Arc::clone(&state.trakt_service);
             tokio::spawn(async move {
-                let service = TraktScrobbleService::new(client);
                 let Ok((client_id, access)) =
                     prepare_authed_trakt(&db, &service, profile_index).await
                 else {
@@ -1190,9 +1256,8 @@ pub async fn watch_progress_mark_watched(
 
     if cid.starts_with("tt") {
         let db = state.db.clone();
-        let client = state.trakt_service.client().clone();
+        let service = Arc::clone(&state.trakt_service);
         tokio::spawn(async move {
-            let service = TraktScrobbleService::new(client);
             let Ok((client_id, access)) =
                 prepare_authed_trakt(&db, &service, profile_index).await
             else {
@@ -1313,7 +1378,10 @@ pub async fn engine_cache_stats(state: State<'_, AppState>) -> Result<TorrentCac
             .await
             .map_err(|e| e.to_string())?
     } else {
-        0
+        let dir = state.torrent_cache_dir.clone();
+        tokio::task::spawn_blocking(move || dir_size_bytes_sync(&dir))
+            .await
+            .map_err(|e| format!("cache stats worker failed: {e}"))?
     };
     Ok(TorrentCacheStats {
         size_bytes,
@@ -1369,6 +1437,7 @@ pub async fn introdb_segments(
             imdb_opt,
             content_id.as_deref(),
             video_id.as_deref(),
+            season,
             episode,
             is_movie,
         )
@@ -1725,11 +1794,26 @@ pub async fn trakt_scrobble(
 
     let (resolved_id, resolved_secret) = resolve_trakt_credentials(Some(&account), None, None)?;
 
-    let tokens = TraktSessionTokens {
+    let mut tokens = TraktSessionTokens {
         access_token: account.access_token.clone(),
         refresh_token: account.refresh_token.clone(),
         expires_at_epoch_sec: account.expires_at_epoch_sec,
     };
+    let (_, pre_refreshed) = state
+        .trakt_service
+        .ensure_valid_access_token(&resolved_id, &resolved_secret, &tokens, now_epoch_secs())
+        .await
+        .map_err(|e| e.to_string())?;
+    if let Some(refreshed) = pre_refreshed {
+        tokens = refreshed.clone();
+        account.access_token = refreshed.access_token;
+        account.refresh_token = refreshed.refresh_token;
+        account.expires_at_epoch_sec = refreshed.expires_at_epoch_sec;
+        repo.save_trakt_account(active.profile_index, &account)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+
     let outcome = state
         .trakt_service
         .scrobble_with_refresh(
@@ -1803,7 +1887,7 @@ pub async fn trakt_sync_now(state: State<'_, AppState>) -> Result<TraktSyncRepor
         };
         remote_watched_movie_ids.insert(imdb.to_string());
         if local_watched_keys.insert(imdb.to_string()) {
-            let _ = wp_repo
+            match wp_repo
                 .mark_watched(
                     profile_index,
                     MarkWatchedInput {
@@ -1823,8 +1907,11 @@ pub async fn trakt_sync_now(state: State<'_, AppState>) -> Result<TraktSyncRepor
                         duration_ms: None,
                     },
                 )
-                .await;
-            pulled_watched_movies += 1;
+                .await
+            {
+                Ok(_) => pulled_watched_movies += 1,
+                Err(e) => tracing::warn!("trakt_sync_now movie mark_watched failed for {imdb}: {e}"),
+            }
         }
     }
 
@@ -1843,7 +1930,7 @@ pub async fn trakt_sync_now(state: State<'_, AppState>) -> Result<TraktSyncRepor
                 let ep_key = format!("{imdb}_s{}e{}", season.number, ep.number);
                 remote_watched_episode_keys.insert(ep_key.clone());
                 if local_watched_keys.insert(ep_key) {
-                    let _ = wp_repo
+                    match wp_repo
                         .mark_watched(
                             profile_index,
                             MarkWatchedInput {
@@ -1859,8 +1946,15 @@ pub async fn trakt_sync_now(state: State<'_, AppState>) -> Result<TraktSyncRepor
                                 duration_ms: None,
                             },
                         )
-                        .await;
-                    pulled_watched_episodes += 1;
+                        .await
+                    {
+                        Ok(_) => pulled_watched_episodes += 1,
+                        Err(e) => tracing::warn!(
+                            "trakt_sync_now episode mark_watched failed for {imdb} S{}E{}: {e}",
+                            season.number,
+                            ep.number
+                        ),
+                    }
                 }
             }
         }
@@ -1928,7 +2022,7 @@ pub async fn trakt_sync_now(state: State<'_, AppState>) -> Result<TraktSyncRepor
             let key = format!("{content_type}:{imdb}");
             remote_wl_keys.insert(key.clone());
             if !local_library_keys.contains(&key) {
-                let _ = lib_repo
+                match lib_repo
                     .upsert_item(
                         profile_index,
                         LibraryItemInput {
@@ -1950,8 +2044,13 @@ pub async fn trakt_sync_now(state: State<'_, AppState>) -> Result<TraktSyncRepor
                             saved_at_epoch_ms: None,
                         },
                     )
-                    .await;
-                pulled_watchlist += 1;
+                    .await
+                {
+                    Ok(_) => pulled_watchlist += 1,
+                    Err(e) => {
+                        tracing::warn!("trakt_sync_now watchlist upsert failed for {key}: {e}");
+                    }
+                }
             }
         }
     }
@@ -2040,6 +2139,49 @@ pub async fn diagnostics_open_logs_folder(state: State<'_, AppState>) -> Result<
 }
 
 #[tauri::command]
+pub async fn open_external_url(url: String) -> Result<(), String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c == '"')
+    {
+        return Err("Invalid URL format".to_string());
+    }
+    let parsed = Url::parse(trimmed).map_err(|e| format!("Invalid URL: {e}"))?;
+    if parsed.scheme() != "https" || !parsed.has_host() {
+        return Err("Only HTTPS external URLs are permitted".to_string());
+    }
+    let target = parsed.to_string();
+    tokio::task::spawn_blocking(move || {
+        #[cfg(target_os = "windows")]
+        {
+            std::process::Command::new("explorer.exe")
+                .arg(&target)
+                .spawn()
+                .map_err(|e| format!("Failed to open external URL: {e}"))?;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            std::process::Command::new("open")
+                .arg(&target)
+                .spawn()
+                .map_err(|e| format!("Failed to open external URL: {e}"))?;
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            std::process::Command::new("xdg-open")
+                .arg(&target)
+                .spawn()
+                .map_err(|e| format!("Failed to open external URL: {e}"))?;
+        }
+        Ok::<(), String>(())
+    })
+    .await
+    .map_err(|e| format!("Failed to spawn external browser opener: {e}"))?
+}
+
+#[tauri::command]
 pub async fn app_check_update<R: Runtime>(app: AppHandle<R>) -> Result<UpdateCheckResult, String> {
     let current_version = app.package_info().version.to_string();
     let updater_has_pubkey = app
@@ -2055,19 +2197,39 @@ pub async fn app_check_update<R: Runtime>(app: AppHandle<R>) -> Result<UpdateChe
     if updater_has_pubkey {
         use tauri_plugin_updater::UpdaterExt;
         if let Ok(updater) = app.updater() {
-            if let Ok(Some(update)) = updater.check().await {
-                return Ok(UpdateCheckResult {
-                    current_version,
-                    latest_version: update.version,
-                    update_available: true,
-                    release_url: update.download_url.to_string(),
-                    download_url: Some(update.download_url.to_string()),
-                    asset_name: None,
-                    portable_url: None,
-                    portable_asset_name: None,
-                    notes: update.body,
-                    source: "tauri_updater".to_string(),
-                });
+            match updater.check().await {
+                Ok(Some(update)) => {
+                    return Ok(UpdateCheckResult {
+                        current_version,
+                        latest_version: update.version,
+                        update_available: true,
+                        release_url: update.download_url.to_string(),
+                        download_url: Some(update.download_url.to_string()),
+                        asset_name: None,
+                        portable_url: None,
+                        portable_asset_name: None,
+                        notes: update.body,
+                        source: "tauri_updater".to_string(),
+                    });
+                }
+                Ok(None) => {
+                    return Ok(UpdateCheckResult {
+                        current_version: current_version.clone(),
+                        latest_version: current_version,
+                        update_available: false,
+                        release_url:
+                            "https://github.com/akashdh11/nuvio-rs/releases/latest".to_string(),
+                        download_url: None,
+                        asset_name: None,
+                        portable_url: None,
+                        portable_asset_name: None,
+                        notes: None,
+                        source: "tauri_updater".to_string(),
+                    });
+                }
+                Err(e) => {
+                    tracing::warn!("tauri updater check failed, falling back to GitHub check: {e}");
+                }
             }
         }
     }

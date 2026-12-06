@@ -74,6 +74,7 @@ interface LibraryViewProps {
 
 export function LibraryView({ items, onOpenDetail, onLibraryChanged }: LibraryViewProps) {
   const [filterType, setFilterType] = useState<"all" | "movie" | "series">("all");
+  const [error, setError] = useState<string | null>(null);
   const libraryContainerRef = useRef<HTMLDivElement | null>(null);
 
   useSpatialNav({ enabled: true, containerRef: libraryContainerRef });
@@ -83,6 +84,7 @@ export function LibraryView({ items, onOpenDetail, onLibraryChanged }: LibraryVi
   );
 
   const handleRemove = async (item: LibraryItem) => {
+    setError(null);
     const payload: LibraryItemInput = {
       content_id: item.content_id,
       content_type: item.content_type,
@@ -97,8 +99,12 @@ export function LibraryView({ items, onOpenDetail, onLibraryChanged }: LibraryVi
       addon_base_url: item.addon_base_url,
       saved_at_epoch_ms: null,
     };
-    await invoke<LibraryToggleResult>("library_toggle", { item: payload });
-    onLibraryChanged();
+    try {
+      await invoke<LibraryToggleResult>("library_toggle", { item: payload });
+      onLibraryChanged();
+    } catch (err) {
+      setError(typeof err === "string" ? err : "Failed to update library");
+    }
   };
 
   return (
@@ -127,6 +133,12 @@ export function LibraryView({ items, onOpenDetail, onLibraryChanged }: LibraryVi
           ))}
         </div>
       </div>
+
+      {error && (
+        <p className="rounded-2xl border border-red-500/30 bg-red-950/25 px-5 py-3 text-xs text-red-200">
+          {error}
+        </p>
+      )}
 
       {filtered.length === 0 ? (
         <div className="apple-glass rounded-2xl p-10 text-center text-sm text-white/55">

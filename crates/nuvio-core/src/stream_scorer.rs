@@ -45,6 +45,8 @@ pub fn score_stream(stream: &StreamItem) -> StreamScore {
     let is_p2p =
         is_p2p_uri || stream.info_hash.as_deref().is_some_and(|h| !h.trim().is_empty());
 
+    let explicitly_uncached =
+        lower.contains("uncached") || lower.contains("un-cached") || lower.contains("not cached");
     let is_cached = stream
         .client_resolve
         .as_ref()
@@ -56,7 +58,7 @@ pub fn score_stream(stream: &StreamItem) -> StreamScore {
         || lower.contains("[pm+]")
         || lower.contains("[tb+]")
         || lower.contains("[dl+]")
-        || lower.contains("cached");
+        || (!explicitly_uncached && contains_token(&lower, "cached"));
 
     let mut badges = Vec::new();
     let mut score = 0i32;
@@ -72,6 +74,13 @@ pub fn score_stream(stream: &StreamItem) -> StreamScore {
         score += 20;
     }
 
+    let stripped_audio_hd = lower
+        .replace("dts-hd", " ")
+        .replace("dts:hd", " ")
+        .replace("true-hd", " ")
+        .replace("hd-audio", " ")
+        .replace("master-hd", " ");
+
     // Resolution detection (4K/2160p > 1080p > 720p > 480p)
     let resolution = if contains_token(&lower, "2160p") || contains_token(&lower, "4k") || contains_token(&lower, "uhd") {
         score += 400;
@@ -81,7 +90,7 @@ pub fn score_stream(stream: &StreamItem) -> StreamScore {
         score += 300;
         badges.push("1080p".to_string());
         Some("1080p".to_string())
-    } else if contains_token(&lower, "720p") || contains_token(&lower, "hd") {
+    } else if contains_token(&lower, "720p") || contains_token(&stripped_audio_hd, "hd") {
         score += 200;
         badges.push("720p".to_string());
         Some("720p".to_string())
@@ -221,5 +230,20 @@ mod tests {
         assert!(s.badges.contains(&"1080p".to_string()));
         assert!(s.badges.contains(&"HDR".to_string()));
         assert!(s.badges.contains(&"DTS-HD".to_string()));
+    }
+
+    #[test]
+    fn avoids_uncached_and_dtshd_false_positives() {
+        let stream = StreamItem {
+            name: Some("Un-cached P2P".into()),
+            title: Some("Movie.2025.480p.WEB.DTS-HD.MA.5.1-GRP [Not Cached]".into()),
+            info_hash: Some("0123456789abcdef0123456789abcdef01234567".into()),
+            ..Default::default()
+        };
+        let scored = score_stream(&stream);
+        assert!(!scored.is_cached);
+        assert_eq!(scored.resolution.as_deref(), Some("480p"));
+        assert!(scored.badges.contains(&"DTS-HD".to_string()));
+        assert!(!scored.badges.contains(&"720p".to_string()));
     }
 }

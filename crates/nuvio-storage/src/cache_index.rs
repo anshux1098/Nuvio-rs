@@ -183,8 +183,8 @@ fn build_fts_prefix_query(raw: &str) -> Option<String> {
     let tokens: Vec<String> = raw
         .split(|c: char| !c.is_alphanumeric())
         .map(str::trim)
-        .filter(|s| s.len() >= 2)
-        .map(|s| format!("{s}*"))
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("\"{s}\"*"))
         .collect();
     if tokens.is_empty() {
         return None;
@@ -248,6 +248,19 @@ impl LocalSearchRepository {
                         ],
                     )?;
                 }
+                tx.execute(
+                    "
+                    DELETE FROM local_search_fts
+                    WHERE profile_id = ?1
+                      AND rowid NOT IN (
+                        SELECT rowid FROM local_search_fts
+                        WHERE profile_id = ?1
+                        ORDER BY rowid DESC
+                        LIMIT 1500
+                      )
+                    ",
+                    params![profile_index],
+                )?;
                 tx.commit()?;
                 Ok(())
             })

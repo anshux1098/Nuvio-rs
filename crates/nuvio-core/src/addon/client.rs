@@ -19,7 +19,7 @@ use crate::http::{build_hardened_client, read_limited_bytes, ADDON_MAX_RESPONSE_
 
 pub const MANIFEST_TIMEOUT: Duration = Duration::from_secs(60);
 pub const CATALOG_TIMEOUT: Duration = Duration::from_secs(60);
-pub const META_TIMEOUT: Duration = Duration::from_secs(5);
+pub const META_TIMEOUT: Duration = Duration::from_secs(12);
 pub const STREAM_TIMEOUT: Duration = Duration::from_secs(15);
 pub const SUBTITLE_TIMEOUT: Duration = Duration::from_secs(10);
 

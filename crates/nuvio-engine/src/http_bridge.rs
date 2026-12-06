@@ -193,44 +193,66 @@ impl LocalHttpBridge {
     }
 }
 
+/// Parsed HTTP `Range` request outcome.
+enum RangeParseOutcome {
+    Partial(u64, u64),
+    Unsatisfiable,
+    IgnoreUnsupportedUnit,
+}
+
 /// Parses an HTTP `Range: bytes=...` header into inclusive `(start, end)` bounds.
-fn parse_byte_range(header_value: &str, total_len: u64) -> Option<(u64, u64)> {
+fn parse_byte_range(header_value: &str, total_len: u64) -> RangeParseOutcome {
+    let trimmed = header_value.trim();
+    let Some((unit, spec_raw)) = trimmed.split_once('=') else {
+        return RangeParseOutcome::IgnoreUnsupportedUnit;
+    };
+    if !unit.trim().eq_ignore_ascii_case("bytes") {
+        return RangeParseOutcome::IgnoreUnsupportedUnit;
+    }
     if total_len == 0 {
-        return None;
+        return RangeParseOutcome::Unsatisfiable;
     }
-    let spec = header_value.trim().strip_prefix("bytes=")?;
+    let spec = spec_raw.trim();
     if spec.contains(',') {
-        return None;
+        return RangeParseOutcome::Unsatisfiable;
     }
-    let (start_str, end_str) = spec.split_once('-')?;
+    let Some((start_str, end_str)) = spec.split_once('-') else {
+        return RangeParseOutcome::Unsatisfiable;
+    };
     let start_str = start_str.trim();
     let end_str = end_str.trim();
 
     if start_str.is_empty() {
-        let suffix_len = end_str.parse::<u64>().ok()?;
+        let Ok(suffix_len) = end_str.parse::<u64>() else {
+            return RangeParseOutcome::Unsatisfiable;
+        };
         if suffix_len == 0 {
-            return None;
+            return RangeParseOutcome::Unsatisfiable;
         }
         let start = total_len.saturating_sub(suffix_len);
-        return Some((start, total_len - 1));
+        return RangeParseOutcome::Partial(start, total_len - 1);
     }
 
-    let start = start_str.parse::<u64>().ok()?;
+    let Ok(start) = start_str.parse::<u64>() else {
+        return RangeParseOutcome::Unsatisfiable;
+    };
     if start >= total_len {
-        return None;
+        return RangeParseOutcome::Unsatisfiable;
     }
 
     let end = if end_str.is_empty() {
         total_len - 1
     } else {
-        let requested_end = end_str.parse::<u64>().ok()?;
+        let Ok(requested_end) = end_str.parse::<u64>() else {
+            return RangeParseOutcome::Unsatisfiable;
+        };
         if requested_end < start {
-            return None;
+            return RangeParseOutcome::Unsatisfiable;
         }
         requested_end.min(total_len - 1)
     };
 
-    Some((start, end))
+    RangeParseOutcome::Partial(start, end)
 }
 
 async fn open_session_reader(
@@ -323,37 +345,41 @@ async fn handle_stream(
     resp_headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
 
     if let Some(range_header) = headers.get(RANGE).and_then(|v| v.to_str().ok()) {
-        let Some((start, end)) = parse_byte_range(range_header, total_len) else {
-            let mut err_headers = HeaderMap::new();
-            err_headers.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-            if let Ok(val) = HeaderValue::from_str(&format!("bytes */{total_len}")) {
-                err_headers.insert(CONTENT_RANGE, val);
+        match parse_byte_range(range_header, total_len) {
+            RangeParseOutcome::IgnoreUnsupportedUnit => {}
+            RangeParseOutcome::Unsatisfiable => {
+                let mut err_headers = HeaderMap::new();
+                err_headers.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+                if let Ok(val) = HeaderValue::from_str(&format!("bytes */{total_len}")) {
+                    err_headers.insert(CONTENT_RANGE, val);
+                }
+                return (StatusCode::RANGE_NOT_SATISFIABLE, err_headers).into_response();
             }
-            return (StatusCode::RANGE_NOT_SATISFIABLE, err_headers).into_response();
-        };
+            RangeParseOutcome::Partial(start, end) => {
+                let Some(len) = end.checked_sub(start).and_then(|d| d.checked_add(1)) else {
+                    return StatusCode::RANGE_NOT_SATISFIABLE.into_response();
+                };
 
-        let Some(len) = end.checked_sub(start).and_then(|d| d.checked_add(1)) else {
-            return StatusCode::RANGE_NOT_SATISFIABLE.into_response();
-        };
+                if reader.seek(SeekFrom::Start(start)).await.is_err() {
+                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                }
 
-        if reader.seek(SeekFrom::Start(start)).await.is_err() {
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                if let Ok(val) = HeaderValue::from_str(&len.to_string()) {
+                    resp_headers.insert(CONTENT_LENGTH, val);
+                }
+                if let Ok(val) = HeaderValue::from_str(&format!("bytes {start}-{end}/{total_len}")) {
+                    resp_headers.insert(CONTENT_RANGE, val);
+                }
+
+                let body_stream = ReaderStream::with_capacity(reader.take(len), STREAM_CHUNK_SIZE);
+                return (
+                    StatusCode::PARTIAL_CONTENT,
+                    resp_headers,
+                    Body::from_stream(body_stream),
+                )
+                    .into_response();
+            }
         }
-
-        if let Ok(val) = HeaderValue::from_str(&len.to_string()) {
-            resp_headers.insert(CONTENT_LENGTH, val);
-        }
-        if let Ok(val) = HeaderValue::from_str(&format!("bytes {start}-{end}/{total_len}")) {
-            resp_headers.insert(CONTENT_RANGE, val);
-        }
-
-        let body_stream = ReaderStream::with_capacity(reader.take(len), STREAM_CHUNK_SIZE);
-        return (
-            StatusCode::PARTIAL_CONTENT,
-            resp_headers,
-            Body::from_stream(body_stream),
-        )
-            .into_response();
     }
 
     if let Ok(val) = HeaderValue::from_str(&total_len.to_string()) {

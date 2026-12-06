@@ -257,7 +257,12 @@ impl IntroDbClient {
         is_movie: bool,
     ) -> Vec<SkipSegment> {
         let clean_imdb = imdb_id.trim();
-        if clean_imdb.is_empty() || self.base_url.is_empty() {
+        if clean_imdb.is_empty()
+            || !clean_imdb.starts_with("tt")
+            || clean_imdb.len() <= 2
+            || !clean_imdb[2..].chars().all(|c| c.is_ascii_digit())
+            || self.base_url.is_empty()
+        {
             return Vec::new();
         }
 

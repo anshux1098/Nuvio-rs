@@ -67,6 +67,7 @@ export function AddonsView({
 
   const handleInstall = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (usesPrimaryAddons) return;
     const raw = urlInput.trim();
     if (!raw) return;
     setInstalling(true);
@@ -83,13 +84,25 @@ export function AddonsView({
   };
 
   const handleToggle = async (manifestUrl: string, currentEnabled: boolean) => {
-    await invoke("addon_toggle", { url: manifestUrl, enabled: !currentEnabled });
-    onAddonsChanged();
+    if (usesPrimaryAddons) return;
+    setError(null);
+    try {
+      await invoke("addon_toggle", { url: manifestUrl, enabled: !currentEnabled });
+      onAddonsChanged();
+    } catch (err) {
+      setError(typeof err === "string" ? err : "Failed to toggle addon");
+    }
   };
 
   const handleRemove = async (manifestUrl: string) => {
-    await invoke("addon_remove", { url: manifestUrl });
-    onAddonsChanged();
+    if (usesPrimaryAddons) return;
+    setError(null);
+    try {
+      await invoke("addon_remove", { url: manifestUrl });
+      onAddonsChanged();
+    } catch (err) {
+      setError(typeof err === "string" ? err : "Failed to remove addon");
+    }
   };
 
   const handleMoveAddon = async (index: number, direction: -1 | 1) => {
@@ -177,8 +190,9 @@ export function AddonsView({
           <div className="flex shrink-0 items-center gap-2">
             <button
               type="button"
-              disabled={installing}
+              disabled={installing || usesPrimaryAddons}
               onClick={async () => {
+                if (usesPrimaryAddons) return;
                 setInstalling(true);
                 setError(null);
                 try {
@@ -210,13 +224,14 @@ export function AddonsView({
         <input
           type="text"
           value={urlInput}
+          disabled={usesPrimaryAddons}
           onChange={(e) => setUrlInput(e.target.value)}
           placeholder="https://v3-cinemeta.strem.io/manifest.json or stremio://..."
-          className="min-w-[280px] flex-1 rounded-full border border-white/[0.12] bg-white/[0.06] px-5 py-2.5 text-sm text-white placeholder-white/40 outline-none transition focus:border-[#0A84FF] focus:bg-white/[0.09]"
+          className="min-w-[280px] flex-1 rounded-full border border-white/[0.12] bg-white/[0.06] px-5 py-2.5 text-sm text-white placeholder-white/40 outline-none transition focus:border-[#0A84FF] focus:bg-white/[0.09] disabled:opacity-50"
         />
         <button
           type="submit"
-          disabled={installing || !urlInput.trim()}
+          disabled={usesPrimaryAddons || installing || !urlInput.trim()}
           className="apple-pill-cta rounded-full px-5 py-2.5 text-sm font-semibold disabled:opacity-50"
         >
           {installing ? "Installing..." : "Install Addon"}
@@ -314,8 +329,9 @@ export function AddonsView({
               <div className="flex shrink-0 items-center gap-2">
                 <button
                   type="button"
+                  disabled={usesPrimaryAddons}
                   onClick={() => void handleToggle(addon.manifest_url, addon.enabled)}
-                  className={`rounded-full px-3.5 py-1.5 text-xs font-medium transition ${
+                  className={`rounded-full px-3.5 py-1.5 text-xs font-medium transition disabled:opacity-40 ${
                     addon.enabled
                       ? "bg-emerald-500/20 text-emerald-300 hover:bg-emerald-500/30"
                       : "bg-white/[0.08] text-white/55 hover:bg-white/[0.14] hover:text-white"
@@ -325,8 +341,9 @@ export function AddonsView({
                 </button>
                 <button
                   type="button"
+                  disabled={usesPrimaryAddons}
                   onClick={() => void handleRemove(addon.manifest_url)}
-                  className="rounded-full bg-red-500/10 px-3.5 py-1.5 text-xs font-medium text-red-300 transition hover:bg-red-500/20"
+                  className="rounded-full bg-red-500/10 px-3.5 py-1.5 text-xs font-medium text-red-300 transition hover:bg-red-500/20 disabled:opacity-40"
                 >
                   Remove
                 </button>

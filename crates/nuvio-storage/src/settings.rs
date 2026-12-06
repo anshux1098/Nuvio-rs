@@ -13,7 +13,7 @@ use crate::db::{now_epoch_ms, StorageDatabase};
 use crate::error::{StorageError, StorageResult};
 
 const PLAYER_SETTINGS_NAMESPACE: &str = "player_settings";
-const TYPED_PLAYER_SETTINGS_NAMESPACE: &str = "player_settings_typed";
+pub(crate) const TYPED_PLAYER_SETTINGS_NAMESPACE: &str = "player_settings_typed";
 const TRAKT_ACCOUNT_NAMESPACE: &str = "trakt_account";
 const DPAPI_V1_PREFIX: &str = "dpapi:v1:";
 
@@ -185,6 +185,9 @@ fn unprotect_secret_field(value: &str) -> StorageResult<(String, bool)> {
         return Ok((String::new(), false));
     }
     if let Some(hex_body) = value.strip_prefix(DPAPI_V1_PREFIX) {
+        if hex_body.trim().is_empty() {
+            return Ok((String::new(), false));
+        }
         let cipher = decode_hex(hex_body)?;
         #[cfg(target_os = "windows")]
         {
@@ -526,7 +529,7 @@ impl SettingsRepository {
     }
 
     pub async fn clear_trakt_account(&self, profile_index: i32) -> StorageResult<()> {
-        let current = self.get_trakt_account(profile_index).await?;
+        let current = self.get_trakt_account(profile_index).await.unwrap_or_default();
         let cleared = TraktAccountState {
             client_id: current.client_id,
             client_secret: current.client_secret,

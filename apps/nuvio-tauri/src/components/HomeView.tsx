@@ -67,8 +67,11 @@ function UpNextCard({ entry, onResume, onProgressChanged }: UpNextCardProps) {
   const imgSrc = optimizeImageUrl(entry.backdrop ?? entry.poster, "still");
   const remainingLabel = formatRemainingTime(entry.position_ms, entry.duration_ms);
 
+  const [actionError, setActionError] = useState<string | null>(null);
+
   const handleMarkWatched = async (e: React.MouseEvent) => {
     e.stopPropagation();
+    setActionError(null);
     const payload: MarkWatchedInput = {
       content_id: entry.content_id,
       content_type: entry.content_type,
@@ -81,14 +84,23 @@ function UpNextCard({ entry, onResume, onProgressChanged }: UpNextCardProps) {
       episode_title: entry.episode_title,
       duration_ms: entry.duration_ms > 0 ? entry.duration_ms : null,
     };
-    await invoke("watch_progress_mark_watched", { entry: payload });
-    onProgressChanged();
+    try {
+      await invoke("watch_progress_mark_watched", { entry: payload });
+      onProgressChanged();
+    } catch (err) {
+      setActionError(typeof err === "string" ? err : "Failed to mark watched");
+    }
   };
 
   const handleRemove = async (e: React.MouseEvent) => {
     e.stopPropagation();
-    await invoke("watch_progress_remove", { progressKey: entry.progress_key });
-    onProgressChanged();
+    setActionError(null);
+    try {
+      await invoke("watch_progress_remove", { progressKey: entry.progress_key });
+      onProgressChanged();
+    } catch (err) {
+      setActionError(typeof err === "string" ? err : "Failed to remove item");
+    }
   };
 
   return (
@@ -103,6 +115,7 @@ function UpNextCard({ entry, onResume, onProgressChanged }: UpNextCardProps) {
       onKeyDown={(e) => {
         if (e.key === "Enter" || e.key === " ") {
           e.preventDefault();
+          e.stopPropagation();
           onResume(entry);
         }
       }}
@@ -185,6 +198,9 @@ function UpNextCard({ entry, onResume, onProgressChanged }: UpNextCardProps) {
           />
         </div>
       </div>
+      {actionError && (
+        <p className="mt-1 truncate text-[11px] text-red-300">{actionError}</p>
+      )}
     </div>
   );
 }
@@ -210,6 +226,7 @@ function VirtualizedPosterShelf({
 }: VirtualizedPosterShelfProps) {
   const sectionRef = useRef<HTMLElement | null>(null);
   const scrollerRef = useRef<HTMLDivElement | null>(null);
+  const scrollLeftRef = useRef(0);
   const [isNearViewport, setIsNearViewport] = useState(true);
   const [range, setRange] = useState<{ start: number; end: number }>({
     start: 0,
@@ -233,9 +250,13 @@ function VirtualizedPosterShelf({
   useEffect(() => {
     const el = scrollerRef.current;
     if (!el) return;
+    if (isNearViewport && scrollLeftRef.current > 0 && Math.abs(el.scrollLeft - scrollLeftRef.current) > 4) {
+      el.scrollLeft = scrollLeftRef.current;
+    }
 
     const updateRange = () => {
       const scrollLeft = el.scrollLeft;
+      scrollLeftRef.current = scrollLeft;
       const viewportW = el.clientWidth || 1280;
       const start = Math.max(0, Math.floor(scrollLeft / POSTER_CARD_STRIDE_PX) - HORIZONTAL_OVERSCAN);
       const visibleCount = Math.ceil(viewportW / POSTER_CARD_STRIDE_PX) + HORIZONTAL_OVERSCAN * 2;
@@ -250,7 +271,7 @@ function VirtualizedPosterShelf({
       el.removeEventListener("scroll", updateRange);
       window.removeEventListener("resize", updateRange);
     };
-  }, [items.length]);
+  }, [isNearViewport, items.length]);
 
   const scrollBy = (direction: -1 | 1) => {
     const el = scrollerRef.current;
@@ -304,7 +325,11 @@ function VirtualizedPosterShelf({
           ) : error ? (
             <p className="text-xs text-red-400">{error}</p>
           ) : !isNearViewport ? (
-            <div className="h-[304px] w-full shrink-0" aria-hidden="true" />
+            <div
+              className="h-[304px] shrink-0"
+              style={{ width: `${Math.max(1, items.length) * POSTER_CARD_STRIDE_PX}px` }}
+              aria-hidden="true"
+            />
           ) : (
             <>
               {leftSpacerPx > 0 && (
@@ -420,36 +445,72 @@ export function HomeView({
   onOpenAddons,
   onFeaturedItemsChange,
 }: HomeViewProps) {
+  const catalogConfigKey = useMemo(() => {
+    const addonEntries = addons
+      .filter((entry) => entry.addon.enabled && entry.manifest)
+      .map((entry) => ({
+        addonName: entry.manifest!.name,
+        manifestId: entry.manifest!.id,
+        manifestUrl: entry.addon.manifest_url,
+        homeCatalogs: entry.home_catalogs ?? null,
+        rawCatalogs: entry.manifest!.catalogs.map((c) => ({
+          id: c.id,
+          type: c.type,
+          name: c.name,
+          isHome: c.extra.every((e) => !e.isRequired),
+        })),
+      }));
+    return JSON.stringify({
+      addonEntries,
+      hidden: settings.hidden_home_catalogs ?? [],
+      order: settings.custom_home_catalog_order ?? [],
+    });
+  }, [addons, settings.custom_home_catalog_order, settings.hidden_home_catalogs]);
+
   const catalogDefs = useMemo<HomeCatalogDef[]>(() => {
-    const hiddenSet = new Set(settings.hidden_home_catalogs ?? []);
-    const customOrder = settings.custom_home_catalog_order ?? [];
+    const parsed = JSON.parse(catalogConfigKey) as {
+      addonEntries: {
+        addonName: string;
+        manifestId: string;
+        manifestUrl: string;
+        homeCatalogs: {
+          catalogId: string;
+          mediaType: string;
+          name: string;
+          isHomeCatalog: boolean;
+        }[] | null;
+        rawCatalogs: { id: string; type: string; name: string; isHome: boolean }[];
+      }[];
+      hidden: string[];
+      order: string[];
+    };
+    const hiddenSet = new Set(parsed.hidden);
+    const customOrder = parsed.order;
     const defs: HomeCatalogDef[] = [];
-    for (const entry of addons) {
-      if (!entry.addon.enabled || !entry.manifest) continue;
-      if (Array.isArray(entry.home_catalogs)) {
-        for (const cat of entry.home_catalogs) {
+    for (const entry of parsed.addonEntries) {
+      if (Array.isArray(entry.homeCatalogs)) {
+        for (const cat of entry.homeCatalogs) {
           if (!cat.isHomeCatalog) continue;
-          const key = `${entry.manifest.id}:${cat.mediaType}:${cat.catalogId}`;
+          const key = `${entry.manifestId}:${cat.mediaType}:${cat.catalogId}`;
           if (hiddenSet.has(key)) continue;
           defs.push({
             key,
-            addonName: entry.manifest.name,
-            manifestUrl: entry.addon.manifest_url,
+            addonName: entry.addonName,
+            manifestUrl: entry.manifestUrl,
             mediaType: cat.mediaType,
             catalogId: cat.catalogId,
             title: cat.name && cat.name.trim() ? cat.name : cat.catalogId,
           });
         }
       } else {
-        for (const cat of entry.manifest.catalogs) {
-          const isHome = cat.extra.every((e) => !e.isRequired);
-          if (!isHome) continue;
-          const key = `${entry.manifest.id}:${cat.type}:${cat.id}`;
+        for (const cat of entry.rawCatalogs) {
+          if (!cat.isHome) continue;
+          const key = `${entry.manifestId}:${cat.type}:${cat.id}`;
           if (hiddenSet.has(key)) continue;
           defs.push({
             key,
-            addonName: entry.manifest.name,
-            manifestUrl: entry.addon.manifest_url,
+            addonName: entry.addonName,
+            manifestUrl: entry.manifestUrl,
             mediaType: cat.type,
             catalogId: cat.id,
             title: cat.name && cat.name.trim() ? cat.name : cat.id,
@@ -469,7 +530,7 @@ export function HomeView({
       });
     }
     return defs;
-  }, [addons, settings.custom_home_catalog_order, settings.hidden_home_catalogs]);
+  }, [catalogConfigKey]);
 
   const hasStreamAddon = useMemo(
     () =>
@@ -622,8 +683,12 @@ export function HomeView({
       addon_base_url: null,
       saved_at_epoch_ms: null,
     };
-    await invoke<LibraryToggleResult>("library_toggle", { item: payload });
-    onLibraryChanged();
+    try {
+      await invoke<LibraryToggleResult>("library_toggle", { item: payload });
+      onLibraryChanged();
+    } catch {
+      // Ignore transient storage errors on hero shortcut button
+    }
   };
 
   const activeHeroKey = activeHero ? `${activeHero.type}:${activeHero.id}` : "";

@@ -42,10 +42,10 @@ fn parse_prefixed_id(raw: &str) -> Option<AnimeSourceId> {
         if id_part.is_empty() || !id_part.chars().all(|c| c.is_ascii_digit()) {
             return None;
         }
+        // Support both `kitsu:<id>:<ep>` and 4-part `kitsu:<id>:<season>:<ep>`
         let parsed_ep = parts
-            .next()
-            .and_then(|s| s.trim().parse::<i32>().ok())
-            .filter(|&e| e > 0);
+            .filter_map(|s| s.trim().parse::<i32>().ok())
+            .rfind(|&e| e > 0);
         return Some(match lower_head.as_str() {
             "mal" => AnimeSourceId::Mal {
                 id: id_part.to_string(),
@@ -71,6 +71,17 @@ fn parse_prefixed_id(raw: &str) -> Option<AnimeSourceId> {
     None
 }
 
+fn extract_episode_from_raw(raw: &str) -> Option<i32> {
+    let parts: Vec<&str> = raw.trim().split(':').collect();
+    if parts.len() >= 3 {
+        return parts
+            .last()
+            .and_then(|s| s.trim().parse::<i32>().ok())
+            .filter(|&e| e > 0);
+    }
+    None
+}
+
 /// Resolves the preferred anime/IMDb source ID and episode number from metadata/player fields.
 pub fn resolve_anime_source(
     imdb_id: Option<&str>,
@@ -81,13 +92,21 @@ pub fn resolve_anime_source(
     // Prefer explicit anime-native identifiers (`mal:`, `kitsu:`, `anilist:`) over IMDb.
     let candidates = [video_id, content_id, imdb_id];
     let mut best: Option<AnimeSourceId> = None;
+    let mut fallback_ep = episode.filter(|&e| e > 0);
 
     for raw in candidates.into_iter().flatten() {
+        if fallback_ep.is_none() {
+            fallback_ep = extract_episode_from_raw(raw);
+        }
         if let Some(parsed) = parse_prefixed_id(raw) {
             match parsed {
                 AnimeSourceId::Mal { .. } => {
-                    best = Some(parsed);
-                    break;
+                    if best
+                        .as_ref()
+                        .is_none_or(|b| !matches!(b, AnimeSourceId::Mal { .. }))
+                    {
+                        best = Some(parsed);
+                    }
                 }
                 AnimeSourceId::Kitsu { .. } | AnimeSourceId::AniList { .. } => {
                     if best.is_none() || matches!(best, Some(AnimeSourceId::Imdb { .. })) {
@@ -111,7 +130,7 @@ pub fn resolve_anime_source(
         AnimeSourceId::Imdb { .. } => None,
     };
 
-    let ep = episode.or(inferred_ep).filter(|&e| e > 0)?;
+    let ep = episode.or(inferred_ep).or(fallback_ep).filter(|&e| e > 0)?;
     Some((source, ep))
 }
 
@@ -185,9 +204,19 @@ pub fn parse_aniskip_response_json(raw_json: &str) -> Vec<SkipSegment> {
     segments
 }
 
-fn extract_mal_id_from_arm_value(val: &Value) -> Option<String> {
+fn extract_mal_id_from_arm_value(val: &Value, season: Option<i32>) -> Option<String> {
     if let Some(arr) = val.as_array() {
-        return arr.iter().find_map(extract_mal_id_from_arm_value);
+        // When ARM returns multiple entries for an IMDb show (typically one per TV cour/season),
+        // prefer matching season index (`1` -> `[0]`, `2` -> `[1]`) before falling back to first.
+        if let Some(s) = season.filter(|&n| n >= 1) {
+            let idx = (s - 1) as usize;
+            if let Some(picked) = arr.get(idx).and_then(|v| extract_mal_id_from_arm_value(v, None)) {
+                return Some(picked);
+            }
+        }
+        return arr
+            .iter()
+            .find_map(|v| extract_mal_id_from_arm_value(v, None));
     }
     let obj = val.as_object()?;
     let mal_val = obj.get("myanimelist")?;
@@ -259,7 +288,7 @@ impl AniSkipClient {
         }
     }
 
-    async fn resolve_mal_id(&self, source: &AnimeSourceId) -> Option<String> {
+    async fn resolve_mal_id(&self, source: &AnimeSourceId, season: Option<i32>) -> Option<String> {
         let (cache_key, arm_url) = match source {
             AnimeSourceId::Mal { id, .. } => return Some(id.clone()),
             AnimeSourceId::Kitsu { id, .. } => (
@@ -271,7 +300,7 @@ impl AniSkipClient {
                 format!("{}/ids?source=anilist&id={id}", self.arm_base_url),
             ),
             AnimeSourceId::Imdb { id } => (
-                format!("imdb:{id}"),
+                format!("imdb:{id}:s{}", season.unwrap_or(1)),
                 format!("{}/imdb?id={id}", self.arm_base_url),
             ),
         };
@@ -283,13 +312,13 @@ impl AniSkipClient {
             }
         }
 
-        let resolved = if !self.arm_base_url.is_empty() {
+        let fetched = if !self.arm_base_url.is_empty() {
             match self.http.get(&arm_url).timeout(ANISKIP_TIMEOUT).send().await {
                 Ok(resp) if resp.status().is_success() => {
                     match read_limited_bytes(resp, METADATA_API_MAX_RESPONSE_BYTES, &arm_url).await {
                         Ok(bytes) => serde_json::from_slice::<Value>(&bytes)
                             .ok()
-                            .and_then(|v| extract_mal_id_from_arm_value(&v)),
+                            .map(|v| extract_mal_id_from_arm_value(&v, season)),
                         Err(_) => None,
                     }
                 }
@@ -299,12 +328,16 @@ impl AniSkipClient {
             None
         };
 
-        let mut guard = self.mal_cache.write().await;
-        if guard.len() >= 512 {
-            guard.clear();
+        // Only cache definitive HTTP 2xx JSON outcomes; do not cache transient network/timeout errors.
+        if let Some(resolved) = fetched {
+            let mut guard = self.mal_cache.write().await;
+            if guard.len() >= 512 {
+                guard.clear();
+            }
+            guard.insert(cache_key, resolved.clone());
+            return resolved;
         }
-        guard.insert(cache_key, resolved.clone());
-        resolved
+        None
     }
 
     /// Fetches anime skip segments from AniSkip (converting `kitsu`/`anilist`/`imdb` to MAL ID via ARM when needed).
@@ -313,6 +346,7 @@ impl AniSkipClient {
         imdb_id: Option<&str>,
         content_id: Option<&str>,
         video_id: Option<&str>,
+        season: Option<i32>,
         episode: Option<i32>,
         is_movie: bool,
     ) -> Vec<SkipSegment> {
@@ -323,7 +357,7 @@ impl AniSkipClient {
             return Vec::new();
         };
 
-        let Some(mal_id) = self.resolve_mal_id(&source).await else {
+        let Some(mal_id) = self.resolve_mal_id(&source, season).await else {
             return Vec::new();
         };
         if self.aniskip_base_url.is_empty() {
@@ -343,24 +377,28 @@ impl AniSkipClient {
             self.aniskip_base_url
         );
 
-        let segments = match self.http.get(&url).timeout(ANISKIP_TIMEOUT).send().await {
+        let fetched = match self.http.get(&url).timeout(ANISKIP_TIMEOUT).send().await {
             Ok(resp) if resp.status().is_success() => {
                 match read_limited_bytes(resp, METADATA_API_MAX_RESPONSE_BYTES, &url).await {
                     Ok(bytes) => std::str::from_utf8(&bytes)
-                        .map(parse_aniskip_response_json)
-                        .unwrap_or_default(),
-                    Err(_) => Vec::new(),
+                        .ok()
+                        .map(parse_aniskip_response_json),
+                    Err(_) => None,
                 }
             }
-            _ => Vec::new(),
+            Ok(resp) if resp.status().as_u16() == 404 => Some(Vec::new()),
+            _ => None,
         };
 
-        let mut guard = self.segments_cache.write().await;
-        if guard.len() >= 512 {
-            guard.clear();
+        if let Some(segments) = fetched {
+            let mut guard = self.segments_cache.write().await;
+            if guard.len() >= 512 {
+                guard.clear();
+            }
+            guard.insert(seg_key, segments.clone());
+            return segments;
         }
-        guard.insert(seg_key, segments.clone());
-        segments
+        Vec::new()
     }
 }
 
@@ -507,7 +545,7 @@ mod tests {
         );
 
         let first = client
-            .fetch_skip_segments(None, Some("kitsu:10941"), Some("kitsu:10941:4"), None, false)
+            .fetch_skip_segments(None, Some("kitsu:10941"), Some("kitsu:10941:4"), None, None, false)
             .await;
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].kind, SkipSegmentKind::Intro);
@@ -515,7 +553,7 @@ mod tests {
 
         // Second lookup hits in-memory cache without additional network requests
         let second = client
-            .fetch_skip_segments(None, Some("kitsu:10941"), Some("kitsu:10941:4"), None, false)
+            .fetch_skip_segments(None, Some("kitsu:10941"), Some("kitsu:10941:4"), None, None, false)
             .await;
         assert_eq!(second, first);
         assert_eq!(arm_hits.load(Ordering::SeqCst), 1);

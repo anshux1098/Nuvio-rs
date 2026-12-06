@@ -73,9 +73,17 @@ pub struct TraktIds {
     pub tmdb: Option<i64>,
 }
 
+fn deserialize_string_null_default<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TraktMediaRef {
+    #[serde(deserialize_with = "deserialize_string_null_default")]
     pub title: String,
     pub year: Option<i32>,
     pub ids: TraktIds,
@@ -219,9 +227,9 @@ impl ScrobbleDeduplicator {
         Self::default()
     }
 
-    /// Returns `true` if the scrobble should be sent and records it; `false` if suppressed.
-    pub fn should_send(
-        &mut self,
+    /// Returns `true` if `action` / `item` / `progress` differs enough from the last sent scrobble.
+    pub fn can_send(
+        &self,
         action: TraktScrobbleAction,
         item: &TraktScrobbleItem,
         progress: f64,
@@ -243,13 +251,42 @@ impl ScrobbleDeduplicator {
                 return false;
             }
         }
+        true
+    }
 
+    /// Records a successfully dispatched scrobble.
+    pub fn record_sent(
+        &mut self,
+        action: TraktScrobbleAction,
+        item: &TraktScrobbleItem,
+        progress: f64,
+        now_epoch_ms: i64,
+    ) {
+        let clamped_progress = if progress.is_finite() {
+            progress.clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
         self.last = Some(LastScrobble {
             action,
-            item_key,
+            item_key: item.dedup_key(),
             progress: clamped_progress,
             sent_at_ms: now_epoch_ms,
         });
+    }
+
+    /// Returns `true` if the scrobble should be sent and records it; `false` if suppressed.
+    pub fn should_send(
+        &mut self,
+        action: TraktScrobbleAction,
+        item: &TraktScrobbleItem,
+        progress: f64,
+        now_epoch_ms: i64,
+    ) -> bool {
+        if !self.can_send(action, item, progress, now_epoch_ms) {
+            return false;
+        }
+        self.record_sent(action, item, progress, now_epoch_ms);
         true
     }
 }
@@ -676,10 +713,11 @@ pub struct TraktScrobbleOutcome {
     pub refreshed_tokens: Option<TraktSessionTokens>,
 }
 
-/// Stateful service coordinating Trakt OAuth token refresh and duplicate scrobble suppression.
+/// Stateful service coordinating serialized Trakt OAuth token refresh and duplicate scrobble suppression.
 pub struct TraktScrobbleService {
     client: TraktClient,
     deduplicator: tokio::sync::Mutex<ScrobbleDeduplicator>,
+    refresh_lock: tokio::sync::Mutex<()>,
 }
 
 impl Default for TraktScrobbleService {
@@ -693,6 +731,7 @@ impl TraktScrobbleService {
         Self {
             client,
             deduplicator: tokio::sync::Mutex::new(ScrobbleDeduplicator::new()),
+            refresh_lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -708,10 +747,16 @@ impl TraktScrobbleService {
         episode: Option<i32>,
     ) -> Option<TraktScrobbleItem> {
         let clean_imdb = imdb_id.trim();
-        if clean_imdb.is_empty() {
+        if !clean_imdb.starts_with("tt")
+            || clean_imdb.len() <= 2
+            || !clean_imdb[2..].chars().all(|c| c.is_ascii_digit())
+        {
             return None;
         }
-        if media_type == "series" || (season.is_some() && episode.is_some()) {
+        if media_type.trim().eq_ignore_ascii_case("series")
+            || media_type.trim().eq_ignore_ascii_case("anime")
+            || (season.is_some() && episode.is_some())
+        {
             match (season, episode) {
                 (Some(s), Some(e)) => Some(TraktScrobbleItem::Episode {
                     show_imdb_id: clean_imdb.to_string(),
@@ -727,7 +772,7 @@ impl TraktScrobbleService {
         }
     }
 
-    /// Refreshes Trakt OAuth tokens when near expiry, returning the active access token and optional refreshed bundle.
+    /// Refreshes Trakt OAuth tokens when near expiry (serialized to protect single-use refresh tokens).
     pub async fn ensure_valid_access_token(
         &self,
         client_id: &str,
@@ -735,6 +780,7 @@ impl TraktScrobbleService {
         tokens: &TraktSessionTokens,
         now_sec: i64,
     ) -> CoreResult<(String, Option<TraktSessionTokens>)> {
+        let _guard = self.refresh_lock.lock().await;
         let mut active_access = tokens.access_token.clone();
         let mut refreshed_tokens = None;
 
@@ -763,7 +809,33 @@ impl TraktScrobbleService {
         Ok((active_access, refreshed_tokens))
     }
 
-    /// Refreshes expired tokens if needed, checks scrobble deduplication, and dispatches the scrobble.
+    /// Forces an OAuth token refresh (e.g. after a `401 Unauthorized` response).
+    pub async fn force_refresh_access_token(
+        &self,
+        client_id: &str,
+        client_secret: &str,
+        refresh_token: &str,
+        now_sec: i64,
+    ) -> CoreResult<TraktSessionTokens> {
+        let _guard = self.refresh_lock.lock().await;
+        let refreshed = self
+            .client
+            .refresh_token(client_id, client_secret, refresh_token)
+            .await?;
+        let base_created = if refreshed.created_at > 0 {
+            refreshed.created_at
+        } else {
+            now_sec
+        };
+        let expires_at = base_created.saturating_add(refreshed.expires_in);
+        Ok(TraktSessionTokens {
+            access_token: refreshed.access_token,
+            refresh_token: refreshed.refresh_token,
+            expires_at_epoch_sec: expires_at,
+        })
+    }
+
+    /// Checks scrobble deduplication and dispatches scrobble, retrying once on HTTP 401 when a refresh token exists.
     #[allow(clippy::too_many_arguments)]
     pub async fn scrobble_with_refresh(
         &self,
@@ -775,14 +847,14 @@ impl TraktScrobbleService {
         progress: f64,
         now_sec: i64,
     ) -> CoreResult<TraktScrobbleOutcome> {
-        let (active_access, refreshed_tokens) = self
+        let (mut active_access, mut refreshed_tokens) = self
             .ensure_valid_access_token(client_id, client_secret, tokens, now_sec)
             .await?;
 
         let now_ms = now_sec.saturating_mul(1000);
         let allowed = {
-            let mut dedup = self.deduplicator.lock().await;
-            dedup.should_send(action, item, progress, now_ms)
+            let dedup = self.deduplicator.lock().await;
+            dedup.can_send(action, item, progress, now_ms)
         };
         if !allowed {
             return Ok(TraktScrobbleOutcome {
@@ -791,9 +863,44 @@ impl TraktScrobbleService {
             });
         }
 
-        self.client
+        let send_res = self
+            .client
             .scrobble(client_id, &active_access, action, item, progress)
-            .await?;
+            .await;
+
+        if let Err(CoreError::HttpStatus { status: 401, .. }) = send_res {
+            if refreshed_tokens.is_none() && !tokens.refresh_token.trim().is_empty() {
+                if let Ok(new_tokens) = self
+                    .force_refresh_access_token(
+                        client_id,
+                        client_secret,
+                        &tokens.refresh_token,
+                        now_sec,
+                    )
+                    .await
+                {
+                    active_access = new_tokens.access_token.clone();
+                    refreshed_tokens = Some(new_tokens);
+                    self.client
+                        .scrobble(client_id, &active_access, action, item, progress)
+                        .await?;
+                    self.deduplicator
+                        .lock()
+                        .await
+                        .record_sent(action, item, progress, now_ms);
+                    return Ok(TraktScrobbleOutcome {
+                        sent: true,
+                        refreshed_tokens,
+                    });
+                }
+            }
+        }
+
+        send_res?;
+        self.deduplicator
+            .lock()
+            .await
+            .record_sent(action, item, progress, now_ms);
 
         Ok(TraktScrobbleOutcome {
             sent: true,

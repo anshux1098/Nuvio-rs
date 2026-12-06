@@ -22,8 +22,10 @@ import type {
   BootstrapPayload,
   CachedStreamLink,
   MetaPreview,
+  P2pStartResponse,
   PlayerLaunchTarget,
   PlayerSettings,
+  StreamItem,
   WatchProgressEntry,
 } from "./types/stremio";
 
@@ -62,6 +64,7 @@ const TAB_ORDER: NavTab[] = ["home", "discover", "search", "library", "addons", 
 export function App() {
   const [bootstrap, setBootstrap] = useState<BootstrapPayload | null>(null);
   const [loading, setLoading] = useState(true);
+  const [imageBridgeReady, setImageBridgeReady] = useState(false);
   const [bootError, setBootError] = useState<string | null>(null);
 
   const [activeTab, setActiveTab] = useState<NavTab>("home");
@@ -119,7 +122,8 @@ export function App() {
   useEffect(() => {
     invoke<string>("image_bridge_url")
       .then((url) => setImageBridgeBaseUrl(url))
-      .catch(() => {});
+      .catch(() => {})
+      .finally(() => setImageBridgeReady(true));
     void refreshBootstrap();
   }, [refreshBootstrap]);
 
@@ -204,13 +208,20 @@ export function App() {
         event.preventDefault();
         setDetailRoute(null);
         setActiveTab("search");
-      } else if (event.key === "Escape" && detailRoute) {
+      } else if (
+        event.key === "Escape" &&
+        detailRoute &&
+        !document.querySelector('[aria-modal="true"]')
+      ) {
         event.preventDefault();
         setDetailRoute(null);
-      } else if (event.key >= "1" && event.key <= "5") {
+      } else if (event.key >= "1" && event.key <= "6") {
         const nextTab = TAB_ORDER[Number(event.key) - 1];
         if (nextTab) {
           event.preventDefault();
+          if (nextTab === "settings") {
+            setSettingsInitialSection("playback");
+          }
           setDetailRoute(null);
           setActiveTab(nextTab);
         }
@@ -392,12 +403,13 @@ export function App() {
         return;
       }
 
+      const isEpisodic = ["series", "tv", "anime"].includes(entry.content_type.toLowerCase());
       const [groups, metaRes] = await Promise.all([
         invoke<AddonStreamGroup[]>("streams_fetch", {
           mediaType: entry.content_type,
           videoId: entry.video_id,
         }),
-        entry.content_type.toLowerCase() === "series"
+        isEpisodic
           ? invoke<{
               meta: {
                 videos: {
@@ -413,28 +425,34 @@ export function App() {
             )
           : Promise.resolve(null),
       ]);
-      const httpStreams = groups
+      const p2pEnabled = bootstrap?.settings.p2p_enabled !== false;
+      const isHttpStream = (s: StreamItem) => {
+        const u = s.url?.trim().toLowerCase() ?? "";
+        return u.startsWith("http://") || u.startsWith("https://");
+      };
+      const isP2pStream = (s: StreamItem) => {
+        const u = s.url?.trim().toLowerCase() ?? "";
+        return u.startsWith("magnet:") || u.startsWith("torrent://") || Boolean(s.infoHash?.trim());
+      };
+      const playableStreams = groups
         .flatMap((g) => g.streams)
-        .filter((s) => {
-          const u = s.url?.trim() ?? "";
-          return u.startsWith("http://") || u.startsWith("https://");
-        })
+        .filter((s) => isHttpStream(s) || (p2pEnabled && isP2pStream(s)))
         .sort((a, b) => (b.score?.score ?? 0) - (a.score?.score ?? 0));
-      const matchedStream = httpStreams[0];
-      const firstHttpUrl = matchedStream?.url?.trim();
+      const matchedStream = playableStreams[0];
+      const episodesQueue = metaRes?.meta.videos
+        ? buildOrderedEpisodesQueue(metaRes.meta.videos, entry.backdrop ?? null)
+        : undefined;
 
-      if (firstHttpUrl) {
-        const episodesQueue = metaRes?.meta.videos
-          ? buildOrderedEpisodesQueue(metaRes.meta.videos, entry.backdrop ?? null)
-          : undefined;
-        const headers = matchedStream?.behaviorHints?.proxyHeaders?.request ?? null;
+      if (matchedStream && isHttpStream(matchedStream)) {
+        const firstHttpUrl = matchedStream.url!.trim();
+        const headers = matchedStream.behaviorHints?.proxyHeaders?.request ?? null;
 
         void invoke("stream_link_cache_set", {
           entry: {
             cache_key: linkCacheKey,
             url: firstHttpUrl,
             headers: headers ?? {},
-            resolution: matchedStream?.score?.resolution ?? null,
+            resolution: matchedStream.score?.resolution ?? null,
           },
         }).catch(() => {});
 
@@ -442,7 +460,7 @@ export function App() {
           url: firstHttpUrl,
           headers,
           linkCacheKey,
-          fallbackStreams: httpStreams.slice(1, 6),
+          fallbackStreams: playableStreams.slice(1, 6),
           title: entry.title,
           subtitle: episodeSubtitle,
           contentId: entry.content_id,
@@ -458,7 +476,49 @@ export function App() {
           episodesQueue,
           preferredStreamHint: {
             preferP2p: false,
-            resolution: matchedStream?.score?.resolution ?? null,
+            resolution: matchedStream.score?.resolution ?? null,
+            bingeGroup: matchedStream.behaviorHints?.bingeGroup ?? null,
+          },
+        });
+        return;
+      }
+
+      if (matchedStream && p2pEnabled && isP2pStream(matchedStream)) {
+        const magnetUri =
+          matchedStream.url && matchedStream.url.toLowerCase().startsWith("magnet:")
+            ? matchedStream.url
+            : null;
+        const p2p = await invoke<P2pStartResponse>("engine_start_p2p", {
+          infoHash: matchedStream.infoHash,
+          fileIdx: matchedStream.fileIdx,
+          magnetUri,
+          sources: matchedStream.sources ?? [],
+          fileMustInclude:
+            matchedStream.fileMustInclude ?? matchedStream.behaviorHints?.filename ?? null,
+        });
+        setPlayerTarget({
+          url: p2p.stream_url,
+          headers: null,
+          linkCacheKey,
+          fallbackStreams: playableStreams.slice(1, 6),
+          title: entry.title,
+          subtitle: episodeSubtitle,
+          contentId: entry.content_id,
+          contentType: entry.content_type,
+          videoId: entry.video_id,
+          imdbId: resolvedIdentity.imdbId,
+          p2pSessionId: p2p.session_id,
+          poster: entry.poster,
+          backdrop: entry.backdrop,
+          seasonNumber: resolvedIdentity.season,
+          episodeNumber: resolvedIdentity.episode,
+          episodeTitle: entry.episode_title,
+          resumePositionMs: entry.position_ms,
+          episodesQueue,
+          preferredStreamHint: {
+            preferP2p: true,
+            resolution: matchedStream.score?.resolution ?? null,
+            bingeGroup: matchedStream.behaviorHints?.bingeGroup ?? null,
           },
         });
         return;
@@ -493,60 +553,68 @@ export function App() {
     void refreshBootstrap();
   }, [refreshBootstrap]);
 
-  // Transparent native libmpv mode: hide titlebar & browse views completely.
-  if (playerTarget) {
-    return (
-      <Suspense fallback={null}>
-        <PlayerOverlay
-          target={playerTarget}
-          settings={bootstrap?.settings ?? DEFAULT_PLAYER_SETTINGS}
-          traktConnected={bootstrap?.trakt_connected ?? false}
-          onReplaceTarget={(next) => setPlayerTarget(next)}
-          onClose={handleClosePlayer}
-        />
-      </Suspense>
-    );
-  }
-
+  // Keep browse views mounted (hidden via `display: none`) during playback so scroll/detail state survives.
   return (
-    <div className="relative flex h-screen w-screen flex-col overflow-hidden bg-[#08090C] text-[#F5F5F7]">
-      <Titlebar
-        activeTab={activeTab}
-        inDetail={detailRoute !== null}
-        scrolled={scrolled}
-        profiles={bootstrap?.profiles ?? []}
-        activeProfile={bootstrap?.active_profile ?? null}
-        onSelectTab={(tab) => {
-          setDetailRoute(null);
-          setActiveTab(tab);
-        }}
-        onBack={() => setDetailRoute(null)}
-        onSwitchProfile={(idx) => void handleProfileSwitch(idx)}
-        onCreateProfile={handleCreateProfile}
-      />
+    <>
+      {playerTarget && (
+        <Suspense fallback={null}>
+          <PlayerOverlay
+            target={playerTarget}
+            settings={bootstrap?.settings ?? DEFAULT_PLAYER_SETTINGS}
+            traktConnected={bootstrap?.trakt_connected ?? false}
+            onReplaceTarget={(next) => setPlayerTarget(next)}
+            onClose={handleClosePlayer}
+          />
+        </Suspense>
+      )}
 
-      <main
-        ref={scrollContainerRef}
-        onScroll={(e) => setScrolled(e.currentTarget.scrollTop > 24)}
-        className="flex-1 overflow-y-auto"
+      <div
+        className={
+          playerTarget
+            ? "hidden"
+            : "relative flex h-screen w-screen flex-col overflow-hidden bg-[#08090C] text-[#F5F5F7]"
+        }
       >
-        {bootError && (
-          <div className="mx-10 mt-14 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-red-500/30 bg-red-950/30 px-5 py-3 text-xs text-red-200">
-            <span>{bootError}</span>
-            <button
-              type="button"
-              onClick={() => {
-                setLoading(true);
-                void refreshBootstrap(true);
-              }}
-              className="rounded-full bg-red-500/20 px-3.5 py-1 font-semibold text-red-100 hover:bg-red-500/30"
-            >
-              Retry
-            </button>
-          </div>
-        )}
+        <Titlebar
+          activeTab={activeTab}
+          inDetail={detailRoute !== null}
+          scrolled={scrolled}
+          profiles={bootstrap?.profiles ?? []}
+          activeProfile={bootstrap?.active_profile ?? null}
+          onSelectTab={(tab) => {
+            if (tab === "settings") {
+              setSettingsInitialSection("playback");
+            }
+            setDetailRoute(null);
+            setActiveTab(tab);
+          }}
+          onBack={() => setDetailRoute(null)}
+          onSwitchProfile={(idx) => void handleProfileSwitch(idx)}
+          onCreateProfile={handleCreateProfile}
+        />
 
-        {loading ? (
+        <main
+          ref={scrollContainerRef}
+          onScroll={(e) => setScrolled(e.currentTarget.scrollTop > 24)}
+          className="flex-1 overflow-y-auto"
+        >
+          {bootError && (
+            <div className="mx-10 mt-14 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-red-500/30 bg-red-950/30 px-5 py-3 text-xs text-red-200">
+              <span>{bootError}</span>
+              <button
+                type="button"
+                onClick={() => {
+                  setLoading(true);
+                  void refreshBootstrap(true);
+                }}
+                className="rounded-full bg-red-500/20 px-3.5 py-1 font-semibold text-red-100 hover:bg-red-500/30"
+              >
+                Retry
+              </button>
+            </div>
+          )}
+
+          {loading || !imageBridgeReady ? (
           <div className="space-y-8">
             <div className="h-[56vh] min-h-[440px] w-full animate-pulse bg-white/[0.03]" />
             <div className="flex gap-5 px-10">
@@ -678,12 +746,13 @@ export function App() {
         }}
       />
 
-      <AmbientScreensaver
-        active={screensaverActive}
-        items={featuredItems}
-        onDismiss={() => setScreensaverActive(false)}
-      />
-    </div>
+        <AmbientScreensaver
+          active={screensaverActive}
+          items={featuredItems}
+          onDismiss={() => setScreensaverActive(false)}
+        />
+      </div>
+    </>
   );
 }
 

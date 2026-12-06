@@ -15,14 +15,14 @@ use librqbit::{
     PeerConnectionOptions, Session, SessionOptions,
 };
 use serde::{Deserialize, Serialize};
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 
 use crate::error::{EngineError, EngineResult};
 use crate::http_bridge::AsyncReadSeek;
 
 pub const DEFAULT_METADATA_TIMEOUT: Duration = Duration::from_secs(45);
 pub const DEFAULT_PEER_LIMIT: usize = 32;
-const VIDEO_EXTENSIONS: &[&str] = &[".mkv", ".mp4", ".webm", ".avi", ".mov"];
+const VIDEO_EXTENSIONS: &[&str] = &[".mkv", ".mp4", ".webm", ".avi", ".mov", ".m4v", ".ts", ".m2ts"];
 
 /// Reliable public fallback trackers (UDP + HTTP) merged with addon-supplied trackers.
 pub const PUBLIC_FALLBACK_TRACKERS: &[&str] = &[
@@ -357,7 +357,8 @@ pub struct TorrentEngine {
     cache_dir: PathBuf,
     dht_enabled: bool,
     metadata_timeout: Duration,
-    active: RwLock<HashMap<String, TorrentSessionHandle>>,
+    active: Arc<RwLock<HashMap<String, TorrentSessionHandle>>>,
+    start_lock: Mutex<()>,
 }
 
 impl std::fmt::Debug for TorrentEngine {
@@ -429,13 +430,15 @@ impl TorrentEngine {
             cache_dir: dir,
             dht_enabled: true,
             metadata_timeout,
-            active: RwLock::new(HashMap::new()),
+            active: Arc::new(RwLock::new(HashMap::new())),
+            start_lock: Mutex::new(()),
         })
     }
 
     /// Starts streaming a torrent, reusing an active live `librqbit` handle when `info_hash`
     /// matches (ideal for multi-file season packs), otherwise tearing down prior sessions first.
     pub async fn start_stream(&self, req: P2pStartRequest) -> EngineResult<TorrentSessionHandle> {
+        let _start_guard = self.start_lock.lock().await;
         let req_hash = extract_request_info_hash(&req);
 
         // Reuse live season-pack handle if the requested info_hash is already active.
@@ -494,8 +497,14 @@ impl TorrentEngine {
                             };
 
                             let mut guard = self.active.write().await;
-                            guard.remove(&reused.session_id);
                             guard.insert(new_session_id, entry.clone());
+                            // Keep old session_id alive briefly so trailing HTTP Range/stats reads drain cleanly.
+                            let active_arc = Arc::clone(&self.active);
+                            let old_session_id = reused.session_id.clone();
+                            tokio::spawn(async move {
+                                tokio::time::sleep(Duration::from_secs(2)).await;
+                                active_arc.write().await.remove(&old_session_id);
+                            });
                             return Ok(entry);
                         }
                     }
@@ -511,17 +520,17 @@ impl TorrentEngine {
         // librqbit never allocates or fetches pieces for unrelated episodes. When file_idx is not
         // provided, start paused while resolving metadata so we only download the chosen video file.
         let initial_only_files = req.file_idx.map(|idx| vec![idx]);
-        let start_paused = initial_only_files.is_none();
+        let mut start_paused = initial_only_files.is_none();
         let add_opts = AddTorrentOptions {
             overwrite: true,
             paused: start_paused,
-            only_files: initial_only_files,
+            only_files: initial_only_files.clone(),
             peer_limit: Some(DEFAULT_PEER_LIMIT),
-            trackers: Some(trackers),
+            trackers: Some(trackers.clone()),
             ..Default::default()
         };
 
-        let response = tokio::time::timeout(
+        let first_attempt = tokio::time::timeout(
             self.metadata_timeout,
             self.session.add_torrent(AddTorrent::from_url(&magnet), Some(add_opts)),
         )
@@ -532,8 +541,36 @@ impl TorrentEngine {
                 self.metadata_timeout.as_secs(),
                 self.dht_enabled,
             ))
-        })?
-        .map_err(|e| EngineError::P2p(format!("failed to add torrent: {e:#}")))?;
+        })?;
+
+        let response = match first_attempt {
+            Ok(resp) => resp,
+            Err(err) if initial_only_files.is_some() && format!("{err:#}").to_ascii_lowercase().contains("out of range") => {
+                start_paused = true;
+                let fallback_opts = AddTorrentOptions {
+                    overwrite: true,
+                    paused: true,
+                    only_files: None,
+                    peer_limit: Some(DEFAULT_PEER_LIMIT),
+                    trackers: Some(trackers),
+                    ..Default::default()
+                };
+                tokio::time::timeout(
+                    self.metadata_timeout,
+                    self.session.add_torrent(AddTorrent::from_url(&magnet), Some(fallback_opts)),
+                )
+                .await
+                .map_err(|t_err| {
+                    EngineError::P2p(format!(
+                        "timed out waiting for torrent metadata after {}s (trackers={tracker_count}, dht_enabled={}, peers_seen=0): {t_err}",
+                        self.metadata_timeout.as_secs(),
+                        self.dht_enabled,
+                    ))
+                })?
+                .map_err(|e| EngineError::P2p(format!("failed to add torrent: {e:#}")))?
+            }
+            Err(err) => return Err(EngineError::P2p(format!("failed to add torrent: {err:#}"))),
+        };
 
         let torrent_id = match &response {
             librqbit::AddTorrentResponse::Added(id, _)

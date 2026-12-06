@@ -191,6 +191,10 @@ export function SettingsView({
   }, []);
 
   useEffect(() => {
+    setDeviceCode(null);
+    setTraktPollingMsg(null);
+    setTraktSyncMsg(null);
+    setTraktError(null);
     void loadTraktStatus();
     void loadCacheStats();
     void loadDiagnostics();
@@ -199,7 +203,7 @@ export function SettingsView({
         window.clearTimeout(pollTimerRef.current);
       }
     };
-  }, [loadCacheStats, loadDiagnostics, loadTraktStatus]);
+  }, [activeProfile.profile_index, loadCacheStats, loadDiagnostics, loadTraktStatus]);
 
   useEffect(() => {
     if (!deviceCode) return;
@@ -737,10 +741,12 @@ export function SettingsView({
                 <div className="flex items-center justify-between gap-4 px-6 py-4">
                   <div>
                     <p className="text-xs font-medium text-white/90">
-                      Dolby Vision / HDR Tone-Mapping (`gpu-next`)
+                      Dolby Vision / HDR Tone-Mapping (gpu-next)
                     </p>
                     <p className="text-[11px] text-white/50">
-                      Forces `vo=gpu-next` + `target-colorspace-hint=yes` for accurate DV Profile 7 &amp; HDR playback.
+                      Forces <code className="font-mono text-white/75">vo=gpu-next</code> +{" "}
+                      <code className="font-mono text-white/75">target-colorspace-hint=yes</code> for
+                      accurate DV Profile 7 &amp; HDR playback.
                     </p>
                   </div>
                   <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-white/80">
@@ -1191,14 +1197,23 @@ export function SettingsView({
                         </p>
                       </div>
                       {deviceCode.verification_url.startsWith("https://") ? (
-                        <a
-                          href={deviceCode.verification_url}
-                          target="_blank"
-                          rel="noreferrer"
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void invoke("open_external_url", {
+                              url: deviceCode.verification_url,
+                            }).catch((err) =>
+                              setTraktError(
+                                typeof err === "string"
+                                  ? err
+                                  : "Failed to open Trakt activation page"
+                              )
+                            )
+                          }
                           className="apple-pill-cta rounded-full px-4 py-2 text-xs font-semibold"
                         >
                           Open {deviceCode.verification_url}
-                        </a>
+                        </button>
                       ) : (
                         <span className="rounded-xl border border-amber-500/35 bg-amber-950/35 px-3 py-1.5 text-xs text-amber-200">
                           Blocked non-HTTPS activation URL
@@ -1477,10 +1492,19 @@ export function SettingsView({
                             </button>
                           )}
                           {(updateResult.download_url ?? updateResult.release_url).startsWith("https://") && (
-                            <a
-                              href={updateResult.download_url ?? updateResult.release_url}
-                              target="_blank"
-                              rel="noreferrer"
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void invoke("open_external_url", {
+                                  url: updateResult.download_url ?? updateResult.release_url,
+                                }).catch((err) =>
+                                  setUpdateErr(
+                                    typeof err === "string"
+                                      ? err
+                                      : "Failed to open update download link"
+                                  )
+                                )
+                              }
                               className={`${
                                 updateResult.source === "tauri_updater"
                                   ? "rounded-full bg-white/[0.1] text-white hover:bg-white/[0.18]"
@@ -1488,18 +1512,27 @@ export function SettingsView({
                               } rounded-full px-4 py-1.5 text-xs font-semibold`}
                             >
                               {updateResult.asset_name ? `Download ${updateResult.asset_name}` : "Open Release"}
-                            </a>
+                            </button>
                           )}
                           {updateResult.portable_url &&
                             updateResult.portable_url.startsWith("https://") && (
-                              <a
-                                href={updateResult.portable_url}
-                                target="_blank"
-                                rel="noreferrer"
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void invoke("open_external_url", {
+                                    url: updateResult.portable_url,
+                                  }).catch((err) =>
+                                    setUpdateErr(
+                                      typeof err === "string"
+                                        ? err
+                                        : "Failed to open portable download link"
+                                    )
+                                  )
+                                }
                                 className="rounded-full bg-white/[0.1] px-4 py-1.5 text-xs font-semibold text-white transition hover:bg-white/[0.18]"
                               >
                                 {updateResult.portable_asset_name ?? "Portable (.zip)"}
-                              </a>
+                              </button>
                             )}
                         </div>
                       </div>

@@ -61,7 +61,7 @@ impl ImageCacheRepository {
                     params![input.url, input.file_path, size_bytes, accessed_at],
                 )?;
 
-                evict_lru_locked(conn, max_budget_bytes.max(0))
+                evict_lru_locked(conn, max_budget_bytes.max(0), Some(input.url.as_str()))
             })
             .await
     }
@@ -121,12 +121,16 @@ impl ImageCacheRepository {
 
     pub async fn evict_to_budget(&self, max_budget_bytes: i64) -> StorageResult<Vec<String>> {
         self.db
-            .with_conn(move |conn| evict_lru_locked(conn, max_budget_bytes.max(0)))
+            .with_conn(move |conn| evict_lru_locked(conn, max_budget_bytes.max(0), None))
             .await
     }
 }
 
-fn evict_lru_locked(conn: &mut rusqlite::Connection, max_budget_bytes: i64) -> StorageResult<Vec<String>> {
+fn evict_lru_locked(
+    conn: &mut rusqlite::Connection,
+    max_budget_bytes: i64,
+    keep_url: Option<&str>,
+) -> StorageResult<Vec<String>> {
     let mut total: i64 = conn.query_row(
         "SELECT COALESCE(SUM(size_bytes), 0) FROM image_cache",
         [],
@@ -155,6 +159,9 @@ fn evict_lru_locked(conn: &mut rusqlite::Connection, max_budget_bytes: i64) -> S
     for (url, file_path, size_bytes) in candidates {
         if total <= max_budget_bytes {
             break;
+        }
+        if keep_url == Some(url.as_str()) {
+            continue;
         }
         tx.execute("DELETE FROM image_cache WHERE url = ?1", [&url])?;
         total -= size_bytes;

@@ -59,6 +59,7 @@ function EpisodeCard({
       onKeyDown={(e) => {
         if (e.key === "Enter" || e.key === " ") {
           e.preventDefault();
+          e.stopPropagation();
           onSelect();
         }
       }}
@@ -261,8 +262,11 @@ export function DetailView({
   const [activeChips, setActiveChips] = useState<StreamChipFilter[]>([]);
   const [logoFailed, setLogoFailed] = useState(false);
   const [activeTrailer, setActiveTrailer] = useState<MetaTrailer | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
   const streamsSectionRef = useRef<HTMLElement | null>(null);
   const detailContainerRef = useRef<HTMLDivElement | null>(null);
+  const continueWatchingRef = useRef(continueWatching);
+  continueWatchingRef.current = continueWatching;
 
   useSpatialNav({
     enabled: true,
@@ -302,15 +306,51 @@ export function DetailView({
         if (cancelled) return;
         setMeta(res.meta);
         if (res.meta.videos.length > 0) {
-          const seasons = Array.from(
-            new Set(res.meta.videos.map((v) => v.season ?? 0))
-          ).sort((a, b) => (a === 0 ? 1 : b === 0 ? -1 : a - b));
-          const initialSeason = seasons.includes(1) ? 1 : (seasons[0] ?? 0);
+          const grouped = new Map<number, VideoItem[]>();
+          for (const v of res.meta.videos) {
+            const seasonNum = v.season ?? 0;
+            const arr = grouped.get(seasonNum) ?? [];
+            arr.push(v);
+            grouped.set(seasonNum, arr);
+          }
+          for (const arr of grouped.values()) {
+            arr.sort((a, b) => (a.episode ?? 0) - (b.episode ?? 0));
+          }
+          const seasonsSorted = Array.from(grouped.keys()).sort((a, b) =>
+            a === 0 ? 1 : b === 0 ? -1 : a - b
+          );
+
+          const cwMatch = continueWatchingRef.current.find(
+            (cw) => cw.content_id === contentId
+          );
+          const cwEp = cwMatch
+            ? res.meta.videos.find((v) => {
+                const epIdentity = resolveEpisodeIdentity({
+                  imdbId: res.meta.imdbId,
+                  contentId: res.meta.id,
+                  videoId: v.id,
+                  seasonNumber: v.season ?? null,
+                  episodeNumber: v.episode ?? null,
+                });
+                return (
+                  v.id === cwMatch.video_id ||
+                  (cwMatch.season_number != null &&
+                    cwMatch.episode_number != null &&
+                    epIdentity.season === cwMatch.season_number &&
+                    epIdentity.episode === cwMatch.episode_number)
+                );
+              })
+            : undefined;
+
+          const initialSeason = cwEp
+            ? (cwEp.season ?? 0)
+            : seasonsSorted.includes(1)
+              ? 1
+              : (seasonsSorted[0] ?? 0);
+          const sortedSeasonEps = grouped.get(initialSeason) ?? [];
+          const firstEp = cwEp ?? sortedSeasonEps[0] ?? res.meta.videos[0] ?? null;
           setSelectedSeason(initialSeason);
-          const firstEp =
-            res.meta.videos.find((v) => (v.season ?? 0) === initialSeason) ??
-            res.meta.videos[0];
-          setSelectedEpisode(firstEp ?? null);
+          setSelectedEpisode(firstEp);
         }
       })
       .catch((err) => {
@@ -484,36 +524,55 @@ export function DetailView({
   ) => {
     e.stopPropagation();
     if (!meta) return;
-    const key = buildEpisodeKey(meta.id, ep.season, ep.episode);
-    if (alreadyWatched) {
-      await invoke("watch_progress_remove", { progressKey: key });
-    } else {
-      const payload: MarkWatchedInput = {
-        content_id: meta.id,
-        content_type: meta.type,
-        video_id: ep.id,
-        title: meta.name,
-        poster: meta.poster,
-        backdrop: ep.thumbnail ?? meta.background,
-        season_number: ep.season,
-        episode_number: ep.episode,
-        episode_title: ep.title,
-        duration_ms: ep.runtimeMinutes ? ep.runtimeMinutes * 60_000 : null,
-      };
-      await invoke("watch_progress_mark_watched", { entry: payload });
+    setActionError(null);
+    const resolvedEp = resolveEpisodeIdentity({
+      imdbId: meta.imdbId,
+      contentId: meta.id,
+      videoId: ep.id,
+      seasonNumber: ep.season ?? null,
+      episodeNumber: ep.episode ?? null,
+    });
+    const key = buildEpisodeKey(meta.id, resolvedEp.season, resolvedEp.episode);
+    try {
+      if (alreadyWatched) {
+        await invoke("watch_progress_remove", { progressKey: key });
+      } else {
+        const payload: MarkWatchedInput = {
+          content_id: meta.id,
+          content_type: meta.type,
+          video_id: ep.id,
+          title: meta.name,
+          poster: meta.poster,
+          backdrop: ep.thumbnail ?? meta.background,
+          season_number: resolvedEp.season,
+          episode_number: resolvedEp.episode,
+          episode_title: ep.title,
+          duration_ms: ep.runtimeMinutes ? ep.runtimeMinutes * 60_000 : null,
+        };
+        await invoke("watch_progress_mark_watched", { entry: payload });
+      }
+      onProgressChanged();
+    } catch (err) {
+      setActionError(typeof err === "string" ? err : "Failed to update watched state");
     }
-    onProgressChanged();
   };
 
   const activeProgress = useMemo(() => {
     if (!meta || !activeVideoId) return null;
+    const selectedIdentity = resolveEpisodeIdentity({
+      imdbId: meta.imdbId,
+      contentId: meta.id,
+      videoId: activeVideoId,
+      seasonNumber: selectedEpisode?.season ?? null,
+      episodeNumber: selectedEpisode?.episode ?? null,
+    });
     return (
       continueWatching.find(
         (entry) =>
           entry.video_id === activeVideoId ||
           (entry.content_id === meta.id &&
-            entry.season_number === (selectedEpisode?.season ?? null) &&
-            entry.episode_number === (selectedEpisode?.episode ?? null))
+            entry.season_number === selectedIdentity.season &&
+            entry.episode_number === selectedIdentity.episode)
       ) ?? null
     );
   }, [activeVideoId, continueWatching, meta, selectedEpisode]);
@@ -531,6 +590,7 @@ export function DetailView({
 
   const handleToggleLibrary = async () => {
     if (!meta) return;
+    setActionError(null);
     const payload: LibraryItemInput = {
       content_id: meta.id,
       content_type: meta.type,
@@ -545,8 +605,12 @@ export function DetailView({
       addon_base_url: null,
       saved_at_epoch_ms: null,
     };
-    await invoke<LibraryToggleResult>("library_toggle", { item: payload });
-    onLibraryChanged();
+    try {
+      await invoke<LibraryToggleResult>("library_toggle", { item: payload });
+      onLibraryChanged();
+    } catch (err) {
+      setActionError(typeof err === "string" ? err : "Failed to update library");
+    }
   };
 
   const handleSelectStream = async (stream: StreamItem) => {
@@ -852,6 +916,11 @@ export function DetailView({
               </button>
             )}
           </div>
+          {actionError && (
+            <p className="mt-3 max-w-md rounded-xl border border-red-500/35 bg-red-950/40 px-3.5 py-2 text-xs text-red-200">
+              {actionError}
+            </p>
+          )}
         </div>
       </section>
 
@@ -869,8 +938,8 @@ export function DetailView({
                   type="button"
                   onClick={() => {
                     setSelectedSeason(seasonNum);
-                    const first = meta.videos.find((v) => (v.season ?? 0) === seasonNum);
-                    if (first) setSelectedEpisode(first);
+                    const seasonEps = episodesBySeason.get(seasonNum) ?? [];
+                    if (seasonEps[0]) setSelectedEpisode(seasonEps[0]);
                   }}
                   className={`rounded-full px-3.5 py-1.5 text-xs font-medium transition ${
                     selectedSeason === seasonNum
@@ -887,14 +956,26 @@ export function DetailView({
           <div className="no-scrollbar flex gap-5 overflow-x-auto px-10 pt-3 pb-6">
             {episodesForSeason.map((ep) => {
               const isSelected = selectedEpisode?.id === ep.id;
-              const epKey = buildEpisodeKey(meta.id, ep.season, ep.episode);
-              const isWatched = watchedKeys.includes(epKey);
+              const resolvedEp = resolveEpisodeIdentity({
+                imdbId: meta.imdbId,
+                contentId: meta.id,
+                videoId: ep.id,
+                seasonNumber: ep.season ?? null,
+                episodeNumber: ep.episode ?? null,
+              });
+              const epKey = buildEpisodeKey(meta.id, resolvedEp.season, resolvedEp.episode);
+              const imdbEpKey = resolvedEp.imdbId
+                ? buildEpisodeKey(resolvedEp.imdbId, resolvedEp.season, resolvedEp.episode)
+                : null;
+              const isWatched =
+                watchedKeys.includes(epKey) ||
+                (imdbEpKey !== null && watchedKeys.includes(imdbEpKey));
               const epProgress = continueWatching.find(
                 (cw) =>
                   cw.video_id === ep.id ||
                   (cw.content_id === meta.id &&
-                    cw.season_number === (ep.season ?? null) &&
-                    cw.episode_number === (ep.episode ?? null))
+                    cw.season_number === resolvedEp.season &&
+                    cw.episode_number === resolvedEp.episode)
               );
               return (
                 <EpisodeCard
@@ -1138,14 +1219,23 @@ export function DetailView({
               </div>
               <div className="flex items-center gap-2">
                 {!/^https?:\/\//i.test(activeTrailer.key) && (
-                  <a
-                    href={`https://www.youtube.com/watch?v=${encodeURIComponent(activeTrailer.key)}`}
-                    target="_blank"
-                    rel="noreferrer"
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void invoke("open_external_url", {
+                        url: `https://www.youtube.com/watch?v=${encodeURIComponent(activeTrailer.key)}`,
+                      }).catch((err) =>
+                        setActionError(
+                          typeof err === "string"
+                            ? err
+                            : "Failed to open YouTube in browser"
+                        )
+                      )
+                    }
                     className="rounded-full bg-white/10 px-3 py-1 text-[11px] font-medium text-white/85 transition hover:bg-white/20"
                   >
                     Open on YouTube
-                  </a>
+                  </button>
                 )}
                 <button
                   type="button"

@@ -255,6 +255,11 @@ export function PlayerOverlay({
   const [scrubSec, setScrubSec] = useState<number | null>(null);
   const [addonSubtitles, setAddonSubtitles] = useState<AddonSubOption[]>([]);
   const [selectedAddonSubUrl, setSelectedAddonSubUrl] = useState<string>("");
+  const [savedTrackPref, setSavedTrackPref] = useState<TrackPreference | null>(null);
+  const [savedContentTrackPref, setSavedContentTrackPref] = useState<ContentTrackPref | null>(
+    null
+  );
+  const [trackPrefsLoaded, setTrackPrefsLoaded] = useState<boolean>(false);
   const [p2pStats, setP2pStats] = useState<TorrentStats | null>(null);
   const [skipSegments, setSkipSegments] = useState<SkipSegment[]>([]);
   const [dismissedSkipKeys, setDismissedSkipKeys] = useState<Record<string, boolean>>({});
@@ -301,6 +306,8 @@ export function PlayerOverlay({
   const prefetchingVideoIdRef = useRef<string | null>(null);
   const fallbackInFlightRef = useRef<boolean>(false);
   const fallbackFetchedForRef = useRef<string | null>(null);
+  const loadingNewStreamRef = useRef<boolean>(false);
+  const scrubCommittedRef = useRef<boolean>(false);
 
   const hasDuration = snapshot.duration_sec > 0;
   const isPaused = snapshot.paused;
@@ -338,6 +345,10 @@ export function PlayerOverlay({
     setStreamUrl(targetUrl || SAMPLE_HLS_URL);
     setSnapshot(INITIAL_SNAPSHOT);
     snapshotRef.current = INITIAL_SNAPSHOT;
+    loadingNewStreamRef.current = true;
+    setPlayerError(null);
+    setAddonSubtitles([]);
+    setSelectedAddonSubUrl("");
     setNextEpCountdown(null);
     setNextEpStarting(false);
     setCancelledNextEpVideoId(null);
@@ -464,6 +475,7 @@ export function PlayerOverlay({
             : snap.subtitle_delay_sec,
       };
       savedTrackPrefRef.current = pref;
+      setSavedTrackPref(pref);
       try {
         await invoke("track_pref_save", { pref });
       } catch {
@@ -497,6 +509,7 @@ export function PlayerOverlay({
           pref: payload,
         });
         savedContentTrackPrefRef.current = saved;
+        setSavedContentTrackPref(saved);
       } catch {
         // Best-effort per-show track memory
       }
@@ -568,14 +581,22 @@ export function PlayerOverlay({
 
   const sendCommand = useCallback(async (command: PlayerCommand) => {
     try {
+      if (command.type === "load_url") {
+        loadingNewStreamRef.current = true;
+      }
       const next = await invoke<PlayerSnapshot>("player_command", { command });
-      setSnapshot(next);
+      if (!loadingNewStreamRef.current || next.duration_sec === 0) {
+        setSnapshot(next);
+      }
       setPlayerError(null);
       if (command.type === "load_url") {
         activeUrlRef.current = command.url;
       }
       return next;
     } catch (err) {
+      if (command.type === "load_url") {
+        loadingNewStreamRef.current = false;
+      }
       setPlayerError(normalizeError(err));
       return null;
     }
@@ -674,6 +695,8 @@ export function PlayerOverlay({
           preferredStreamHint: {
             preferP2p: !isHttp,
             resolution: nextStream.score?.resolution ?? targetPreferredHint?.resolution ?? null,
+            bingeGroup:
+              nextStream.behaviorHints?.bingeGroup ?? targetPreferredHint?.bingeGroup ?? null,
           },
         });
       } catch {
@@ -691,6 +714,7 @@ export function PlayerOverlay({
       targetFallbackStreams,
       targetLinkCacheKey,
       targetP2pSessionId,
+      targetPreferredHint?.bingeGroup,
       targetPreferredHint?.resolution,
       targetUrl,
       targetVideoId,
@@ -705,33 +729,91 @@ export function PlayerOverlay({
       window.clearTimeout(unmountCleanupTimerRef.current);
       unmountCleanupTimerRef.current = null;
     }
-    let unlisten: (() => void) | undefined;
+    let unlistenSnapshot: (() => void) | undefined;
+    let unlistenMpvEvent: (() => void) | undefined;
     resumeSoughtRef.current = false;
     initialPrefsAppliedRef.current = false;
     addonSubRestoredRef.current = false;
     savedTrackPrefRef.current = null;
     savedContentTrackPrefRef.current = null;
+    setSavedTrackPref(null);
+    setSavedContentTrackPref(null);
+    setTrackPrefsLoaded(!targetContentId);
     autoSkippedKeysRef.current = new Set();
     traktStartedRef.current = false;
     closedExplicitlyRef.current = false;
+    loadingNewStreamRef.current = true;
 
     if (targetContentId) {
-      invoke<TrackPreference | null>("track_pref_get", { contentId: targetContentId })
-        .then((pref) => {
-          if (mounted) savedTrackPrefRef.current = pref;
+      Promise.all([
+        invoke<TrackPreference | null>("track_pref_get", { contentId: targetContentId })
+          .then((pref) => {
+            if (mounted) {
+              savedTrackPrefRef.current = pref;
+              setSavedTrackPref(pref);
+            }
+          })
+          .catch(() => {}),
+        invoke<ContentTrackPref | null>("content_track_pref_get", {
+          contentId: targetContentId,
         })
-        .catch(() => {});
-      invoke<ContentTrackPref | null>("content_track_pref_get", {
-        contentId: targetContentId,
-      })
-        .then((pref) => {
-          if (mounted) savedContentTrackPrefRef.current = pref;
-        })
-        .catch(() => {});
+          .then((pref) => {
+            if (mounted) {
+              savedContentTrackPrefRef.current = pref;
+              setSavedContentTrackPref(pref);
+            }
+          })
+          .catch(() => {}),
+      ]).finally(() => {
+        if (mounted) {
+          setTrackPrefsLoaded(true);
+        }
+      });
     }
+
+    listen<{ event?: string; reason?: string; error?: string }>("mpv-event-main", (event) => {
+      if (!mounted) return;
+      const payload = event.payload;
+      if (!payload) return;
+      if (payload.event === "file-loaded") {
+        loadingNewStreamRef.current = false;
+        void invoke<PlayerSnapshot>("player_snapshot")
+          .then((fresh) => {
+            if (mounted && !loadingNewStreamRef.current) {
+              setSnapshot(fresh);
+            }
+          })
+          .catch(() => {});
+      } else if (
+        payload.event === "end-file" &&
+        (payload.reason === "error" || Boolean(payload.error))
+      ) {
+        loadingNewStreamRef.current = false;
+        void attemptFallbackStream({
+          code: "MPV_LOAD_FAILED",
+          message: payload.error || "Stream failed to load in player",
+          detail: activeUrlRef.current,
+          dll_search_paths: [],
+        });
+      }
+    })
+      .then((fn) => {
+        if (!mounted) {
+          fn();
+          return;
+        }
+        unlistenMpvEvent = fn;
+      })
+      .catch(() => {});
 
     listen<PlayerSnapshot>("player://snapshot", (event) => {
       if (!mounted) return;
+      if (loadingNewStreamRef.current) {
+        if (event.payload.duration_sec === 0) {
+          setSnapshot(event.payload);
+        }
+        return;
+      }
       setSnapshot(event.payload);
       if (event.payload.error) {
         void attemptFallbackStream({
@@ -747,7 +829,7 @@ export function PlayerOverlay({
           fn();
           return;
         }
-        unlisten = fn;
+        unlistenSnapshot = fn;
       })
       .catch(() => {});
 
@@ -778,6 +860,7 @@ export function PlayerOverlay({
             headers: targetHeaders,
           });
           if (!loaded && mounted) {
+            loadingNewStreamRef.current = false;
             void attemptFallbackStream({
               code: "MPV_LOAD_FAILED",
               message: "Stream failed to initialize",
@@ -785,8 +868,11 @@ export function PlayerOverlay({
               dll_search_paths: [],
             });
           }
+        } else {
+          loadingNewStreamRef.current = false;
         }
       } catch (err) {
+        loadingNewStreamRef.current = false;
         if (mounted) setPlayerError(normalizeError(err));
       }
     })();
@@ -815,7 +901,8 @@ export function PlayerOverlay({
     return () => {
       mounted = false;
       mountedRef.current = false;
-      unlisten?.();
+      unlistenSnapshot?.();
+      unlistenMpvEvent?.();
       if (!closedExplicitlyRef.current) {
         unmountCleanupTimerRef.current = window.setTimeout(() => {
           unmountCleanupTimerRef.current = null;
@@ -929,7 +1016,7 @@ export function PlayerOverlay({
     };
   }, [targetP2pSessionId]);
 
-  // Seek to saved resume position and apply profile style/track preferences once duration resolves
+  // Seek to saved resume position and apply profile style/track preferences once duration & prefs resolve
   useEffect(() => {
     if (!hasDuration) return;
 
@@ -941,94 +1028,98 @@ export function PlayerOverlay({
       });
     }
 
-    if (!initialPrefsAppliedRef.current) {
-      initialPrefsAppliedRef.current = true;
-      const contentPref = savedContentTrackPrefRef.current;
-      const pref = savedTrackPrefRef.current;
-      const snap = snapshotRef.current;
+    if (!trackPrefsLoaded || initialPrefsAppliedRef.current) return;
+    initialPrefsAppliedRef.current = true;
+    const contentPref = savedContentTrackPref;
+    const pref = savedTrackPref;
+    const snap = snapshotRef.current;
 
-      void (async () => {
-        await sendCommand({ type: "apply_subtitle_style", style: settings.subtitle_style });
-        await sendCommand({ type: "set_aspect_mode", mode: settings.default_aspect_mode });
+    void (async () => {
+      await sendCommand({ type: "apply_subtitle_style", style: settings.subtitle_style });
+      await sendCommand({ type: "set_aspect_mode", mode: settings.default_aspect_mode });
 
-        if (pref && Math.abs(pref.subtitle_delay_sec) > 0.001) {
-          await sendCommand({
-            type: "set_subtitle_delay",
-            delay_sec: pref.subtitle_delay_sec,
-          });
+      if (pref && Math.abs(pref.subtitle_delay_sec) > 0.001) {
+        await sendCommand({
+          type: "set_subtitle_delay",
+          delay_sec: pref.subtitle_delay_sec,
+        });
+      }
+
+      const desiredAudio =
+        (contentPref?.audio_lang
+          ? snap.audio_tracks.find((t) =>
+              matchesTrackLangOrTitle(t, contentPref.audio_lang)
+            )
+          : undefined) ??
+        (pref?.audio_track_id != null
+          ? snap.audio_tracks.find((t) => t.id === pref.audio_track_id)
+          : undefined) ??
+        (pref?.audio_lang
+          ? snap.audio_tracks.find((t) => matchesTrackLangOrTitle(t, pref.audio_lang))
+          : undefined) ??
+        (settings.preferred_audio_lang
+          ? snap.audio_tracks.find((t) =>
+              matchesTrackLangOrTitle(t, settings.preferred_audio_lang)
+            )
+          : undefined);
+
+      if (desiredAudio && desiredAudio.id !== snap.active_audio_id) {
+        await sendCommand({ type: "select_audio_track", track_id: desiredAudio.id });
+      }
+
+      if (contentPref?.sub_disabled || pref?.subtitle_mode === "disabled") {
+        setSelectedAddonSubUrl("");
+        await sendCommand({ type: "select_subtitle_track", track_id: null });
+      } else if (pref?.subtitle_mode === "addon" && pref.addon_subtitle_url) {
+        // Wait for addon subtitle restoration effect below instead of overriding with an internal track
+      } else if (contentPref?.sub_lang) {
+        const desiredSub = snap.subtitle_tracks.find((t) =>
+          matchesTrackLangOrTitle(t, contentPref.sub_lang)
+        );
+        if (desiredSub && desiredSub.id !== snap.active_sub_id) {
+          setSelectedAddonSubUrl("");
+          await sendCommand({ type: "select_subtitle_track", track_id: desiredSub.id });
         }
-
-        const desiredAudio =
-          (contentPref?.audio_lang
-            ? snap.audio_tracks.find((t) =>
-                matchesTrackLangOrTitle(t, contentPref.audio_lang)
+      } else {
+        const desiredSub =
+          (pref?.subtitle_track_id != null
+            ? snap.subtitle_tracks.find((t) => t.id === pref.subtitle_track_id)
+            : undefined) ??
+          (pref?.subtitle_lang
+            ? snap.subtitle_tracks.find((t) =>
+                matchesTrackLangOrTitle(t, pref.subtitle_lang)
               )
             : undefined) ??
-          (pref?.audio_track_id != null
-            ? snap.audio_tracks.find((t) => t.id === pref.audio_track_id)
-            : undefined) ??
-          (pref?.audio_lang
-            ? snap.audio_tracks.find((t) => matchesTrackLangOrTitle(t, pref.audio_lang))
-            : undefined) ??
-          (settings.preferred_audio_lang
-            ? snap.audio_tracks.find((t) =>
-                matchesTrackLangOrTitle(t, settings.preferred_audio_lang)
+          (settings.preferred_subtitle_lang
+            ? snap.subtitle_tracks.find((t) =>
+                matchesTrackLangOrTitle(t, settings.preferred_subtitle_lang)
               )
             : undefined);
-
-        if (desiredAudio && desiredAudio.id !== snap.active_audio_id) {
-          await sendCommand({ type: "select_audio_track", track_id: desiredAudio.id });
-        }
-
-        if (contentPref?.sub_disabled || pref?.subtitle_mode === "disabled") {
+        if (desiredSub && desiredSub.id !== snap.active_sub_id) {
           setSelectedAddonSubUrl("");
-          await sendCommand({ type: "select_subtitle_track", track_id: null });
-        } else if (contentPref?.sub_lang) {
-          const desiredSub = snap.subtitle_tracks.find((t) =>
-            matchesTrackLangOrTitle(t, contentPref.sub_lang)
-          );
-          if (desiredSub && desiredSub.id !== snap.active_sub_id) {
-            setSelectedAddonSubUrl("");
-            await sendCommand({ type: "select_subtitle_track", track_id: desiredSub.id });
-          }
-        } else if (pref?.subtitle_mode !== "addon") {
-          const desiredSub =
-            (pref?.subtitle_track_id != null
-              ? snap.subtitle_tracks.find((t) => t.id === pref.subtitle_track_id)
-              : undefined) ??
-            (pref?.subtitle_lang
-              ? snap.subtitle_tracks.find((t) =>
-                  matchesTrackLangOrTitle(t, pref.subtitle_lang)
-                )
-              : undefined) ??
-            (settings.preferred_subtitle_lang
-              ? snap.subtitle_tracks.find((t) =>
-                  matchesTrackLangOrTitle(t, settings.preferred_subtitle_lang)
-                )
-              : undefined);
-          if (desiredSub && desiredSub.id !== snap.active_sub_id) {
-            setSelectedAddonSubUrl("");
-            await sendCommand({ type: "select_subtitle_track", track_id: desiredSub.id });
-          }
+          await sendCommand({ type: "select_subtitle_track", track_id: desiredSub.id });
         }
-      })();
-    }
+      }
+    })();
   }, [
     hasDuration,
+    savedContentTrackPref,
+    savedTrackPref,
     sendCommand,
     settings.default_aspect_mode,
     settings.preferred_audio_lang,
     settings.preferred_subtitle_lang,
     settings.subtitle_style,
     targetResumeMs,
+    trackPrefsLoaded,
   ]);
 
-  // Restore saved addon subtitle once addon subtitles finish fetching
+  // Restore saved addon subtitle once addon subtitles & saved prefs finish fetching
   useEffect(() => {
-    if (addonSubRestoredRef.current || !hasDuration) return;
-    const pref = savedTrackPrefRef.current;
-    if (pref?.subtitle_mode === "addon" && pref.addon_subtitle_url) {
-      const matched = addonSubtitles.find((a) => a.sub.url === pref.addon_subtitle_url);
+    if (addonSubRestoredRef.current || !hasDuration || !trackPrefsLoaded) return;
+    if (savedContentTrackPref?.sub_disabled) return;
+    if (savedTrackPref?.subtitle_mode === "addon" && savedTrackPref.addon_subtitle_url) {
+      const matched = addonSubtitles.find((a) => a.sub.url === savedTrackPref.addon_subtitle_url);
       if (matched) {
         addonSubRestoredRef.current = true;
         setSelectedAddonSubUrl(matched.sub.url);
@@ -1040,7 +1131,14 @@ export function PlayerOverlay({
         });
       }
     }
-  }, [addonSubtitles, hasDuration, sendCommand]);
+  }, [
+    addonSubtitles,
+    hasDuration,
+    savedContentTrackPref,
+    savedTrackPref,
+    sendCommand,
+    trackPrefsLoaded,
+  ]);
 
   // Send initial Trakt "start" scrobble once playback becomes active
   useEffect(() => {
@@ -1061,12 +1159,11 @@ export function PlayerOverlay({
 
   const handleClose = useCallback(async () => {
     closedExplicitlyRef.current = true;
+    const finalSnapshot = snapshotRef.current;
     if (unmountCleanupTimerRef.current !== null) {
       window.clearTimeout(unmountCleanupTimerRef.current);
       unmountCleanupTimerRef.current = null;
     }
-    await persistProgress(snapshotRef.current, false);
-    await sendTraktScrobble("stop", snapshotRef.current);
     try {
       await invoke("player_command", { command: { type: "stop" } satisfies PlayerCommand });
     } catch {
@@ -1092,6 +1189,8 @@ export function PlayerOverlay({
     } catch {
       // Ignore outside Tauri
     }
+    await persistProgress(finalSnapshot, false);
+    void sendTraktScrobble("stop", finalSnapshot);
     onClose();
   }, [onClose, persistProgress, sendTraktScrobble, targetP2pSessionId]);
 
@@ -1124,7 +1223,7 @@ export function PlayerOverlay({
       : fallbackEpisodesQueue;
   const drawerSeasons = Array.from(
     new Set(episodesQueue.map((ep) => ep.seasonNumber ?? 1))
-  ).sort((a, b) => a - b);
+  ).sort((a, b) => (a === 0 ? 1 : b === 0 ? -1 : a - b));
   const activeDrawerSeason =
     drawerSeason !== null && drawerSeasons.includes(drawerSeason)
       ? drawerSeason
@@ -1153,6 +1252,22 @@ export function PlayerOverlay({
     !sleepTriggeredRef.current &&
     cancelledNextEpVideoId !== targetVideoId &&
     (snapshot.eof_reached || progressPctForNext >= 93 || inOutroSegment);
+
+  const autoSkipCandidate = settings.skip_intro_enabled
+    ? skipSegments.find((seg) => {
+        const effectiveEnd =
+          snapshot.duration_sec > 0
+            ? Math.min(seg.end_sec, snapshot.duration_sec)
+            : seg.end_sec;
+        return (
+          settings.auto_skip_types.includes(seg.kind) &&
+          snapshot.position_sec >= seg.start_sec &&
+          snapshot.position_sec < effectiveEnd &&
+          !dismissedSkipKeys[skipKey(seg)] &&
+          !autoSkippedKeysRef.current.has(skipKey(seg))
+        );
+      })
+    : undefined;
 
   const activeSkipSegment = settings.skip_intro_enabled
     ? skipSegments.find((seg) => {
@@ -1186,18 +1301,16 @@ export function PlayerOverlay({
   );
 
   useEffect(() => {
-    if (!activeSkipSegment || !settings.skip_intro_enabled) return;
-    if (!settings.auto_skip_types.includes(activeSkipSegment.kind)) return;
-    const key = skipKey(activeSkipSegment);
+    if (!autoSkipCandidate || !settings.skip_intro_enabled) return;
+    const key = skipKey(autoSkipCandidate);
     if (autoSkippedKeysRef.current.has(key)) return;
     autoSkippedKeysRef.current.add(key);
     setDismissedSkipKeys((prev) => ({ ...prev, [key]: true }));
-    seekPastSegment(activeSkipSegment);
-    showToast(`Auto-skipped ${activeSkipSegment.kind.replace("_", " ")}`);
+    seekPastSegment(autoSkipCandidate);
+    showToast(`Auto-skipped ${autoSkipCandidate.kind.replace("_", " ")}`);
   }, [
-    activeSkipSegment,
+    autoSkipCandidate,
     seekPastSegment,
-    settings.auto_skip_types,
     settings.skip_intro_enabled,
     showToast,
   ]);
@@ -1323,6 +1436,23 @@ export function PlayerOverlay({
           nextP2pSessionId = p2p.session_id;
         }
 
+        if (targetLinkCacheKey) {
+          if (isHttp) {
+            void invoke("stream_link_cache_set", {
+              entry: {
+                cache_key: targetLinkCacheKey,
+                url: nextUrl,
+                headers: nextHeaders ?? {},
+                resolution: opt.stream.score?.resolution ?? null,
+              },
+            }).catch(() => {});
+          } else {
+            void invoke("stream_link_cache_invalidate", {
+              cacheKey: targetLinkCacheKey,
+            }).catch(() => {});
+          }
+        }
+
         setActivePopover(null);
         showToast("Switched stream source");
         onReplaceTarget({
@@ -1334,6 +1464,8 @@ export function PlayerOverlay({
           preferredStreamHint: {
             preferP2p: !isHttp,
             resolution: opt.stream.score?.resolution ?? targetPreferredHint?.resolution ?? null,
+            bingeGroup:
+              opt.stream.behaviorHints?.bingeGroup ?? targetPreferredHint?.bingeGroup ?? null,
           },
         });
       } catch (err) {
@@ -1347,7 +1479,9 @@ export function PlayerOverlay({
       showToast,
       switchingSourceKey,
       target,
+      targetLinkCacheKey,
       targetP2pSessionId,
+      targetPreferredHint?.bingeGroup,
       targetPreferredHint?.resolution,
       targetUrl,
     ]
@@ -1699,8 +1833,30 @@ export function PlayerOverlay({
     return false;
   }, [sendCommand]);
 
+  const keyStateRef = useRef({
+    chapters: snapshot.chapters ?? [],
+    activeSkipSegment,
+    skipAutoHidden,
+    shouldPromptNextEpisode,
+    nextEpisode,
+    nextEpStarting,
+    episodesQueueLength: episodesQueue.length,
+    effectiveSeason,
+    firstDrawerSeason: drawerSeasons[0] ?? 1,
+  });
+  keyStateRef.current = {
+    chapters: snapshot.chapters ?? [],
+    activeSkipSegment,
+    skipAutoHidden,
+    shouldPromptNextEpisode,
+    nextEpisode,
+    nextEpStarting,
+    episodesQueueLength: episodesQueue.length,
+    effectiveSeason,
+    firstDrawerSeason: drawerSeasons[0] ?? 1,
+  };
+
   useEffect(() => {
-    const chapters = snapshot.chapters ?? [];
     const onKeyDown = (event: KeyboardEvent) => {
       const el = event.target as HTMLElement | null;
       if (
@@ -1709,6 +1865,7 @@ export function PlayerOverlay({
       ) {
         return;
       }
+      const ks = keyStateRef.current;
       if (event.code === "Escape") {
         event.preventDefault();
         if (activePopoverRef.current !== null) {
@@ -1719,9 +1876,9 @@ export function PlayerOverlay({
       } else if (
         event.shiftKey &&
         (event.key === "n" || event.key === "N") &&
-        nextEpisode &&
+        ks.nextEpisode &&
         onReplaceTarget &&
-        !nextEpStarting
+        !ks.nextEpStarting
       ) {
         event.preventDefault();
         resetIdleTimer();
@@ -1729,17 +1886,17 @@ export function PlayerOverlay({
       } else if (
         !event.shiftKey &&
         (event.key === "n" || event.key === "N") &&
-        shouldPromptNextEpisode &&
-        !nextEpStarting
+        ks.shouldPromptNextEpisode &&
+        !ks.nextEpStarting
       ) {
         event.preventDefault();
         void handlePlayNextEpisode();
-      } else if (event.code === "Enter" && activeSkipSegment && !skipAutoHidden) {
+      } else if (event.code === "Enter" && ks.activeSkipSegment && !ks.skipAutoHidden) {
         event.preventDefault();
         handleSkipSegment();
       } else if (event.code === "Space") {
         event.preventDefault();
-        if (!event.repeat) {
+        if (!event.repeat && activePopoverRef.current === null) {
           resetIdleTimer();
           beginHoldToSpeed();
         }
@@ -1766,12 +1923,13 @@ export function PlayerOverlay({
         event.preventDefault();
         togglePopover("subtitles");
       } else if (event.key === "e" || event.key === "E") {
-        if (episodesQueue.length > 0 && onReplaceTarget) {
+        if (ks.episodesQueueLength > 0 && onReplaceTarget) {
           event.preventDefault();
+          setDrawerSeason(ks.effectiveSeason ?? ks.firstDrawerSeason);
           togglePopover("episodes");
         }
       } else if (event.key === "c" || event.key === "C") {
-        if (chapters.length > 0) {
+        if (ks.chapters.length > 0) {
           event.preventDefault();
           togglePopover("chapters");
         }
@@ -1803,37 +1961,46 @@ export function PlayerOverlay({
         event.preventDefault();
         const wasHoldSpeed = endHoldToSpeed();
         if (!wasHoldSpeed) {
-          void handleTogglePause();
+          if (activePopoverRef.current !== null) {
+            setActivePopover(null);
+          } else {
+            void handleTogglePause();
+          }
         }
+      }
+    };
+
+    const onGlobalPointerEnd = () => {
+      if (endHoldToSpeed()) {
+        suppressNextCenterClickRef.current = true;
       }
     };
 
     window.addEventListener("keydown", onKeyDown);
     window.addEventListener("keyup", onKeyUp);
+    window.addEventListener("pointerup", onGlobalPointerEnd);
+    window.addEventListener("pointercancel", onGlobalPointerEnd);
+    window.addEventListener("blur", onGlobalPointerEnd);
     return () => {
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("keyup", onKeyUp);
+      window.removeEventListener("pointerup", onGlobalPointerEnd);
+      window.removeEventListener("pointercancel", onGlobalPointerEnd);
+      window.removeEventListener("blur", onGlobalPointerEnd);
       endHoldToSpeed();
     };
   }, [
-    activeSkipSegment,
     beginHoldToSpeed,
     endHoldToSpeed,
-    episodesQueue.length,
     handleAdjustSubtitleDelay,
     handleClose,
     handlePlayNextEpisode,
     handleSkipSegment,
     handleToggleFullscreen,
     handleTogglePause,
-    nextEpisode,
-    nextEpStarting,
     onReplaceTarget,
     resetIdleTimer,
     sendCommand,
-    shouldPromptNextEpisode,
-    skipAutoHidden,
-    snapshot.chapters,
     targetVideoId,
     togglePopover,
   ]);
@@ -1947,6 +2114,11 @@ export function PlayerOverlay({
         onPointerDown={(e) => {
           if (e.pointerType === "mouse" && e.button !== 0) return;
           if (activePopover !== null) return;
+          try {
+            e.currentTarget.setPointerCapture(e.pointerId);
+          } catch {
+            // Ignore synthetic pointer capture failures
+          }
           resetIdleTimer();
           beginHoldToSpeed();
         }}
@@ -2795,8 +2967,27 @@ export function PlayerOverlay({
                 max={maxDuration}
                 step={0.25}
                 value={Math.min(effectivePosition, maxDuration)}
-                onChange={(e) => setScrubSec(Number(e.target.value))}
+                onPointerDown={() => {
+                  scrubCommittedRef.current = false;
+                }}
+                onChange={(e) => {
+                  scrubCommittedRef.current = false;
+                  setScrubSec(Number(e.target.value));
+                }}
+                onPointerUp={(e) => {
+                  if (scrubCommittedRef.current) return;
+                  scrubCommittedRef.current = true;
+                  const pos = Number((e.target as HTMLInputElement).value);
+                  setScrubSec(null);
+                  void sendCommand({ type: "seek_absolute", position_sec: pos });
+                }}
+                onPointerCancel={() => {
+                  scrubCommittedRef.current = true;
+                  setScrubSec(null);
+                }}
                 onMouseUp={(e) => {
+                  if (scrubCommittedRef.current) return;
+                  scrubCommittedRef.current = true;
                   const pos = Number((e.target as HTMLInputElement).value);
                   setScrubSec(null);
                   void sendCommand({ type: "seek_absolute", position_sec: pos });

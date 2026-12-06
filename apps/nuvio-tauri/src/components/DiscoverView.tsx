@@ -137,7 +137,12 @@ export function DiscoverView({
   const [loadingMore, setLoadingMore] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
 
+  const filterGenRef = useRef(0);
+
   useEffect(() => {
+    filterGenRef.current += 1;
+    setLoadingMore(false);
+
     if (!activeCatalog) {
       setItems([]);
       setNextSkip(null);
@@ -146,6 +151,7 @@ export function DiscoverView({
       return;
     }
 
+    const gen = filterGenRef.current;
     let cancelled = false;
     setLoading(true);
     setError(null);
@@ -159,18 +165,18 @@ export function DiscoverView({
       skip: null,
     })
       .then((res) => {
-        if (cancelled) return;
+        if (cancelled || filterGenRef.current !== gen) return;
         setItems(res.metas);
         setNextSkip(res.next_skip);
       })
       .catch((err) => {
-        if (cancelled) return;
+        if (cancelled || filterGenRef.current !== gen) return;
         setItems([]);
         setNextSkip(null);
         setError(typeof err === "string" ? err : "Failed to load catalog");
       })
       .finally(() => {
-        if (!cancelled) setLoading(false);
+        if (!cancelled && filterGenRef.current === gen) setLoading(false);
       });
 
     return () => {
@@ -180,6 +186,7 @@ export function DiscoverView({
 
   const handleLoadMore = async () => {
     if (!activeCatalog || nextSkip === null || loadingMore) return;
+    const gen = filterGenRef.current;
     setLoadingMore(true);
     try {
       const res = await invoke<CatalogResponse>("catalog_fetch", {
@@ -190,6 +197,7 @@ export function DiscoverView({
         genre: effectiveGenre,
         skip: nextSkip,
       });
+      if (filterGenRef.current !== gen) return;
       setItems((prev) => {
         const seen = new Set(prev.map((m) => `${m.type}:${m.id}`));
         const appended = res.metas.filter((m) => !seen.has(`${m.type}:${m.id}`));
@@ -197,9 +205,13 @@ export function DiscoverView({
       });
       setNextSkip(res.next_skip);
     } catch (err) {
-      setError(typeof err === "string" ? err : "Failed to load more items");
+      if (filterGenRef.current === gen) {
+        setError(typeof err === "string" ? err : "Failed to load more items");
+      }
     } finally {
-      setLoadingMore(false);
+      if (filterGenRef.current === gen) {
+        setLoadingMore(false);
+      }
     }
   };
 
