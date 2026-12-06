@@ -383,7 +383,102 @@ export interface PlayerSettings {
   discover_last_genre: string | null;
   discord_rpc_enabled: boolean;
   discord_client_id: string | null;
+  watch_party_relay_url: string | null;
+  watch_party_nickname: string | null;
 }
+
+export type OfflineDownloadStatus =
+  | "queued"
+  | "downloading"
+  | "paused"
+  | "completed"
+  | "failed";
+
+export interface OfflineDownloadRecord {
+  id: string;
+  profile_id: number;
+  content_id: string;
+  content_type: string;
+  video_id: string;
+  title: string;
+  episode_title: string | null;
+  season_number: number | null;
+  episode_number: number | null;
+  poster: string | null;
+  backdrop: string | null;
+  file_path: string;
+  file_name: string;
+  source_kind: string;
+  source_url: string | null;
+  info_hash: string | null;
+  file_idx: number | null;
+  file_must_include: string | null;
+  sources_json: string;
+  headers_json: string;
+  status: OfflineDownloadStatus | string;
+  bytes_downloaded: number;
+  total_bytes: number | null;
+  error: string | null;
+  created_at_ms: number;
+  updated_at_ms: number;
+}
+
+export interface DownloadsSnapshotDto {
+  items: OfflineDownloadRecord[];
+  totalDiskBytes: number;
+  downloadsDir: string;
+}
+
+export interface StartDownloadInput {
+  contentId: string;
+  contentType: string;
+  videoId: string;
+  title: string;
+  episodeTitle: string | null;
+  seasonNumber: number | null;
+  episodeNumber: number | null;
+  poster: string | null;
+  backdrop: string | null;
+  url: string | null;
+  headers: Record<string, string> | null;
+  infoHash: string | null;
+  fileIdx: number | null;
+  fileMustInclude: string | null;
+  sources: string[] | null;
+  suggestedFileName: string | null;
+  totalBytes: number | null;
+}
+
+export interface WatchPartySyncPayload {
+  playing: boolean;
+  position_sec: number;
+  speed: number;
+  video_id: string | null;
+  title: string | null;
+  sent_at_ms: number;
+}
+
+export interface WatchPartyStatus {
+  connected: boolean;
+  is_host: boolean;
+  room_code: string | null;
+  server_url: string | null;
+  share_url: string | null;
+  nickname: string;
+  client_id: string;
+  peer_count: number;
+}
+
+export type WatchPartyUiEvent =
+  | { event: "status_changed"; status: WatchPartyStatus }
+  | {
+      event: "remote_sync";
+      sender_id: string;
+      sender_name: string;
+      state: WatchPartySyncPayload;
+    }
+  | { event: "chat_message"; sender_name: string; text: string; ts_ms: number }
+  | { event: "notice"; message: string };
 
 export interface LocalMediaPlayResult {
   session_id: string;

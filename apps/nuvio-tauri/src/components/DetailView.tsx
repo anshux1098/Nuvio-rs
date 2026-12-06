@@ -12,9 +12,11 @@ import type {
   MetaResponse,
   MetaTrailer,
   NextEpisodeTargetInfo,
+  OfflineDownloadRecord,
   P2pStartResponse,
   PlayerLaunchTarget,
   PlayerSettings,
+  StartDownloadInput,
   StreamItem,
   StreamsChunkPayload,
   VideoItem,
@@ -686,6 +688,62 @@ export function DetailView({
         settings.external_player_path)
   );
 
+  const handleQueueDownload = async (stream: StreamItem) => {
+    if (!meta || !activeVideoId) return;
+    const classified = classifyStream(stream);
+    setStreamNotice(null);
+    setStreamError(null);
+
+    const isHttp = classified.kind === "http";
+    const isP2p = classified.kind === "p2p";
+    if (!isHttp && (!isP2p || p2pEnabled === false)) {
+      setStreamNotice("Only HTTP(S) or enabled P2P streams can be saved offline.");
+      return;
+    }
+
+    try {
+      const resolvedEp = selectedEpisode
+        ? resolveEpisodeIdentity({
+            imdbId: meta.imdbId,
+            contentId: meta.id,
+            videoId: selectedEpisode.id,
+            seasonNumber: selectedEpisode.season,
+            episodeNumber: selectedEpisode.episode,
+          })
+        : null;
+      const input: StartDownloadInput = {
+        contentId: meta.id,
+        contentType: meta.type,
+        videoId: activeVideoId,
+        title: meta.name,
+        episodeTitle: selectedEpisode?.title ?? null,
+        seasonNumber: resolvedEp?.season ?? selectedEpisode?.season ?? null,
+        episodeNumber: resolvedEp?.episode ?? selectedEpisode?.episode ?? null,
+        poster: meta.poster,
+        backdrop: selectedEpisode?.thumbnail ?? meta.background,
+        url: classified.playableUrl ?? stream.url ?? null,
+        headers: stream.behaviorHints?.proxyHeaders?.request ?? null,
+        infoHash: stream.infoHash ?? null,
+        fileIdx: stream.fileIdx ?? null,
+        fileMustInclude:
+          stream.fileMustInclude ?? stream.behaviorHints?.filename ?? null,
+        sources: stream.sources ?? null,
+        suggestedFileName:
+          stream.behaviorHints?.filename ??
+          stream.title ??
+          stream.name ??
+          null,
+        totalBytes: stream.score?.size_bytes ?? null,
+      };
+      const record = await invoke<OfflineDownloadRecord>("downloads_start", { input });
+      setStreamNotice(`Queued offline download: ${record.file_name}`);
+    } catch (err) {
+      setStreamError(
+        typeof err === "string" ? err : "Failed to queue offline download"
+      );
+    }
+  };
+
   const handleLaunchExternalPlayer = async (stream: StreamItem) => {
     if (!meta) return;
     const classified = classifyStream(stream);
@@ -1296,6 +1354,8 @@ export function DetailView({
                       const canExternal =
                         externalPlayerEnabled &&
                         (info.kind === "http" || (info.kind === "p2p" && p2pEnabled !== false));
+                      const canDownload =
+                        info.kind === "http" || (info.kind === "p2p" && p2pEnabled !== false);
                       return (
                         <div
                           key={idx}
@@ -1351,6 +1411,18 @@ export function DetailView({
                                 : info.badge}
                             </span>
                           </button>
+
+                          {canDownload && (
+                            <button
+                              type="button"
+                              disabled={p2pStartingTitle !== null}
+                              onClick={() => void handleQueueDownload(stream)}
+                              title="Save stream for offline playback"
+                              className="shrink-0 rounded-full bg-white/[0.08] px-3 py-1.5 text-[11px] font-medium text-white/85 transition hover:bg-white/[0.18] hover:text-white disabled:opacity-40"
+                            >
+                              Save ↓
+                            </button>
+                          )}
 
                           {canExternal && (
                             <button

@@ -270,6 +270,8 @@ pub struct PlayerSettings {
     pub discover_last_genre: Option<String>,
     pub discord_rpc_enabled: bool,
     pub discord_client_id: Option<String>,
+    pub watch_party_relay_url: Option<String>,
+    pub watch_party_nickname: Option<String>,
 }
 
 impl Default for PlayerSettings {
@@ -304,6 +306,8 @@ impl Default for PlayerSettings {
             discover_last_genre: None,
             discord_rpc_enabled: false,
             discord_client_id: None,
+            watch_party_relay_url: None,
+            watch_party_nickname: None,
         }
     }
 }

@@ -16,17 +16,21 @@ use nuvio_core::{
     TraktTokenPollResult, TraktWatchlistPush, DEFAULT_DISCORD_CLIENT_ID,
 };
 use nuvio_engine::{
-    EngineError, EngineResult, ImageCacheResolver, LocalFileRangeSource, LocalHttpBridge,
-    P2pStartRequest, TorrentEngine, TorrentStats,
+    DownloadEngine, DownloadTransferEvent, DownloadTransferRequest, EngineError, EngineResult,
+    ImageCacheResolver, LocalFileRangeSource, LocalHttpBridge, P2pStartRequest, TorrentEngine,
+    TorrentStats, WatchPartyManager, WatchPartyStatus, WatchPartySyncPayload, WatchPartyUiEvent,
 };
 use nuvio_storage::{
     export_backup, import_backup, AddonRepository, CachedStreamLink, ContentTrackPref,
-    ImageCacheEntryInput, ImageCacheRepository, InstalledAddon, InstalledAddonInput, LibraryItem,
-    LibraryItemInput, LibraryRepository, LocalSearchEntry, LocalSearchRepository, MarkWatchedInput,
-    NuvioBackupPayload, PlayerSettings, ProfileRecord, ProfileRepository, SettingsRepository,
+    CreateOfflineDownloadInput, DownloadsRepository, ImageCacheEntryInput, ImageCacheRepository,
+    InstalledAddon, InstalledAddonInput, LibraryItem, LibraryItemInput, LibraryRepository,
+    LocalSearchEntry, LocalSearchRepository, MarkWatchedInput, NuvioBackupPayload,
+    OfflineDownloadRecord, PlayerSettings, ProfileRecord, ProfileRepository, SettingsRepository,
     StorageDatabase, StreamLinkCacheRepository, TrackPreference, TraktAccountState,
     UpsertCachedStreamLink, UpsertContentTrackPref, UpsertWatchProgress, WatchProgressEntry,
-    WatchProgressRepository, PRIMARY_PROFILE_INDEX, STREAM_LINK_CACHE_TTL_MS,
+    WatchProgressRepository, DOWNLOAD_STATUS_COMPLETED, DOWNLOAD_STATUS_DOWNLOADING,
+    DOWNLOAD_STATUS_FAILED, DOWNLOAD_STATUS_PAUSED, DOWNLOAD_STATUS_QUEUED,
+    PRIMARY_PROFILE_INDEX, STREAM_LINK_CACHE_TTL_MS,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, Runtime, State};
@@ -44,6 +48,8 @@ pub const META_CATALOG_CACHE_TTL: Duration = Duration::from_secs(600);
 pub const IMAGE_CACHE_MAX_BYTES: i64 = 500 * 1024 * 1024;
 pub const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
 pub const STREAMS_CHUNK_EVENT: &str = "nuvio://streams-chunk";
+pub const DOWNLOADS_UPDATED_EVENT: &str = "nuvio://downloads-updated";
+pub const WATCH_PARTY_EVENT: &str = "nuvio://watch-party";
 
 fn hash_url_hex(url: &str) -> String {
     let mut h1: u64 = 0xcbf29ce484222325;
@@ -289,8 +295,13 @@ pub struct AppState {
     log_dir: PathBuf,
     _log_guard: Option<WorkerGuard>,
     torrent_cache_dir: PathBuf,
+    downloads_dir: PathBuf,
     bridge: Arc<LocalHttpBridge>,
     p2p_runtime: Arc<Mutex<Option<P2pRuntime>>>,
+    download_engine: DownloadEngine,
+    download_events_rx: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<DownloadTransferEvent>>>,
+    watch_party: WatchPartyManager,
+    watch_party_events_rx: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<WatchPartyUiEvent>>>,
 }
 
 impl AppState {
@@ -301,9 +312,17 @@ impl AppState {
         log_dir: impl AsRef<Path>,
         log_guard: Option<WorkerGuard>,
     ) -> Result<Self, String> {
+        let db_path = db_path.as_ref();
         let db = StorageDatabase::open(db_path)
             .await
             .map_err(|e| format!("failed to open storage database: {e}"))?;
+        let _ = DownloadsRepository::new(db.clone())
+            .mark_interrupted_as_paused()
+            .await;
+        let data_root = db_path
+            .parent()
+            .unwrap_or_else(|| torrent_cache_dir.as_ref());
+        let downloads_dir = data_root.join("downloads");
         let image_cache_dir = torrent_cache_dir
             .as_ref()
             .parent()
@@ -315,6 +334,8 @@ impl AppState {
                 .await
                 .map_err(|e| format!("failed to start local HTTP bridge: {e}"))?,
         );
+        let (download_engine, dl_rx) = DownloadEngine::new();
+        let (watch_party, wp_rx) = WatchPartyManager::new();
         let addon_client = AddonClient::new();
         Ok(Self {
             addon_aggregator: AddonAggregator::new(addon_client.clone()),
@@ -331,9 +352,130 @@ impl AppState {
             log_dir: log_dir.as_ref().to_path_buf(),
             _log_guard: log_guard,
             torrent_cache_dir: torrent_cache_dir.as_ref().to_path_buf(),
+            downloads_dir,
             bridge,
             p2p_runtime: Arc::new(Mutex::new(None)),
+            download_engine,
+            download_events_rx: Mutex::new(Some(dl_rx)),
+            watch_party,
+            watch_party_events_rx: Mutex::new(Some(wp_rx)),
         })
+    }
+
+    /// Starts async background forwarders emitting download & Watch Party updates to the WebView.
+    pub fn spawn_event_bridges<R: Runtime>(&self, app_handle: AppHandle<R>) {
+        tauri::async_runtime::spawn(async move {
+            let Some(state) = app_handle.try_state::<AppState>() else {
+                return;
+            };
+            let dl_rx_opt = state.download_events_rx.lock().await.take();
+            if let Some(mut dl_rx) = dl_rx_opt {
+                let db = state.db.clone();
+                let dl_app = app_handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    let repo = DownloadsRepository::new(db);
+                    while let Some(ev) = dl_rx.recv().await {
+                        let updated_row = match ev {
+                            DownloadTransferEvent::Started {
+                                id,
+                                total_bytes,
+                                file_name,
+                            } => repo
+                                .update_state(
+                                    id,
+                                    DOWNLOAD_STATUS_DOWNLOADING,
+                                    None,
+                                    total_bytes.map(|v| v as i64),
+                                    None,
+                                    file_name,
+                                    None,
+                                )
+                                .await
+                                .ok()
+                                .flatten(),
+                            DownloadTransferEvent::Progress {
+                                id,
+                                bytes_downloaded,
+                                total_bytes,
+                            } => repo
+                                .update_progress(
+                                    id,
+                                    bytes_downloaded as i64,
+                                    total_bytes.map(|v| v as i64),
+                                )
+                                .await
+                                .ok()
+                                .flatten(),
+                            DownloadTransferEvent::Paused {
+                                id,
+                                bytes_downloaded,
+                                total_bytes,
+                            } => repo
+                                .update_state(
+                                    id,
+                                    DOWNLOAD_STATUS_PAUSED,
+                                    Some(bytes_downloaded as i64),
+                                    total_bytes.map(|v| v as i64),
+                                    None,
+                                    None,
+                                    None,
+                                )
+                                .await
+                                .ok()
+                                .flatten(),
+                            DownloadTransferEvent::Completed {
+                                id,
+                                bytes_downloaded,
+                                total_bytes,
+                            } => repo
+                                .update_state(
+                                    id,
+                                    DOWNLOAD_STATUS_COMPLETED,
+                                    Some(bytes_downloaded as i64),
+                                    total_bytes.map(|v| v as i64),
+                                    None,
+                                    None,
+                                    None,
+                                )
+                                .await
+                                .ok()
+                                .flatten(),
+                            DownloadTransferEvent::Failed {
+                                id,
+                                bytes_downloaded,
+                                total_bytes,
+                                error,
+                            } => repo
+                                .update_state(
+                                    id,
+                                    DOWNLOAD_STATUS_FAILED,
+                                    Some(bytes_downloaded as i64),
+                                    total_bytes.map(|v| v as i64),
+                                    None,
+                                    None,
+                                    Some(error),
+                                )
+                                .await
+                                .ok()
+                                .flatten(),
+                        };
+                        if let Some(record) = updated_row {
+                            let _ = dl_app.emit_to("main", DOWNLOADS_UPDATED_EVENT, &record);
+                        }
+                    }
+                });
+            }
+
+            let wp_rx_opt = state.watch_party_events_rx.lock().await.take();
+            if let Some(mut wp_rx) = wp_rx_opt {
+                let wp_app = app_handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    while let Some(ev) = wp_rx.recv().await {
+                        let _ = wp_app.emit_to("main", WATCH_PARTY_EVENT, &ev);
+                    }
+                });
+            }
+        });
     }
 
     pub async fn push_deep_link(&self, url: String) {
@@ -362,8 +504,10 @@ impl AppState {
         init_or_get_p2p_runtime(&self.p2p_runtime, &self.bridge, &self.torrent_cache_dir).await
     }
 
-    /// Stops active P2P torrent sessions cleanly during window close or application exit.
+    /// Stops active P2P torrent sessions, downloads, and Watch Party sockets on exit.
     pub async fn shutdown(&self) {
+        self.download_engine.cancel_all().await;
+        self.watch_party.leave().await;
         let guard = self.p2p_runtime.lock().await;
         if let Some(ref rt) = *guard {
             let _ = rt.engine.stop_all().await;
@@ -2833,6 +2977,394 @@ pub async fn app_install_update<R: Runtime>(app: AppHandle<R>) -> Result<bool, S
         .await
         .map_err(|e| e.to_string())?;
     app.restart();
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadsSnapshotDto {
+    pub items: Vec<OfflineDownloadRecord>,
+    pub total_disk_bytes: u64,
+    pub downloads_dir: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartDownloadInput {
+    pub content_id: String,
+    pub content_type: String,
+    pub video_id: String,
+    pub title: String,
+    pub episode_title: Option<String>,
+    pub season_number: Option<i32>,
+    pub episode_number: Option<i32>,
+    pub poster: Option<String>,
+    pub backdrop: Option<String>,
+    pub url: Option<String>,
+    pub headers: Option<HashMap<String, String>>,
+    pub info_hash: Option<String>,
+    pub file_idx: Option<i32>,
+    pub file_must_include: Option<String>,
+    pub sources: Option<Vec<String>>,
+    pub suggested_file_name: Option<String>,
+    pub total_bytes: Option<i64>,
+}
+
+fn sanitize_download_filename(raw: &str, fallback: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ' ') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.');
+    let truncated: String = trimmed.chars().take(120).collect();
+    let base = if truncated.is_empty() {
+        fallback.to_string()
+    } else {
+        truncated
+    };
+    let lower = base.to_ascii_lowercase();
+    if [".mkv", ".mp4", ".webm", ".avi", ".mov", ".m4v", ".ts", ".m2ts"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+    {
+        base
+    } else {
+        format!("{base}.mkv")
+    }
+}
+
+#[tauri::command]
+pub async fn downloads_list(state: State<'_, AppState>) -> Result<DownloadsSnapshotDto, String> {
+    let profile_id = state.active_profile_index().await?;
+    let items = DownloadsRepository::new(state.db.clone())
+        .list(profile_id)
+        .await
+        .map_err(|e| e.to_string())?;
+    let total_disk_bytes = DownloadEngine::directory_size_bytes(&state.downloads_dir)
+        .await
+        .unwrap_or(0);
+    Ok(DownloadsSnapshotDto {
+        items,
+        total_disk_bytes,
+        downloads_dir: state.downloads_dir.to_string_lossy().into_owned(),
+    })
+}
+
+#[tauri::command]
+pub async fn downloads_start(
+    state: State<'_, AppState>,
+    input: StartDownloadInput,
+) -> Result<OfflineDownloadRecord, String> {
+    let profile_id = state.active_profile_index().await?;
+    let source_url = input
+        .url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let info_hash = input
+        .info_hash
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    let is_p2p = info_hash.is_some()
+        || matches!(source_url.as_deref(), Some(u) if u.to_ascii_lowercase().starts_with("magnet:"));
+    if !is_p2p {
+        let Some(url) = source_url.as_deref() else {
+            return Err("Download requires a valid HTTP(S) URL or P2P info_hash".to_string());
+        };
+        let parsed = Url::parse(url).map_err(|e| format!("Invalid download URL: {e}"))?;
+        if parsed.scheme() != "http" && parsed.scheme() != "https" {
+            return Err("Only HTTP/HTTPS or P2P streams can be downloaded offline".to_string());
+        }
+    }
+
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let id = format!("dl-{ts:x}");
+    let fallback_name = if let (Some(s), Some(e)) = (input.season_number, input.episode_number) {
+        format!("{} S{:02}E{:02}", input.title, s, e)
+    } else {
+        input.title.clone()
+    };
+    let safe_name = sanitize_download_filename(
+        input
+            .suggested_file_name
+            .as_deref()
+            .unwrap_or(&fallback_name),
+        &fallback_name,
+    );
+    let disk_name = format!("{id}-{safe_name}");
+    let target_path = state.downloads_dir.join(&disk_name);
+
+    let headers = input.headers.unwrap_or_default();
+    let sources = input.sources.unwrap_or_default();
+    let headers_json = serde_json::to_string(&headers).unwrap_or_else(|_| "{}".to_string());
+    let sources_json = serde_json::to_string(&sources).unwrap_or_else(|_| "[]".to_string());
+    let source_kind = if is_p2p { "p2p" } else { "http" }.to_string();
+
+    let record = DownloadsRepository::new(state.db.clone())
+        .insert(
+            profile_id,
+            CreateOfflineDownloadInput {
+                id: id.clone(),
+                content_id: input.content_id,
+                content_type: input.content_type,
+                video_id: input.video_id,
+                title: input.title,
+                episode_title: input.episode_title,
+                season_number: input.season_number,
+                episode_number: input.episode_number,
+                poster: input.poster,
+                backdrop: input.backdrop,
+                file_path: target_path.to_string_lossy().into_owned(),
+                file_name: safe_name,
+                source_kind: source_kind.clone(),
+                source_url: source_url.clone(),
+                info_hash: info_hash.clone(),
+                file_idx: input.file_idx,
+                file_must_include: input.file_must_include.clone(),
+                sources_json,
+                headers_json,
+                total_bytes: input.total_bytes,
+            },
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+
+    state
+        .download_engine
+        .enqueue(DownloadTransferRequest {
+            id,
+            target_path,
+            source_kind,
+            source_url,
+            headers,
+            info_hash,
+            file_idx: input.file_idx.and_then(|v| usize::try_from(v).ok()),
+            file_must_include: input.file_must_include,
+            sources,
+            p2p_temp_dir: state.downloads_dir.join(".p2p_tmp"),
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+
+    Ok(record)
+}
+
+#[tauri::command]
+pub async fn downloads_pause(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<Option<OfflineDownloadRecord>, String> {
+    let was_active = state.download_engine.pause(&id).await;
+    let repo = DownloadsRepository::new(state.db.clone());
+    if !was_active {
+        return repo
+            .update_state(
+                id,
+                DOWNLOAD_STATUS_PAUSED,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .map_err(|e| e.to_string());
+    }
+    repo.get(id).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn downloads_resume(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<OfflineDownloadRecord, String> {
+    let repo = DownloadsRepository::new(state.db.clone());
+    let rec = repo
+        .get(&id)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("Download '{id}' not found"))?;
+    if rec.status == DOWNLOAD_STATUS_COMPLETED {
+        return Ok(rec);
+    }
+
+    let headers: HashMap<String, String> =
+        serde_json::from_str(&rec.headers_json).unwrap_or_default();
+    let sources: Vec<String> = serde_json::from_str(&rec.sources_json).unwrap_or_default();
+
+    let updated = repo
+        .update_state(
+            id.clone(),
+            DOWNLOAD_STATUS_QUEUED,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .map_err(|e| e.to_string())?
+        .unwrap_or_else(|| rec.clone());
+
+    state
+        .download_engine
+        .enqueue(DownloadTransferRequest {
+            id,
+            target_path: PathBuf::from(&rec.file_path),
+            source_kind: rec.source_kind,
+            source_url: rec.source_url,
+            headers,
+            info_hash: rec.info_hash,
+            file_idx: rec.file_idx.and_then(|v| usize::try_from(v).ok()),
+            file_must_include: rec.file_must_include,
+            sources,
+            p2p_temp_dir: state.downloads_dir.join(".p2p_tmp"),
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+
+    Ok(updated)
+}
+
+#[tauri::command]
+pub async fn downloads_remove(state: State<'_, AppState>, id: String) -> Result<bool, String> {
+    let was_active = state.download_engine.pause(&id).await;
+    if was_active {
+        tokio::time::sleep(Duration::from_millis(180)).await;
+    }
+    let repo = DownloadsRepository::new(state.db.clone());
+    let removed = repo.delete(&id).await.map_err(|e| e.to_string())?;
+    let Some(record) = removed else {
+        return Ok(false);
+    };
+    let path = PathBuf::from(record.file_path);
+    for _ in 0..5 {
+        match tokio::fs::remove_file(&path).await {
+            Ok(()) => break,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+            Err(_) => tokio::time::sleep(Duration::from_millis(120)).await,
+        }
+    }
+    Ok(true)
+}
+
+#[tauri::command]
+pub async fn downloads_play(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<LocalMediaPlayResult, String> {
+    let repo = DownloadsRepository::new(state.db.clone());
+    let rec = repo
+        .get(&id)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("Download '{id}' not found"))?;
+    if rec.status != DOWNLOAD_STATUS_COMPLETED {
+        return Err("Download is not finished yet".to_string());
+    }
+    let path_buf = PathBuf::from(&rec.file_path);
+    let source = LocalFileRangeSource::from_path(&path_buf)
+        .await
+        .map_err(|e| format!("Offline media file missing or unreadable: {e}"))?;
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let session_id = format!("offline-{ts:016x}");
+    state
+        .bridge
+        .register_source(session_id.clone(), Arc::new(source))
+        .await;
+    let stream_url = state.bridge.stream_url(&session_id);
+    Ok(LocalMediaPlayResult {
+        session_id,
+        stream_url,
+        file_name: rec.file_name,
+        parsed_title: rec.title,
+        season_number: rec.season_number,
+        episode_number: rec.episode_number,
+    })
+}
+
+#[tauri::command]
+pub async fn downloads_open_folder(state: State<'_, AppState>) -> Result<(), String> {
+    tokio::fs::create_dir_all(&state.downloads_dir)
+        .await
+        .map_err(|e| format!("Failed to create downloads folder: {e}"))?;
+    open_directory(&state.downloads_dir)
+}
+
+#[tauri::command]
+pub async fn watch_party_status(state: State<'_, AppState>) -> Result<WatchPartyStatus, String> {
+    Ok(state.watch_party.status().await)
+}
+
+#[tauri::command]
+pub async fn watch_party_host(
+    state: State<'_, AppState>,
+    room_code: Option<String>,
+    nickname: String,
+    port: Option<u16>,
+) -> Result<WatchPartyStatus, String> {
+    state
+        .watch_party
+        .host_room(room_code, nickname, port)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn watch_party_join(
+    state: State<'_, AppState>,
+    server_url: String,
+    room_code: String,
+    nickname: String,
+) -> Result<WatchPartyStatus, String> {
+    state
+        .watch_party
+        .join_room(server_url, room_code, nickname)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn watch_party_sync(
+    state: State<'_, AppState>,
+    payload: WatchPartySyncPayload,
+) -> Result<(), String> {
+    state
+        .watch_party
+        .send_sync(payload)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn watch_party_chat(state: State<'_, AppState>, text: String) -> Result<(), String> {
+    state
+        .watch_party
+        .send_chat(text)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn watch_party_leave(state: State<'_, AppState>) -> Result<(), String> {
+    state.watch_party.leave().await;
+    Ok(())
 }
 
 #[cfg(test)]

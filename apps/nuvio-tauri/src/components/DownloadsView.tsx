@@ -1,0 +1,385 @@
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import type {
+  DownloadsSnapshotDto,
+  LocalMediaPlayResult,
+  OfflineDownloadRecord,
+  PlayerLaunchTarget,
+} from "../types/stremio";
+import { optimizeImageUrl } from "../utils/imageUrl";
+
+interface DownloadsViewProps {
+  onPlayTarget: (target: PlayerLaunchTarget) => void;
+}
+
+type DownloadFilter = "all" | "active" | "completed";
+
+function formatBytes(bytes: number | null | undefined): string {
+  if (bytes === null || bytes === undefined || !Number.isFinite(bytes) || bytes <= 0) {
+    return "0 B";
+  }
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let value = bytes;
+  let idx = 0;
+  while (value >= 1024 && idx < units.length - 1) {
+    value /= 1024;
+    idx += 1;
+  }
+  return `${value >= 100 || idx === 0 ? value.toFixed(0) : value.toFixed(1)} ${units[idx]}`;
+}
+
+function statusPillClasses(status: string): string {
+  switch (status) {
+    case "completed":
+      return "bg-emerald-500/20 text-emerald-300";
+    case "downloading":
+      return "bg-[#0A84FF]/25 text-[#7CC0FF]";
+    case "queued":
+      return "bg-sky-500/20 text-sky-200";
+    case "paused":
+      return "bg-amber-500/20 text-amber-200";
+    case "failed":
+      return "bg-red-500/20 text-red-200";
+    default:
+      return "bg-white/10 text-white/70";
+  }
+}
+
+export function DownloadsView({ onPlayTarget }: DownloadsViewProps) {
+  const [snapshot, setSnapshot] = useState<DownloadsSnapshotDto | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [filter, setFilter] = useState<DownloadFilter>("all");
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const loadSnapshot = useCallback(async () => {
+    try {
+      const data = await invoke<DownloadsSnapshotDto>("downloads_list");
+      setSnapshot(data);
+      setError(null);
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadSnapshot();
+    const unlistenPromise = listen<OfflineDownloadRecord>(
+      "nuvio://downloads-updated",
+      (event) => {
+        const updated = event.payload;
+        setSnapshot((prev) => {
+          if (!prev) return prev;
+          const exists = prev.items.some((item) => item.id === updated.id);
+          const nextItems = exists
+            ? prev.items.map((item) => (item.id === updated.id ? updated : item))
+            : [updated, ...prev.items];
+          return { ...prev, items: nextItems };
+        });
+        if (updated.status === "completed" || updated.status === "failed") {
+          void invoke<DownloadsSnapshotDto>("downloads_list")
+            .then(setSnapshot)
+            .catch(() => {});
+        }
+      }
+    );
+
+    return () => {
+      void unlistenPromise.then((fn) => fn());
+    };
+  }, [loadSnapshot]);
+
+  const filteredItems = useMemo(() => {
+    const items = snapshot?.items ?? [];
+    if (filter === "active") {
+      return items.filter(
+        (i) => i.status === "downloading" || i.status === "queued" || i.status === "paused" || i.status === "failed"
+      );
+    }
+    if (filter === "completed") {
+      return items.filter((i) => i.status === "completed");
+    }
+    return items;
+  }, [snapshot?.items, filter]);
+
+  const handlePause = async (id: string) => {
+    setBusyId(id);
+    setError(null);
+    try {
+      await invoke("downloads_pause", { id });
+      await loadSnapshot();
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleResume = async (id: string) => {
+    setBusyId(id);
+    setError(null);
+    try {
+      await invoke("downloads_resume", { id });
+      await loadSnapshot();
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleRemove = async (id: string) => {
+    setBusyId(id);
+    setError(null);
+    try {
+      await invoke("downloads_remove", { id });
+      await loadSnapshot();
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handlePlayOffline = async (item: OfflineDownloadRecord) => {
+    setBusyId(item.id);
+    setError(null);
+    try {
+      const local = await invoke<LocalMediaPlayResult>("downloads_play", { id: item.id });
+      onPlayTarget({
+        url: local.stream_url,
+        headers: null,
+        title: item.title,
+        subtitle:
+          item.season_number && item.episode_number
+            ? `S${item.season_number} E${item.episode_number}${item.episode_title ? ` · ${item.episode_title}` : ""}`
+            : item.file_name,
+        contentId: item.content_id,
+        contentType: item.content_type,
+        videoId: item.video_id,
+        imdbId: item.content_id.startsWith("tt") ? item.content_id : null,
+        localSessionId: local.session_id,
+        poster: item.poster,
+        backdrop: item.backdrop,
+        seasonNumber: item.season_number,
+        episodeNumber: item.episode_number,
+        episodeTitle: item.episode_title,
+        resumePositionMs: 0,
+      });
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleOpenFolder = async () => {
+    try {
+      await invoke("downloads_open_folder");
+    } catch (err) {
+      setError(String(err));
+    }
+  };
+
+  const totalCount = snapshot?.items.length ?? 0;
+  const completedCount =
+    snapshot?.items.filter((i) => i.status === "completed").length ?? 0;
+
+  return (
+    <div className="mx-auto max-w-6xl space-y-6 px-10 pb-24 pt-20">
+      <div className="flex flex-wrap items-end justify-between gap-4">
+        <div>
+          <h1 className="text-3xl font-bold tracking-tight text-white">Offline Downloads</h1>
+          <p className="mt-1 text-sm text-white/55">
+            {totalCount === 0
+              ? "Download Direct/HTTP or P2P streams from any title page to watch offline anytime."
+              : `${completedCount} ready offline · ${formatBytes(snapshot?.totalDiskBytes)} stored locally`}
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="inline-flex rounded-full bg-white/[0.06] p-1">
+            {(
+              [
+                { id: "all", label: "All" },
+                { id: "active", label: "Active & Paused" },
+                { id: "completed", label: "Ready Offline" },
+              ] as const
+            ).map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => setFilter(opt.id)}
+                className={`rounded-full px-3.5 py-1.5 text-xs font-medium transition ${
+                  filter === opt.id
+                    ? "bg-white text-[#08090C]"
+                    : "text-white/70 hover:text-white"
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+
+          <button
+            type="button"
+            onClick={() => void handleOpenFolder()}
+            className="rounded-full bg-white/[0.08] px-4 py-2 text-xs font-medium text-white/85 transition hover:bg-white/[0.16]"
+            title={snapshot?.downloadsDir ?? "Open Downloads Folder"}
+          >
+            Open Folder ↗
+          </button>
+        </div>
+      </div>
+
+      {error && (
+        <div className="rounded-2xl border border-red-500/30 bg-red-950/30 px-4 py-3 text-xs text-red-200">
+          {error}
+        </div>
+      )}
+
+      {loading ? (
+        <div className="space-y-3">
+          {Array.from({ length: 3 }).map((_, idx) => (
+            <div key={idx} className="h-24 animate-pulse rounded-2xl bg-white/[0.04]" />
+          ))}
+        </div>
+      ) : filteredItems.length === 0 ? (
+        <div className="apple-glass rounded-3xl px-8 py-14 text-center">
+          <p className="text-base font-semibold text-white">No downloads here yet</p>
+          <p className="mt-1.5 text-xs text-white/55">
+            Open any movie or episode and click <span className="text-white/85">Save Offline</span> on a stream card.
+          </p>
+        </div>
+      ) : (
+        <div className="space-y-3">
+          {filteredItems.map((item) => {
+            const pct =
+              item.total_bytes && item.total_bytes > 0
+                ? Math.min(100, (item.bytes_downloaded / item.total_bytes) * 100)
+                : item.status === "completed"
+                  ? 100
+                  : 0;
+            const isBusy = busyId === item.id;
+            return (
+              <div
+                key={item.id}
+                className="flex flex-wrap items-center justify-between gap-4 rounded-2xl bg-white/[0.04] p-4 ring-1 ring-white/[0.08]"
+              >
+                <div className="flex min-w-0 flex-1 items-center gap-4">
+                  <div className="h-20 w-14 shrink-0 overflow-hidden rounded-xl bg-white/[0.06]">
+                    {optimizeImageUrl(item.poster ?? item.backdrop, "poster") ? (
+                      <img
+                        src={optimizeImageUrl(item.poster ?? item.backdrop, "poster")!}
+                        alt={item.title}
+                        loading="lazy"
+                        className="h-full w-full object-cover"
+                      />
+                    ) : (
+                      <div className="flex h-full w-full items-center justify-center text-[10px] font-semibold uppercase text-white/30">
+                        Nuvio
+                      </div>
+                    )}
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <p className="truncate text-sm font-semibold text-white">{item.title}</p>
+                      {item.season_number !== null && item.episode_number !== null && (
+                        <span className="rounded-full bg-white/[0.08] px-2 py-0.5 font-mono text-[10px] text-white/80">
+                          S{String(item.season_number).padStart(2, "0")}E
+                          {String(item.episode_number).padStart(2, "0")}
+                        </span>
+                      )}
+                      <span
+                        className={`rounded-full px-2.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider ${statusPillClasses(item.status)}`}
+                      >
+                        {item.status}
+                      </span>
+                      <span className="rounded-full bg-white/[0.06] px-2 py-0.5 text-[10px] uppercase text-white/55">
+                        {item.source_kind}
+                      </span>
+                    </div>
+
+                    <p className="mt-1 truncate text-xs text-white/55">
+                      {item.episode_title ? `${item.episode_title} · ` : ""}
+                      {item.file_name}
+                    </p>
+
+                    <div className="mt-2.5 flex items-center gap-3">
+                      <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-white/[0.08]">
+                        <div
+                          className={`h-full rounded-full transition-all duration-300 ${
+                            item.status === "completed"
+                              ? "bg-emerald-400"
+                              : item.status === "failed"
+                                ? "bg-red-400"
+                                : "bg-[#0A84FF]"
+                          }`}
+                          style={{ width: `${pct}%` }}
+                        />
+                      </div>
+                      <span className="shrink-0 font-mono text-[11px] text-white/70">
+                        {formatBytes(item.bytes_downloaded)}
+                        {item.total_bytes ? ` / ${formatBytes(item.total_bytes)}` : ""}
+                        {item.total_bytes ? ` (${pct.toFixed(0)}%)` : ""}
+                      </span>
+                    </div>
+
+                    {item.error && (
+                      <p className="mt-1 text-[11px] text-red-300">{item.error}</p>
+                    )}
+                  </div>
+                </div>
+
+                <div className="flex shrink-0 items-center gap-2">
+                  {item.status === "completed" ? (
+                    <button
+                      type="button"
+                      disabled={isBusy}
+                      onClick={() => void handlePlayOffline(item)}
+                      className="apple-pill-cta rounded-full px-4 py-1.5 text-xs font-semibold disabled:opacity-50"
+                    >
+                      Play Offline
+                    </button>
+                  ) : item.status === "downloading" || item.status === "queued" ? (
+                    <button
+                      type="button"
+                      disabled={isBusy}
+                      onClick={() => void handlePause(item.id)}
+                      className="rounded-full bg-white/[0.1] px-4 py-1.5 text-xs font-medium text-white hover:bg-white/[0.18] disabled:opacity-50"
+                    >
+                      Pause
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={isBusy}
+                      onClick={() => void handleResume(item.id)}
+                      className="rounded-full bg-[#0A84FF]/25 px-4 py-1.5 text-xs font-semibold text-[#8CC8FF] hover:bg-[#0A84FF]/40 disabled:opacity-50"
+                    >
+                      Resume
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    disabled={isBusy}
+                    onClick={() => void handleRemove(item.id)}
+                    className="rounded-full bg-white/[0.06] px-3.5 py-1.5 text-xs font-medium text-white/70 hover:bg-red-500/20 hover:text-red-200 disabled:opacity-50"
+                  >
+                    Remove
+                  </button>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
+export default DownloadsView;

@@ -11,6 +11,7 @@ import {
 } from "./components/CommandPalette";
 import { DetailView } from "./components/DetailView";
 import { DiscoverView } from "./components/DiscoverView";
+import { DownloadsView } from "./components/DownloadsView";
 import { HomeView } from "./components/HomeView";
 import { LibraryView } from "./components/LibraryView";
 import { SearchView } from "./components/SearchView";
@@ -65,6 +66,8 @@ const DEFAULT_PLAYER_SETTINGS: PlayerSettings = {
   discover_last_genre: null,
   discord_rpc_enabled: false,
   discord_client_id: null,
+  watch_party_relay_url: null,
+  watch_party_nickname: null,
 };
 
 const AMBIENT_IDLE_TIMEOUT_MS = 4 * 60 * 1000;
@@ -81,6 +84,7 @@ const TAB_ORDER: NavTab[] = [
   "calendar",
   "search",
   "library",
+  "downloads",
   "addons",
   "settings",
 ];
@@ -334,6 +338,10 @@ export function App() {
         case "nav_library":
           setDetailRoute(null);
           setActiveTab("library");
+          break;
+        case "nav_downloads":
+          setDetailRoute(null);
+          setActiveTab("downloads");
           break;
         case "nav_addons":
           setDetailRoute(null);
@@ -792,6 +800,10 @@ export function App() {
             watchedKeys={bootstrap.watched_keys ?? []}
             onOpenDetail={(mediaType, id) => setDetailRoute({ mediaType, id })}
             onLibraryChanged={() => void refreshBootstrap()}
+            onPlayTarget={(target) => setPlayerTarget(target)}
+          />
+        ) : activeTab === "downloads" ? (
+          <DownloadsView
             onPlayTarget={(target) => setPlayerTarget(target)}
           />
         ) : activeTab === "addons" ? (

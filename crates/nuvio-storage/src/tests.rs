@@ -1182,3 +1182,66 @@ async fn local_search_fts_matches_prefixes_safely() {
     assert_eq!(odd_hits.len(), 1);
     assert_eq!(odd_hits[0].content_id, "tt0944947");
 }
+
+#[tokio::test]
+async fn offline_downloads_lifecycle_and_recovery() {
+    let db = StorageDatabase::open_in_memory().await.expect("open memory db");
+    let repo = crate::DownloadsRepository::new(db);
+
+    let created = repo
+        .insert(
+            1,
+            crate::CreateOfflineDownloadInput {
+                id: "dl-1".into(),
+                content_id: "tt0133093".into(),
+                content_type: "movie".into(),
+                video_id: "tt0133093".into(),
+                title: "The Matrix".into(),
+                episode_title: None,
+                season_number: None,
+                episode_number: None,
+                poster: None,
+                backdrop: None,
+                file_path: "C:/tmp/dl-1.mkv".into(),
+                file_name: "dl-1.mkv".into(),
+                source_kind: "http".into(),
+                source_url: Some("https://cdn.example/matrix.mkv".into()),
+                info_hash: None,
+                file_idx: None,
+                file_must_include: None,
+                sources_json: "[]".into(),
+                headers_json: "{}".into(),
+                total_bytes: Some(1024),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(created.status, crate::DOWNLOAD_STATUS_QUEUED);
+
+    repo.update_state(
+        "dl-1",
+        crate::DOWNLOAD_STATUS_DOWNLOADING,
+        Some(512),
+        Some(1024),
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+
+    // Unclean shutdown recovery marks downloading/queued rows paused for resume.
+    let reset = repo.mark_interrupted_as_paused().await.unwrap();
+    assert_eq!(reset, 1);
+
+    let paused = repo.get("dl-1").await.unwrap().expect("exists");
+    assert_eq!(paused.status, crate::DOWNLOAD_STATUS_PAUSED);
+    assert_eq!(paused.bytes_downloaded, 512);
+
+    let list = repo.list(1).await.unwrap();
+    assert_eq!(list.len(), 1);
+
+    let deleted = repo.delete("dl-1").await.unwrap();
+    assert!(deleted.is_some());
+    assert!(repo.list(1).await.unwrap().is_empty());
+}

@@ -32,6 +32,9 @@ import type {
   TraktScrobbleAction,
   UpsertContentTrackPref,
   UpsertWatchProgress,
+  WatchPartyStatus,
+  WatchPartySyncPayload,
+  WatchPartyUiEvent,
 } from "../types/stremio";
 import {
   buildOrderedEpisodesQueue,
@@ -58,6 +61,7 @@ type ActivePopover =
   | "episodes"
   | "chapters"
   | "sources"
+  | "watch_party"
   | "sleep"
   | "speed"
   | "aspect"
@@ -292,6 +296,29 @@ export function PlayerOverlay({
   const [drawerSeason, setDrawerSeason] = useState<number | null>(null);
   const [episodeSwitchId, setEpisodeSwitchId] = useState<string | null>(null);
   const [holdSpeedActive, setHoldSpeedActive] = useState<boolean>(false);
+  const [watchPartyStatus, setWatchPartyStatus] = useState<WatchPartyStatus>({
+    connected: false,
+    is_host: false,
+    room_code: null,
+    server_url: null,
+    share_url: null,
+    nickname: settings.watch_party_nickname ?? "Nuvio Viewer",
+    client_id: "",
+    peer_count: 0,
+  });
+  const [wpNicknameInput, setWpNicknameInput] = useState<string>(
+    settings.watch_party_nickname ?? "Nuvio Viewer"
+  );
+  const [wpServerInput, setWpServerInput] = useState<string>(
+    settings.watch_party_relay_url ?? ""
+  );
+  const [wpRoomInput, setWpRoomInput] = useState<string>("");
+  const [wpBusy, setWpBusy] = useState<boolean>(false);
+  const [wpError, setWpError] = useState<string | null>(null);
+  const [wpChatInput, setWpChatInput] = useState<string>("");
+  const [wpChatMessages, setWpChatMessages] = useState<
+    { sender: string; text: string; ts_ms: number }[]
+  >([]);
 
   const idleTimerRef = useRef<number | null>(null);
   const toastTimerRef = useRef<number | null>(null);
@@ -313,6 +340,8 @@ export function PlayerOverlay({
   const mountedRef = useRef<boolean>(false);
   const unmountCleanupTimerRef = useRef<number | null>(null);
   const autoPlayTriggeredForRef = useRef<string | null>(null);
+  const watchPartyConnectedRef = useRef<boolean>(false);
+  const suppressWpBroadcastUntilRef = useRef<number>(0);
   const activePopoverRef = useRef<ActivePopover>(null);
   const prefetchedStreamsRef = useRef<Map<string, AddonStreamGroup[]>>(new Map());
   const prefetchingVideoIdRef = useRef<string | null>(null);
@@ -930,6 +959,9 @@ export function PlayerOverlay({
               );
             }
             void invoke("discord_update_presence", { activity: null }).catch(() => {});
+    if (watchPartyConnectedRef.current) {
+      void invoke("watch_party_leave").catch(() => {});
+    }
           }
         }, 50);
       }
@@ -1242,6 +1274,9 @@ export function PlayerOverlay({
       }
     }
     void invoke("discord_update_presence", { activity: null }).catch(() => {});
+    if (watchPartyConnectedRef.current) {
+      void invoke("watch_party_leave").catch(() => {});
+    }
     try {
       const win = getCurrentWindow();
       if (await win.isFullscreen()) {
@@ -1255,9 +1290,154 @@ export function PlayerOverlay({
     onClose();
   }, [onClose, persistProgress, sendTraktScrobble, targetLocalSessionId, targetP2pSessionId]);
 
+  const broadcastWatchPartySync = useCallback(
+    (snap: PlayerSnapshot, overridePaused?: boolean, overridePosSec?: number) => {
+      if (!watchPartyConnectedRef.current) return;
+      if (Date.now() < suppressWpBroadcastUntilRef.current) return;
+      const payload: WatchPartySyncPayload = {
+        playing: !(overridePaused ?? snap.paused),
+        position_sec: overridePosSec ?? snap.position_sec,
+        speed: snap.speed,
+        video_id: targetVideoId || null,
+        title: targetTitle || null,
+        sent_at_ms: Date.now(),
+      };
+      void invoke("watch_party_sync", { payload }).catch(() => {});
+    },
+    [targetTitle, targetVideoId]
+  );
+
+  // Sync Watch Party events (status updates, remote play/pause/seek, and chat)
+  useEffect(() => {
+    watchPartyConnectedRef.current = watchPartyStatus.connected;
+  }, [watchPartyStatus.connected]);
+
+  useEffect(() => {
+    let active = true;
+    invoke<WatchPartyStatus>("watch_party_status")
+      .then((status) => {
+        if (!active) return;
+        setWatchPartyStatus(status);
+        watchPartyConnectedRef.current = status.connected;
+      })
+      .catch(() => {});
+
+    const unlistenPromise = listen<WatchPartyUiEvent>("nuvio://watch-party", (event) => {
+      if (!active) return;
+      const payload = event.payload;
+      if (payload.event === "status_changed") {
+        setWatchPartyStatus(payload.status);
+        watchPartyConnectedRef.current = payload.status.connected;
+      } else if (payload.event === "notice") {
+        showToast(payload.message);
+      } else if (payload.event === "chat_message") {
+        setWpChatMessages((prev) => [
+          ...prev.slice(-39),
+          { sender: payload.sender_name, text: payload.text, ts_ms: payload.ts_ms },
+        ]);
+        if (activePopoverRef.current !== "watch_party") {
+          showToast(`${payload.sender_name}: ${payload.text}`);
+        }
+      } else if (payload.event === "remote_sync") {
+        const remote = payload.state;
+        const current = snapshotRef.current;
+        suppressWpBroadcastUntilRef.current = Date.now() + 900;
+        const targetPaused = !remote.playing;
+        if (current.paused !== targetPaused) {
+          void sendCommand({ type: "toggle_pause" });
+        }
+        if (Math.abs(current.position_sec - remote.position_sec) > 1.5) {
+          void sendCommand({
+            type: "seek_absolute",
+            position_sec: Math.max(0, remote.position_sec),
+          });
+        }
+        showToast(
+          `${payload.sender_name} synced ${remote.playing ? "▶" : "❚❚"} @ ${formatTime(remote.position_sec)}`
+        );
+      }
+    });
+
+    return () => {
+      active = false;
+      void unlistenPromise.then((fn) => fn());
+    };
+  }, [sendCommand, showToast]);
+
+  const handleWatchPartyHost = useCallback(async () => {
+    setWpBusy(true);
+    setWpError(null);
+    try {
+      const status = await invoke<WatchPartyStatus>("watch_party_host", {
+        roomCode: wpRoomInput.trim() || null,
+        nickname: wpNicknameInput.trim() || "Host",
+        port: null,
+      });
+      setWatchPartyStatus(status);
+      watchPartyConnectedRef.current = status.connected;
+      if (status.room_code) setWpRoomInput(status.room_code);
+      if (status.share_url) setWpServerInput(status.share_url);
+      broadcastWatchPartySync(snapshotRef.current);
+      showToast(`Hosting Watch Party · Room ${status.room_code ?? ""}`);
+    } catch (err) {
+      setWpError(typeof err === "string" ? err : "Failed to start Watch Party host");
+    } finally {
+      setWpBusy(false);
+    }
+  }, [broadcastWatchPartySync, showToast, wpNicknameInput, wpRoomInput]);
+
+  const handleWatchPartyJoin = useCallback(async () => {
+    setWpBusy(true);
+    setWpError(null);
+    try {
+      const status = await invoke<WatchPartyStatus>("watch_party_join", {
+        serverUrl: wpServerInput.trim(),
+        roomCode: wpRoomInput.trim(),
+        nickname: wpNicknameInput.trim() || "Guest",
+      });
+      setWatchPartyStatus(status);
+      watchPartyConnectedRef.current = status.connected;
+      showToast(`Joined Watch Party · Room ${status.room_code ?? ""}`);
+    } catch (err) {
+      setWpError(typeof err === "string" ? err : "Failed to join Watch Party");
+    } finally {
+      setWpBusy(false);
+    }
+  }, [showToast, wpNicknameInput, wpRoomInput, wpServerInput]);
+
+  const handleWatchPartyLeave = useCallback(async () => {
+    setWpBusy(true);
+    setWpError(null);
+    try {
+      await invoke("watch_party_leave");
+      setWatchPartyStatus((prev) => ({
+        ...prev,
+        connected: false,
+        is_host: false,
+        peer_count: 0,
+      }));
+      watchPartyConnectedRef.current = false;
+      showToast("Left Watch Party");
+    } finally {
+      setWpBusy(false);
+    }
+  }, [showToast]);
+
+  const handleWatchPartySendChat = useCallback(async () => {
+    const text = wpChatInput.trim();
+    if (!text) return;
+    setWpChatInput("");
+    try {
+      await invoke("watch_party_chat", { text });
+    } catch (err) {
+      setWpError(typeof err === "string" ? err : "Failed to send chat");
+    }
+  }, [wpChatInput]);
+
   const handleTogglePause = useCallback(async () => {
     const next = await sendCommand({ type: "toggle_pause" });
     if (next) {
+      broadcastWatchPartySync(next, next.paused, next.position_sec);
       if (next.paused) {
         void persistProgress(next, false);
         void sendTraktScrobble("pause", next);
@@ -1265,7 +1445,7 @@ export function PlayerOverlay({
         void sendTraktScrobble("start", next);
       }
     }
-  }, [persistProgress, sendCommand, sendTraktScrobble]);
+  }, [broadcastWatchPartySync, persistProgress, sendCommand, sendTraktScrobble]);
 
   const handleToggleFullscreen = useCallback(async () => {
     try {
@@ -2112,6 +2292,9 @@ export function PlayerOverlay({
           event.preventDefault();
           togglePopover("sources");
         }
+      } else if (event.key === "w" || event.key === "W") {
+        event.preventDefault();
+        togglePopover("watch_party");
       } else if (event.key === "g" || event.key === "G") {
         event.preventDefault();
         resetIdleTimer();
@@ -2565,7 +2748,11 @@ export function PlayerOverlay({
       {hudVisible && activePopover && (
         <div
           className={`fixed right-8 bottom-32 z-30 max-w-[90vw] ${
-            activePopover === "sources" || activePopover === "episodes" ? "w-[26rem]" : "w-80"
+            activePopover === "sources" ||
+            activePopover === "episodes" ||
+            activePopover === "watch_party"
+              ? "w-[26rem]"
+              : "w-80"
           }`}
         >
           {activePopover === "audio" && (
@@ -3392,6 +3579,174 @@ export function PlayerOverlay({
               </div>
             </div>
           )}
+
+          {activePopover === "watch_party" && (
+            <div className="apple-glass rounded-2xl p-3.5 shadow-2xl">
+              <div className="mb-2.5 flex items-center justify-between px-1">
+                <div>
+                  <span className="text-xs font-semibold text-white">Watch Party (W)</span>
+                  <p className="text-[10px] text-white/50">
+                    {watchPartyStatus.connected
+                      ? `${watchPartyStatus.is_host ? "Hosting" : "Joined"} · Room ${watchPartyStatus.room_code ?? ""} · ${watchPartyStatus.peer_count} online`
+                      : "Sync play, pause & seeks with friends over LAN or WebSocket relay"}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setActivePopover(null)}
+                  className="text-xs text-white/50 hover:text-white"
+                >
+                  ✕
+                </button>
+              </div>
+
+              {wpError && (
+                <div className="mb-2 rounded-xl bg-red-500/20 px-3 py-1.5 text-[11px] text-red-200">
+                  {wpError}
+                </div>
+              )}
+
+              {!watchPartyStatus.connected ? (
+                <div className="space-y-2.5 text-xs">
+                  <div className="grid grid-cols-2 gap-2">
+                    <label className="space-y-1">
+                      <span className="block text-[10px] text-white/60">Nickname</span>
+                      <input
+                        type="text"
+                        value={wpNicknameInput}
+                        onChange={(e) => setWpNicknameInput(e.target.value)}
+                        placeholder="Your name"
+                        className="w-full rounded-xl border border-white/[0.1] bg-[#08090C]/90 px-2.5 py-1.5 text-xs text-white placeholder-white/35 outline-none focus:border-[#0A84FF]"
+                      />
+                    </label>
+                    <label className="space-y-1">
+                      <span className="block text-[10px] text-white/60">Room Code</span>
+                      <input
+                        type="text"
+                        value={wpRoomInput}
+                        onChange={(e) => setWpRoomInput(e.target.value.toUpperCase())}
+                        placeholder="Auto if hosting"
+                        className="w-full rounded-xl border border-white/[0.1] bg-[#08090C]/90 px-2.5 py-1.5 font-mono text-xs text-white placeholder-white/35 outline-none focus:border-[#0A84FF]"
+                      />
+                    </label>
+                  </div>
+
+                  <label className="block space-y-1">
+                    <span className="block text-[10px] text-white/60">
+                      Server WebSocket URL (required to Join)
+                    </span>
+                    <input
+                      type="text"
+                      value={wpServerInput}
+                      onChange={(e) => setWpServerInput(e.target.value)}
+                      placeholder="ws://192.168.1.10:51234/ws or wss://..."
+                      className="w-full rounded-xl border border-white/[0.1] bg-[#08090C]/90 px-2.5 py-1.5 font-mono text-xs text-white placeholder-white/35 outline-none focus:border-[#0A84FF]"
+                    />
+                  </label>
+
+                  <div className="flex gap-2 pt-1">
+                    <button
+                      type="button"
+                      disabled={wpBusy}
+                      onClick={() => void handleWatchPartyHost()}
+                      className="apple-pill-cta flex-1 rounded-full py-1.5 text-xs font-semibold disabled:opacity-50"
+                    >
+                      {wpBusy ? "Starting..." : "Host Room"}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={wpBusy || !wpServerInput.trim() || !wpRoomInput.trim()}
+                      onClick={() => void handleWatchPartyJoin()}
+                      className="flex-1 rounded-full bg-white/[0.12] py-1.5 text-xs font-medium text-white hover:bg-white/[0.2] disabled:opacity-45"
+                    >
+                      Join Room
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div className="space-y-2.5 text-xs">
+                  <div className="rounded-xl bg-white/[0.06] px-3 py-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-mono text-[11px] text-white/85">
+                        {watchPartyStatus.share_url ?? watchPartyStatus.server_url} ·{" "}
+                        <span className="text-emerald-300">{watchPartyStatus.room_code}</span>
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const shareText = `URL: ${watchPartyStatus.share_url ?? watchPartyStatus.server_url ?? ""}\nRoom: ${watchPartyStatus.room_code ?? ""}`;
+                          void navigator.clipboard?.writeText(shareText).catch(() => {});
+                          showToast("Copied Watch Party invite info");
+                        }}
+                        className="shrink-0 rounded-full bg-white/[0.1] px-2.5 py-1 text-[10px] font-medium text-white hover:bg-white/[0.2]"
+                      >
+                        Copy
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="flex gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        broadcastWatchPartySync(snapshotRef.current);
+                        showToast("Synced timestamp to Watch Party");
+                      }}
+                      className="flex-1 rounded-full bg-[#0A84FF]/25 py-1.5 text-xs font-medium text-[#8CC8FF] hover:bg-[#0A84FF]/35"
+                    >
+                      Sync Now
+                    </button>
+                    <button
+                      type="button"
+                      disabled={wpBusy}
+                      onClick={() => void handleWatchPartyLeave()}
+                      className="rounded-full bg-red-500/20 px-4 py-1.5 text-xs font-medium text-red-200 hover:bg-red-500/35 disabled:opacity-50"
+                    >
+                      Leave
+                    </button>
+                  </div>
+
+                  <div className="max-h-32 space-y-1 overflow-y-auto rounded-xl bg-black/25 p-2">
+                    {wpChatMessages.length === 0 ? (
+                      <p className="py-2 text-center text-[10px] text-white/40">
+                        Room chat messages appear here
+                      </p>
+                    ) : (
+                      wpChatMessages.map((msg, idx) => (
+                        <p key={`${msg.ts_ms}-${idx}`} className="text-[11px] leading-snug text-white/85">
+                          <span className="font-semibold text-[#8CC8FF]">{msg.sender}: </span>
+                          <span>{msg.text}</span>
+                        </p>
+                      ))
+                    )}
+                  </div>
+
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      void handleWatchPartySendChat();
+                    }}
+                    className="flex gap-1.5"
+                  >
+                    <input
+                      type="text"
+                      value={wpChatInput}
+                      onChange={(e) => setWpChatInput(e.target.value)}
+                      placeholder="Send message to room..."
+                      className="min-w-0 flex-1 rounded-xl border border-white/[0.1] bg-[#08090C]/90 px-2.5 py-1.5 text-xs text-white placeholder-white/35 outline-none focus:border-[#0A84FF]"
+                    />
+                    <button
+                      type="submit"
+                      disabled={!wpChatInput.trim()}
+                      className="rounded-xl bg-white/[0.14] px-3 py-1.5 text-xs font-medium text-white hover:bg-white/[0.24] disabled:opacity-40"
+                    >
+                      Send
+                    </button>
+                  </form>
+                </div>
+              )}
+            </div>
+          )}
         </div>
       )}
 
@@ -3448,6 +3803,7 @@ export function PlayerOverlay({
                   const pos = Number((e.target as HTMLInputElement).value);
                   setScrubSec(null);
                   void sendCommand({ type: "seek_absolute", position_sec: pos });
+                  broadcastWatchPartySync(snapshotRef.current, snapshotRef.current.paused, pos);
                 }}
                 onPointerCancel={() => {
                   scrubCommittedRef.current = true;
@@ -3459,11 +3815,13 @@ export function PlayerOverlay({
                   const pos = Number((e.target as HTMLInputElement).value);
                   setScrubSec(null);
                   void sendCommand({ type: "seek_absolute", position_sec: pos });
+                  broadcastWatchPartySync(snapshotRef.current, snapshotRef.current.paused, pos);
                 }}
                 onKeyUp={(e) => {
                   const pos = Number((e.target as HTMLInputElement).value);
                   setScrubSec(null);
                   void sendCommand({ type: "seek_absolute", position_sec: pos });
+                  broadcastWatchPartySync(snapshotRef.current, snapshotRef.current.paused, pos);
                 }}
                 aria-label="Seek position"
                 className="absolute inset-0 h-4 w-full cursor-pointer opacity-0"
@@ -3639,6 +3997,21 @@ export function PlayerOverlay({
                   Sources
                 </button>
               )}
+
+              <button
+                type="button"
+                onClick={() => togglePopover("watch_party")}
+                className={`flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-medium transition ${
+                  activePopover === "watch_party"
+                    ? "bg-white text-[#08090C]"
+                    : watchPartyStatus.connected
+                      ? "bg-emerald-500/25 text-emerald-200 hover:bg-emerald-500/35"
+                      : "bg-white/[0.08] text-white/85 hover:bg-white/[0.16]"
+                }`}
+                title="Watch Party (W)"
+              >
+                <span>{watchPartyStatus.connected ? `Party · ${watchPartyStatus.peer_count}` : "Party"}</span>
+              </button>
 
               <button
                 type="button"

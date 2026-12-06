@@ -8,6 +8,7 @@ export type NavTab =
   | "calendar"
   | "search"
   | "library"
+  | "downloads"
   | "addons"
   | "settings";
 
@@ -29,6 +30,7 @@ const NAV_ITEMS: { id: NavTab; label: string }[] = [
   { id: "calendar", label: "Calendar" },
   { id: "search", label: "Search" },
   { id: "library", label: "Library" },
+  { id: "downloads", label: "Downloads" },
   { id: "addons", label: "Addons" },
   { id: "settings", label: "Settings" },
 ];

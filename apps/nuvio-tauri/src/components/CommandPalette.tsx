@@ -8,6 +8,7 @@ export type CommandPaletteActionId =
   | "nav_discover"
   | "nav_calendar"
   | "nav_library"
+  | "nav_downloads"
   | "nav_addons"
   | "nav_settings"
   | "action_clear_cache"
@@ -48,6 +49,13 @@ const QUICK_ACTIONS: QuickAction[] = [
     label: "Library",
     subtitle: "Saved movies and series",
     keywords: "library watchlist saved favorites",
+    badge: "View",
+  },
+  {
+    id: "nav_downloads",
+    label: "Offline Downloads",
+    subtitle: "Manage offline saved movies, episodes, pause/resume & play",
+    keywords: "downloads offline saved mp4 mkv pause resume",
     badge: "View",
   },
   {

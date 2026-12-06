@@ -1515,6 +1515,54 @@ export function SettingsView({
                   </div>
                 </label>
               </div>
+
+              {/* Watch Party Defaults */}
+              <div className="space-y-4 px-6 py-5">
+                <div>
+                  <h3 className="text-sm font-semibold text-white">Watch Party Defaults</h3>
+                  <p className="text-xs text-white/50">
+                    Optional display name and relay server URL for synchronized group playback (leave URL empty to host directly).
+                  </p>
+                </div>
+
+                <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+                  <label className="space-y-1.5 text-xs">
+                    <span className="block font-medium text-white/75">Default Nickname</span>
+                    <input
+                      type="text"
+                      value={draft.watch_party_nickname ?? ""}
+                      onChange={(e) => {
+                        setDraft((prev) => ({
+                          ...prev,
+                          watch_party_nickname: e.target.value.trim() || null,
+                        }));
+                        setSaveMessage(null);
+                      }}
+                      placeholder="e.g. Alex"
+                      className="w-full rounded-xl border border-white/[0.1] bg-[#08090C] px-3 py-2 text-xs text-white placeholder-white/35 outline-none focus:border-[#0A84FF]"
+                    />
+                  </label>
+
+                  <label className="space-y-1.5 text-xs">
+                    <span className="block font-medium text-white/75">
+                      Default Relay WebSocket URL (Optional)
+                    </span>
+                    <input
+                      type="text"
+                      value={draft.watch_party_relay_url ?? ""}
+                      onChange={(e) => {
+                        setDraft((prev) => ({
+                          ...prev,
+                          watch_party_relay_url: e.target.value.trim() || null,
+                        }));
+                        setSaveMessage(null);
+                      }}
+                      placeholder="wss://party.example.com/ws"
+                      className="w-full rounded-xl border border-white/[0.1] bg-[#08090C] px-3 py-2 font-mono text-xs text-white placeholder-white/35 outline-none focus:border-[#0A84FF]"
+                    />
+                  </label>
+                </div>
+              </div>
             </section>
           )}
 

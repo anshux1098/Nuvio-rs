@@ -8,7 +8,7 @@ use rusqlite::Connection;
 
 use crate::error::{StorageError, StorageResult};
 
-pub const CURRENT_SCHEMA_VERSION: i32 = 4;
+pub const CURRENT_SCHEMA_VERSION: i32 = 5;
 
 pub(crate) fn now_epoch_ms() -> i64 {
     SystemTime::now()
@@ -119,7 +119,53 @@ fn configure_and_migrate(conn: &mut Connection, enable_wal: bool) -> StorageResu
     if version < 4 {
         migrate_v4(conn)?;
     }
+    if version < 5 {
+        migrate_v5(conn)?;
+    }
 
+    Ok(())
+}
+
+fn migrate_v5(conn: &mut Connection) -> StorageResult<()> {
+    let tx = conn.transaction()?;
+    tx.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS offline_downloads (
+            id TEXT PRIMARY KEY,
+            profile_id INTEGER NOT NULL,
+            content_id TEXT NOT NULL,
+            content_type TEXT NOT NULL,
+            video_id TEXT NOT NULL,
+            title TEXT NOT NULL,
+            episode_title TEXT,
+            season_number INTEGER,
+            episode_number INTEGER,
+            poster TEXT,
+            backdrop TEXT,
+            file_path TEXT NOT NULL,
+            file_name TEXT NOT NULL,
+            source_kind TEXT NOT NULL,
+            source_url TEXT,
+            info_hash TEXT,
+            file_idx INTEGER,
+            file_must_include TEXT,
+            sources_json TEXT NOT NULL DEFAULT '[]',
+            headers_json TEXT NOT NULL DEFAULT '{}',
+            status TEXT NOT NULL DEFAULT 'queued',
+            bytes_downloaded INTEGER NOT NULL DEFAULT 0,
+            total_bytes INTEGER,
+            error TEXT,
+            created_at_ms INTEGER NOT NULL,
+            updated_at_ms INTEGER NOT NULL,
+            FOREIGN KEY (profile_id) REFERENCES profiles(profile_index) ON DELETE CASCADE
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_offline_downloads_profile
+            ON offline_downloads(profile_id, created_at_ms DESC);
+        ",
+    )?;
+    tx.pragma_update(None, "user_version", 5)?;
+    tx.commit()?;
     Ok(())
 }
 

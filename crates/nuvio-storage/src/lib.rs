@@ -6,6 +6,7 @@ pub mod addons;
 pub mod backup;
 pub mod cache_index;
 pub mod db;
+pub mod downloads;
 pub mod error;
 pub mod image_cache;
 pub mod library;
@@ -25,6 +26,11 @@ pub use cache_index::{
     UpsertCachedStreamLink, STREAM_LINK_CACHE_TTL_MS,
 };
 pub use db::{StorageDatabase, CURRENT_SCHEMA_VERSION};
+pub use downloads::{
+    CreateOfflineDownloadInput, DownloadsRepository, OfflineDownloadRecord,
+    DOWNLOAD_STATUS_COMPLETED, DOWNLOAD_STATUS_DOWNLOADING, DOWNLOAD_STATUS_FAILED,
+    DOWNLOAD_STATUS_PAUSED, DOWNLOAD_STATUS_QUEUED,
+};
 pub use error::{StorageError, StorageResult};
 pub use image_cache::{CachedImageEntry, ImageCacheEntryInput, ImageCacheRepository};
 pub use library::{build_library_key, LibraryItem, LibraryItemInput, LibraryRepository};

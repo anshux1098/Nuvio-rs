@@ -11,17 +11,19 @@ use app_state::{
     addon_install, addon_remove, addon_reorder, addon_toggle, app_check_update,
     app_install_update, backup_export, backup_import, bootstrap_app, calendar_upcoming,
     catalog_fetch, content_track_pref_get, content_track_pref_set, deep_link_take_pending,
-    diagnostics_open_logs_folder, diagnostics_summary, discord_update_presence, engine_cache_stats,
-    engine_clear_cache, engine_session_stats, engine_start_p2p, engine_stop_session,
-    image_bridge_url, introdb_segments, library_list, library_toggle, local_media_register_file,
-    local_media_unregister, local_search_query, meta_fetch, meta_related,
-    normalize_deep_link_addon_url, open_external_url, open_in_external_player, profile_create,
-    profile_switch, search_addons, settings_get, settings_save, stream_link_cache_get,
-    stream_link_cache_invalidate, stream_link_cache_set, streams_fetch,
-    streams_fetch_progressive, subtitles_fetch, track_pref_get, track_pref_save,
+    diagnostics_open_logs_folder, diagnostics_summary, discord_update_presence, downloads_list,
+    downloads_open_folder, downloads_pause, downloads_play, downloads_remove, downloads_resume,
+    downloads_start, engine_cache_stats, engine_clear_cache, engine_session_stats,
+    engine_start_p2p, engine_stop_session, image_bridge_url, introdb_segments, library_list,
+    library_toggle, local_media_register_file, local_media_unregister, local_search_query,
+    meta_fetch, meta_related, normalize_deep_link_addon_url, open_external_url,
+    open_in_external_player, profile_create, profile_switch, search_addons, settings_get,
+    settings_save, stream_link_cache_get, stream_link_cache_invalidate, stream_link_cache_set,
+    streams_fetch, streams_fetch_progressive, subtitles_fetch, track_pref_get, track_pref_save,
     trakt_device_poll, trakt_device_start, trakt_disconnect, trakt_scrobble, trakt_status,
-    trakt_sync_now, watch_progress_list, watch_progress_mark_watched, watch_progress_remove,
-    watch_progress_upsert, AppState,
+    trakt_sync_now, watch_party_chat, watch_party_host, watch_party_join, watch_party_leave,
+    watch_party_status, watch_party_sync, watch_progress_list, watch_progress_mark_watched,
+    watch_progress_remove, watch_progress_upsert, AppState,
 };
 use discord_rpc::DiscordRpcController;
 use nuvio_core::addon::AddonClient;
@@ -105,6 +107,7 @@ pub fn run() {
             ))?;
             state.spawn_p2p_warmup();
             app.manage(state);
+            app.state::<AppState>().spawn_event_bridges(app.handle().clone());
 
             let smtc = SmtcController::initialize(app.handle());
             app.manage(smtc);
@@ -203,6 +206,19 @@ pub fn run() {
             player_set_stats_enabled,
             player_take_screenshot,
             player_destroy,
+            downloads_list,
+            downloads_start,
+            downloads_pause,
+            downloads_resume,
+            downloads_remove,
+            downloads_play,
+            downloads_open_folder,
+            watch_party_status,
+            watch_party_host,
+            watch_party_join,
+            watch_party_sync,
+            watch_party_chat,
+            watch_party_leave,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");
