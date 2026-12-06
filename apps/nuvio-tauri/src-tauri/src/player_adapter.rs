@@ -20,6 +20,7 @@ use tauri_plugin_libmpv::{MpvConfig, MpvExt};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
+use crate::discord_rpc::DiscordRpcController;
 use crate::smtc::SmtcController;
 
 const MAIN_WINDOW_LABEL: &str = "main";
@@ -1133,6 +1134,9 @@ pub async fn destroy_player_if_initialized<R: Runtime>(
     state.set_initialized(false);
     if let Some(smtc) = app.try_state::<SmtcController>() {
         smtc.clear();
+    }
+    if let Some(discord) = app.try_state::<DiscordRpcController>() {
+        discord.clear();
     }
     Ok(())
 }

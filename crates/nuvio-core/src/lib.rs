@@ -5,6 +5,7 @@
 pub mod addon;
 pub mod aggregator;
 pub mod aniskip;
+pub mod discord;
 pub mod error;
 pub(crate) mod http;
 pub mod introdb;
@@ -22,6 +23,11 @@ pub use aggregator::{
     SearchAddonGroup,
 };
 pub use aniskip::{merge_skip_segments, AniSkipClient};
+pub use discord::{
+    build_handshake_payload, build_set_activity_payload, encode_ipc_frame, DiscordActivityInput,
+    DEFAULT_DISCORD_CLIENT_ID, DISCORD_OPCODE_CLOSE, DISCORD_OPCODE_FRAME,
+    DISCORD_OPCODE_HANDSHAKE,
+};
 pub use error::{CoreError, CoreResult};
 pub use introdb::{parse_introdb_segments_json, IntroDbClient, SkipSegment, SkipSegmentKind};
 pub use stream_scorer::{score_stream, select_best_stream_index, AutoSelectRules, StreamScore};

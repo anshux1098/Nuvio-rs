@@ -1,6 +1,12 @@
 import { useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import type { LibraryItem, LibraryItemInput, LibraryToggleResult } from "../types/stremio";
+import type {
+  LibraryItem,
+  LibraryItemInput,
+  LibraryToggleResult,
+  LocalMediaPlayResult,
+  PlayerLaunchTarget,
+} from "../types/stremio";
 import { useParallaxTilt } from "../hooks/useParallaxTilt";
 import { useSpatialNav } from "../hooks/useSpatialNav";
 import { optimizeImageUrl } from "../utils/imageUrl";
@@ -74,6 +80,7 @@ interface LibraryViewProps {
   watchedKeys?: string[];
   onOpenDetail: (mediaType: string, id: string) => void;
   onLibraryChanged: () => void;
+  onPlayTarget?: (target: PlayerLaunchTarget) => void;
 }
 
 export function LibraryView({
@@ -81,9 +88,15 @@ export function LibraryView({
   watchedKeys = [],
   onOpenDetail,
   onLibraryChanged,
+  onPlayTarget,
 }: LibraryViewProps) {
   const [filterType, setFilterType] = useState<LibraryFilterType>("all");
   const [sortBy, setSortBy] = useState<LibrarySortMode>("recent");
+  const [showOpenMedia, setShowOpenMedia] = useState(false);
+  const [openInput, setOpenInput] = useState("");
+  const [openAuthUser, setOpenAuthUser] = useState("");
+  const [openAuthPass, setOpenAuthPass] = useState("");
+  const [openingMedia, setOpeningMedia] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const libraryContainerRef = useRef<HTMLDivElement | null>(null);
 
@@ -131,6 +144,67 @@ export function LibraryView({
       onLibraryChanged();
     } catch (err) {
       setError(typeof err === "string" ? err : "Failed to update library");
+    }
+  };
+
+  const handleOpenExternalSource = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!onPlayTarget) return;
+    const raw = openInput.trim().replace(/^"(.*)"$/, "$1");
+    if (!raw) return;
+    setError(null);
+    setOpeningMedia(true);
+    try {
+      if (/^https?:\/\//i.test(raw)) {
+        let headers: Record<string, string> | null = null;
+        if (openAuthUser.trim() || openAuthPass.trim()) {
+          const token = btoa(`${openAuthUser}:${openAuthPass}`);
+          headers = { Authorization: `Basic ${token}` };
+        }
+        const fileName = raw.split("/").pop()?.split("?")[0] || "Network Stream";
+        onPlayTarget({
+          url: raw,
+          headers,
+          title: decodeURIComponent(fileName),
+          subtitle: "Network / WebDAV Stream",
+          contentId: "",
+          contentType: "movie",
+          videoId: "",
+          poster: null,
+          backdrop: null,
+          seasonNumber: null,
+          episodeNumber: null,
+          episodeTitle: null,
+          resumePositionMs: 0,
+        });
+      } else {
+        const res = await invoke<LocalMediaPlayResult>("local_media_register_file", {
+          path: raw,
+        });
+        onPlayTarget({
+          url: res.stream_url,
+          title: res.parsed_title || res.file_name,
+          subtitle:
+            res.season_number != null && res.episode_number != null
+              ? `S${res.season_number}E${res.episode_number} · Local File`
+              : res.file_name,
+          contentId: "",
+          contentType: res.season_number != null ? "series" : "movie",
+          videoId: "",
+          localSessionId: res.session_id,
+          poster: null,
+          backdrop: null,
+          seasonNumber: res.season_number,
+          episodeNumber: res.episode_number,
+          episodeTitle: null,
+          resumePositionMs: 0,
+        });
+      }
+      setShowOpenMedia(false);
+    } catch (err) {
+      setError(typeof err === "string" ? err : "Failed to open local file or network URL");
+    } finally {
+      setOpeningMedia(false);
     }
   };
 
@@ -183,8 +257,74 @@ export function LibraryView({
               </button>
             ))}
           </div>
+
+          {onPlayTarget && (
+            <button
+              type="button"
+              onClick={() => setShowOpenMedia((prev) => !prev)}
+              className={`rounded-full px-3.5 py-1.5 text-xs font-medium transition ${
+                showOpenMedia
+                  ? "bg-white text-[#08090C]"
+                  : "apple-glass text-white/85 hover:bg-white/[0.16]"
+              }`}
+            >
+              Open File / WebDAV
+            </button>
+          )}
         </div>
       </div>
+
+      {showOpenMedia && onPlayTarget && (
+        <form
+          onSubmit={(e) => void handleOpenExternalSource(e)}
+          className="apple-glass space-y-3 rounded-2xl p-5"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <p className="text-xs font-semibold text-white">
+                Play Local File or WebDAV / HTTP Stream
+              </p>
+              <p className="text-[11px] text-white/55">
+                Paste a local file path, paste an HTTP/WebDAV video link, or drag &amp; drop a video anywhere onto Nuvio.
+              </p>
+            </div>
+          </div>
+          <div className="flex flex-wrap gap-2.5">
+            <input
+              type="text"
+              value={openInput}
+              onChange={(e) => setOpenInput(e.target.value)}
+              placeholder="C:\Videos\Movie.mkv  or  https://webdav.example.com/movie.mkv"
+              className="min-w-[280px] flex-1 rounded-xl border border-white/[0.12] bg-[#08090C] px-3.5 py-2 font-mono text-xs text-white placeholder-white/35 outline-none focus:border-[#0A84FF]"
+            />
+            <button
+              type="submit"
+              disabled={openingMedia || !openInput.trim()}
+              className="apple-pill-cta rounded-full px-5 py-2 text-xs font-semibold disabled:opacity-50"
+            >
+              {openingMedia ? "Opening..." : "Play"}
+            </button>
+          </div>
+          {/^https?:\/\//i.test(openInput.trim()) && (
+            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+              <input
+                type="text"
+                value={openAuthUser}
+                onChange={(e) => setOpenAuthUser(e.target.value)}
+                placeholder="WebDAV Username (optional)"
+                className="rounded-xl border border-white/[0.1] bg-[#08090C] px-3 py-1.5 text-xs text-white placeholder-white/35 outline-none focus:border-[#0A84FF]"
+              />
+              <input
+                type="password"
+                value={openAuthPass}
+                onChange={(e) => setOpenAuthPass(e.target.value)}
+                placeholder="WebDAV Password (optional)"
+                className="rounded-xl border border-white/[0.1] bg-[#08090C] px-3 py-1.5 text-xs text-white placeholder-white/35 outline-none focus:border-[#0A84FF]"
+              />
+            </div>
+          )}
+        </form>
+      )}
 
       {error && (
         <p className="rounded-2xl border border-red-500/30 bg-red-950/25 px-5 py-3 text-xs text-red-200">

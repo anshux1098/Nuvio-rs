@@ -1,6 +1,7 @@
 //! Thin Tauri v2 IPC adapter forwarding frontend commands to `nuvio-*` workspace crates.
 
 mod app_state;
+mod discord_rpc;
 mod logging;
 mod player_adapter;
 mod smtc;
@@ -8,19 +9,21 @@ mod updater;
 
 use app_state::{
     addon_install, addon_remove, addon_reorder, addon_toggle, app_check_update,
-    app_install_update, backup_export,
-    backup_import, bootstrap_app, catalog_fetch, content_track_pref_get, content_track_pref_set,
-    deep_link_take_pending, diagnostics_open_logs_folder, diagnostics_summary, engine_cache_stats,
+    app_install_update, backup_export, backup_import, bootstrap_app, calendar_upcoming,
+    catalog_fetch, content_track_pref_get, content_track_pref_set, deep_link_take_pending,
+    diagnostics_open_logs_folder, diagnostics_summary, discord_update_presence, engine_cache_stats,
     engine_clear_cache, engine_session_stats, engine_start_p2p, engine_stop_session,
-    image_bridge_url, introdb_segments, library_list, library_toggle, local_search_query,
-    meta_fetch, normalize_deep_link_addon_url, open_external_url, open_in_external_player,
-    profile_create, profile_switch, search_addons,
-    settings_get, settings_save, stream_link_cache_get, stream_link_cache_invalidate,
-    stream_link_cache_set, streams_fetch, streams_fetch_progressive, subtitles_fetch,
-    track_pref_get, track_pref_save, trakt_device_poll, trakt_device_start, trakt_disconnect,
-    trakt_scrobble, trakt_status, trakt_sync_now, watch_progress_list, watch_progress_mark_watched,
-    watch_progress_remove, watch_progress_upsert, AppState,
+    image_bridge_url, introdb_segments, library_list, library_toggle, local_media_register_file,
+    local_media_unregister, local_search_query, meta_fetch, meta_related,
+    normalize_deep_link_addon_url, open_external_url, open_in_external_player, profile_create,
+    profile_switch, search_addons, settings_get, settings_save, stream_link_cache_get,
+    stream_link_cache_invalidate, stream_link_cache_set, streams_fetch,
+    streams_fetch_progressive, subtitles_fetch, track_pref_get, track_pref_save,
+    trakt_device_poll, trakt_device_start, trakt_disconnect, trakt_scrobble, trakt_status,
+    trakt_sync_now, watch_progress_list, watch_progress_mark_watched, watch_progress_remove,
+    watch_progress_upsert, AppState,
 };
+use discord_rpc::DiscordRpcController;
 use nuvio_core::addon::AddonClient;
 use player_adapter::{
     destroy_player_if_initialized, player_command, player_destroy, player_init,
@@ -105,6 +108,7 @@ pub fn run() {
 
             let smtc = SmtcController::initialize(app.handle());
             app.manage(smtc);
+            app.manage(DiscordRpcController::default());
 
             if let Ok(Some(urls)) = app.deep_link().get_current() {
                 dispatch_deep_link_urls(app.handle(), urls.into_iter().map(|u| u.to_string()));
@@ -125,6 +129,9 @@ pub fn run() {
                 let app_handle = window.app_handle().clone();
                 tauri::async_runtime::spawn(async move {
                     let _ = destroy_player_if_initialized(&app_handle).await;
+                    if let Some(discord) = app_handle.try_state::<DiscordRpcController>() {
+                        discord.clear();
+                    }
                     app_handle.state::<AppState>().shutdown().await;
                 });
             }
@@ -139,10 +146,15 @@ pub fn run() {
             addon_reorder,
             addon_remove,
             catalog_fetch,
+            calendar_upcoming,
             search_addons,
             local_search_query,
             image_bridge_url,
             meta_fetch,
+            meta_related,
+            local_media_register_file,
+            local_media_unregister,
+            discord_update_presence,
             streams_fetch,
             streams_fetch_progressive,
             stream_link_cache_get,
@@ -200,6 +212,9 @@ pub fn run() {
             tauri::async_runtime::block_on(async {
                 let _ = tokio::time::timeout(std::time::Duration::from_secs(3), async {
                     let _ = destroy_player_if_initialized(app_handle).await;
+                    if let Some(discord) = app_handle.try_state::<DiscordRpcController>() {
+                        discord.clear();
+                    }
                     app_handle.state::<AppState>().shutdown().await;
                 })
                 .await;

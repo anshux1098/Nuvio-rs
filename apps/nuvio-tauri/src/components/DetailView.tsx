@@ -8,6 +8,7 @@ import type {
   LibraryToggleResult,
   MarkWatchedInput,
   MetaDetail,
+  MetaPreview,
   MetaResponse,
   MetaTrailer,
   NextEpisodeTargetInfo,
@@ -23,6 +24,7 @@ import { useParallaxTilt } from "../hooks/useParallaxTilt";
 import { useSpatialNav } from "../hooks/useSpatialNav";
 import { buildOrderedEpisodesQueue, resolveEpisodeIdentity } from "../utils/episodes";
 import { optimizeImageUrl } from "../utils/imageUrl";
+import { PosterCard } from "./PosterCard";
 
 interface EpisodeCardProps {
   ep: VideoItem;
@@ -146,6 +148,7 @@ interface DetailViewProps {
   p2pEnabled?: boolean;
   blurUnwatchedEpisodes?: boolean;
   onBack: () => void;
+  onOpenDetail?: (mediaType: string, id: string) => void;
   onLibraryChanged: () => void;
   onProgressChanged: () => void;
   onPlayTarget: (target: PlayerLaunchTarget) => void;
@@ -314,6 +317,7 @@ export function DetailView({
   p2pEnabled = true,
   blurUnwatchedEpisodes = false,
   onBack,
+  onOpenDetail,
   onLibraryChanged,
   onProgressChanged,
   onPlayTarget,
@@ -335,6 +339,7 @@ export function DetailView({
   const [activeChips, setActiveChips] = useState<StreamChipFilter[]>([]);
   const [logoFailed, setLogoFailed] = useState(false);
   const [activeTrailer, setActiveTrailer] = useState<MetaTrailer | null>(null);
+  const [relatedItems, setRelatedItems] = useState<MetaPreview[]>([]);
   const [actionError, setActionError] = useState<string | null>(null);
   const streamsSectionRef = useRef<HTMLElement | null>(null);
   const detailContainerRef = useRef<HTMLDivElement | null>(null);
@@ -370,6 +375,7 @@ export function DetailView({
     setMeta(null);
     setLogoFailed(false);
     setActiveTrailer(null);
+    setRelatedItems([]);
     setSelectedEpisode(null);
     setStreamGroups([]);
     setStreamNotice(null);
@@ -378,6 +384,16 @@ export function DetailView({
       .then((res) => {
         if (cancelled) return;
         setMeta(res.meta);
+        void invoke<MetaPreview[]>("meta_related", {
+          mediaType: res.meta.type,
+          id: res.meta.id,
+          title: res.meta.name,
+          genres: res.meta.genres,
+        })
+          .then((related) => {
+            if (!cancelled) setRelatedItems(related);
+          })
+          .catch(() => {});
         if (res.meta.videos.length > 0) {
           const grouped = new Map<number, VideoItem[]>();
           for (const v of res.meta.videos) {
@@ -1356,6 +1372,26 @@ export function DetailView({
           </div>
         )}
       </section>
+
+      {/* More Like This / Franchise Recommendations */}
+      {relatedItems.length > 0 && onOpenDetail && (
+        <section className="space-y-4">
+          <div className="px-10">
+            <h2 className="text-[20px] font-semibold tracking-[-0.015em] text-[#F5F5F7]">
+              More Like This
+            </h2>
+          </div>
+          <div className="no-scrollbar flex gap-5 overflow-x-auto px-10 pt-2 pb-6">
+            {relatedItems.map((rel) => (
+              <PosterCard
+                key={`${rel.type}:${rel.id}`}
+                item={rel}
+                onSelect={onOpenDetail}
+              />
+            ))}
+          </div>
+        </section>
+      )}
 
       {/* In-App Stremio Meta Trailer Modal */}
       {activeTrailer && (

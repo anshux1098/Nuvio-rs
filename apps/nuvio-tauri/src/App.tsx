@@ -1,8 +1,10 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { AddonsView } from "./components/AddonsView";
 import { AmbientScreensaver } from "./components/AmbientScreensaver";
+import { CalendarView } from "./components/CalendarView";
 import {
   CommandPalette,
   type CommandPaletteActionId,
@@ -21,6 +23,7 @@ import type {
   AddonStreamGroup,
   BootstrapPayload,
   CachedStreamLink,
+  LocalMediaPlayResult,
   MetaPreview,
   P2pStartResponse,
   PlayerLaunchTarget,
@@ -60,6 +63,8 @@ const DEFAULT_PLAYER_SETTINGS: PlayerSettings = {
   discover_last_type: null,
   discover_last_catalog_key: null,
   discover_last_genre: null,
+  discord_rpc_enabled: false,
+  discord_client_id: null,
 };
 
 const AMBIENT_IDLE_TIMEOUT_MS = 4 * 60 * 1000;
@@ -70,7 +75,15 @@ interface DetailRoute {
 }
 
 const SAMPLE_HLS_URL = "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8";
-const TAB_ORDER: NavTab[] = ["home", "discover", "search", "library", "addons", "settings"];
+const TAB_ORDER: NavTab[] = [
+  "home",
+  "discover",
+  "calendar",
+  "search",
+  "library",
+  "addons",
+  "settings",
+];
 
 export function App() {
   const [bootstrap, setBootstrap] = useState<BootstrapPayload | null>(null);
@@ -88,6 +101,7 @@ export function App() {
     useState<SettingsSection>("playback");
   const [featuredItems, setFeaturedItems] = useState<MetaPreview[]>([]);
   const [screensaverActive, setScreensaverActive] = useState(false);
+  const [dragOverlayActive, setDragOverlayActive] = useState(false);
   const [globalToast, setGlobalToast] = useState<string | null>(null);
 
   const scrollContainerRef = useRef<HTMLElement | null>(null);
@@ -226,7 +240,7 @@ export function App() {
       ) {
         event.preventDefault();
         setDetailRoute(null);
-      } else if (event.key >= "1" && event.key <= "6") {
+      } else if (event.key >= "1" && event.key <= "7") {
         const nextTab = TAB_ORDER[Number(event.key) - 1];
         if (nextTab) {
           event.preventDefault();
@@ -313,6 +327,10 @@ export function App() {
           setDetailRoute(null);
           setActiveTab("discover");
           break;
+        case "nav_calendar":
+          setDetailRoute(null);
+          setActiveTab("calendar");
+          break;
         case "nav_library":
           setDetailRoute(null);
           setActiveTab("library");
@@ -346,6 +364,65 @@ export function App() {
     },
     [showGlobalToast]
   );
+
+  useEffect(() => {
+    let active = true;
+    let unlisten: (() => void) | undefined;
+
+    getCurrentWindow()
+      .onDragDropEvent(async (event) => {
+        if (!active) return;
+        const kind = event.payload.type;
+        if (kind === "enter" || kind === "over") {
+          setDragOverlayActive(true);
+        } else if (kind === "leave") {
+          setDragOverlayActive(false);
+        } else if (kind === "drop") {
+          setDragOverlayActive(false);
+          const firstPath = event.payload.paths?.[0];
+          if (!firstPath) return;
+          try {
+            const res = await invoke<LocalMediaPlayResult>("local_media_register_file", {
+              path: firstPath,
+            });
+            if (!active) return;
+            const subtitle =
+              res.season_number != null && res.episode_number != null
+                ? `S${res.season_number}E${res.episode_number} · Local File`
+                : res.file_name;
+            setPlayerTarget({
+              url: res.stream_url,
+              title: res.parsed_title || res.file_name,
+              subtitle,
+              contentId: "",
+              contentType: res.season_number != null ? "series" : "movie",
+              videoId: "",
+              localSessionId: res.session_id,
+              poster: null,
+              backdrop: null,
+              seasonNumber: res.season_number,
+              episodeNumber: res.episode_number,
+              episodeTitle: null,
+              resumePositionMs: 0,
+            });
+          } catch (err) {
+            showGlobalToast(
+              typeof err === "string" ? err : "Could not open dropped file"
+            );
+          }
+        }
+      })
+      .then((fn) => {
+        if (!active) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, [showGlobalToast]);
 
   const handleProfileSwitch = async (profileIndex: number) => {
     try {
@@ -665,6 +742,7 @@ export function App() {
             p2pEnabled={bootstrap.settings.p2p_enabled}
             blurUnwatchedEpisodes={bootstrap.settings.blur_unwatched_episodes}
             onBack={() => setDetailRoute(null)}
+            onOpenDetail={(mediaType, id) => setDetailRoute({ mediaType, id })}
             onLibraryChanged={() => void refreshBootstrap()}
             onProgressChanged={() => void refreshBootstrap()}
             onPlayTarget={(target) => setPlayerTarget(target)}
@@ -700,6 +778,10 @@ export function App() {
               setActiveTab("addons");
             }}
           />
+        ) : activeTab === "calendar" ? (
+          <CalendarView
+            onOpenDetail={(mediaType, id) => setDetailRoute({ mediaType, id })}
+          />
         ) : activeTab === "search" ? (
           <SearchView
             onOpenDetail={(mediaType, id) => setDetailRoute({ mediaType, id })}
@@ -710,6 +792,7 @@ export function App() {
             watchedKeys={bootstrap.watched_keys ?? []}
             onOpenDetail={(mediaType, id) => setDetailRoute({ mediaType, id })}
             onLibraryChanged={() => void refreshBootstrap()}
+            onPlayTarget={(target) => setPlayerTarget(target)}
           />
         ) : activeTab === "addons" ? (
           <AddonsView
@@ -748,6 +831,17 @@ export function App() {
           </Suspense>
         )}
       </main>
+
+      {dragOverlayActive && (
+        <div className="pointer-events-none fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-md">
+          <div className="apple-glass rounded-3xl border border-[#0A84FF]/60 px-10 py-8 text-center shadow-2xl">
+            <p className="text-lg font-semibold text-white">Drop Media File to Play</p>
+            <p className="mt-1 text-xs text-white/65">
+              Supports .mkv, .mp4, .webm, .mov, .m4v, .ts, .avi via embedded libmpv
+            </p>
+          </div>
+        </div>
+      )}
 
       {globalToast && (
         <div className="apple-glass pointer-events-none fixed bottom-6 left-1/2 z-50 -translate-x-1/2 rounded-full px-4 py-1.5 text-xs font-medium text-white shadow-xl">

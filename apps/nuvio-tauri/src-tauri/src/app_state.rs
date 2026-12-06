@@ -9,14 +9,15 @@ use async_trait::async_trait;
 use nuvio_core::addon::normalize_manifest_url;
 use nuvio_core::{
     merge_skip_segments, AddonAggregator, AddonClient, AddonStreamGroup, AddonSubtitleGroup,
-    AddonTarget, AniSkipClient, CatalogResponse, HomeCatalogSummary, IntroDbClient, Manifest,
-    MetaResponse, SearchAddonGroup, SkipSegment, TraktClient, TraktDeviceCode, TraktHistoryPush,
-    TraktScrobbleAction, TraktScrobbleService, TraktSessionTokens, TraktSyncEpisodeTarget,
-    TraktSyncReport, TraktSyncShowTarget, TraktTokenPollResult, TraktWatchlistPush,
+    AddonTarget, AniSkipClient, CatalogResponse, DiscordActivityInput, HomeCatalogSummary,
+    IntroDbClient, Manifest, MetaPreview, MetaResponse, SearchAddonGroup, SkipSegment,
+    TraktClient, TraktDeviceCode, TraktHistoryPush, TraktScrobbleAction, TraktScrobbleService,
+    TraktSessionTokens, TraktSyncEpisodeTarget, TraktSyncReport, TraktSyncShowTarget,
+    TraktTokenPollResult, TraktWatchlistPush, DEFAULT_DISCORD_CLIENT_ID,
 };
 use nuvio_engine::{
-    EngineError, EngineResult, ImageCacheResolver, LocalHttpBridge, P2pStartRequest, TorrentEngine,
-    TorrentStats,
+    EngineError, EngineResult, ImageCacheResolver, LocalFileRangeSource, LocalHttpBridge,
+    P2pStartRequest, TorrentEngine, TorrentStats,
 };
 use nuvio_storage::{
     export_backup, import_backup, AddonRepository, CachedStreamLink, ContentTrackPref,
@@ -34,6 +35,7 @@ use tokio::task::JoinSet;
 use tracing_appender::non_blocking::WorkerGuard;
 use url::Url;
 
+use crate::discord_rpc::DiscordRpcController;
 use crate::logging::{open_directory, DiagnosticsSummary};
 use crate::updater::{check_github_release_update, UpdateCheckResult};
 
@@ -2313,6 +2315,438 @@ pub async fn open_in_external_player(
     })
     .await
     .map_err(|e| format!("Failed to spawn external player task: {e}"))?
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocalMediaPlayResult {
+    pub session_id: String,
+    pub stream_url: String,
+    pub file_name: String,
+    pub parsed_title: String,
+    pub season_number: Option<i32>,
+    pub episode_number: Option<i32>,
+}
+
+fn parse_local_media_filename(file_name: &str) -> (String, Option<i32>, Option<i32>) {
+    let stem = Path::new(file_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(file_name);
+    let cleaned = stem.replace(['.', '_'], " ");
+    let words: Vec<&str> = cleaned.split_whitespace().collect();
+
+    for (idx, w) in words.iter().enumerate() {
+        let lower = w.to_ascii_lowercase();
+        if let Some(rest) = lower.strip_prefix('s') {
+            if let Some((s_str, e_str)) = rest.split_once('e') {
+                if let (Ok(s), Ok(e)) = (s_str.parse::<i32>(), e_str.parse::<i32>()) {
+                    let title = if idx > 0 {
+                        words[..idx].join(" ")
+                    } else {
+                        cleaned.trim().to_string()
+                    };
+                    return (title, Some(s), Some(e));
+                }
+            }
+        }
+    }
+
+    // Trim trailing year/resolution noise cleanly
+    let cut_idx = words
+        .iter()
+        .position(|w| {
+            let lw = w.to_ascii_lowercase();
+            matches!(lw.as_str(), "2160p" | "1080p" | "720p" | "480p" | "4k" | "bluray" | "webrip" | "web")
+                || (w.len() == 4 && w.chars().all(|c| c.is_ascii_digit()) && w >= &"1920")
+        })
+        .unwrap_or(words.len());
+    let title = if cut_idx > 0 {
+        words[..cut_idx].join(" ")
+    } else {
+        cleaned.trim().to_string()
+    };
+    (title, None, None)
+}
+
+#[tauri::command]
+pub async fn local_media_register_file(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<LocalMediaPlayResult, String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("Empty local file path".to_string());
+    }
+    let path_buf = PathBuf::from(trimmed);
+    let file_name = path_buf
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::to_string)
+        .ok_or_else(|| "Invalid local file path".to_string())?;
+    let lower_name = file_name.to_ascii_lowercase();
+    let allowed = [".mkv", ".mp4", ".webm", ".avi", ".mov", ".m4v", ".ts", ".m2ts"]
+        .iter()
+        .any(|ext| lower_name.ends_with(ext));
+    if !allowed {
+        return Err(format!(
+            "Unsupported media extension for '{file_name}'. Drop a .mkv, .mp4, .webm, .mov, .m4v, .ts, or .avi file."
+        ));
+    }
+
+    let source = LocalFileRangeSource::from_path(&path_buf)
+        .await
+        .map_err(|e| e.to_string())?;
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let session_id = format!("local-{ts:016x}");
+    state
+        .bridge
+        .register_source(session_id.clone(), Arc::new(source))
+        .await;
+    let stream_url = state.bridge.stream_url(&session_id);
+    let (parsed_title, season_number, episode_number) = parse_local_media_filename(&file_name);
+
+    Ok(LocalMediaPlayResult {
+        session_id,
+        stream_url,
+        file_name,
+        parsed_title,
+        season_number,
+        episode_number,
+    })
+}
+
+#[tauri::command]
+pub async fn local_media_unregister(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<bool, String> {
+    Ok(state.bridge.unregister_source(session_id.trim()).await)
+}
+
+#[tauri::command]
+pub async fn meta_related(
+    state: State<'_, AppState>,
+    media_type: String,
+    id: String,
+    title: Option<String>,
+    genres: Option<Vec<String>>,
+) -> Result<Vec<MetaPreview>, String> {
+    let clean_type = media_type.trim().to_ascii_lowercase();
+    let clean_id = id.trim().to_string();
+    let profile_index = state.active_profile_index().await?;
+
+    // 1. Try Trakt public /related endpoint when an IMDb ID and Trakt client_id are available.
+    if clean_id.starts_with("tt") {
+        let acc = SettingsRepository::new(state.db.clone())
+            .get_trakt_account(profile_index)
+            .await
+            .ok();
+        let client_id = resolve_trakt_credentials(acc.as_ref(), None, None)
+            .ok()
+            .map(|(cid, _)| cid);
+        if let Some(cid) = client_id {
+            if let Ok(related) = state
+                .trakt_service
+                .client()
+                .get_related(&cid, &clean_type, &clean_id, 18)
+                .await
+            {
+                let mut mapped = Vec::new();
+                for item in related {
+                    let Some(imdb) = item
+                        .ids
+                        .imdb
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| s.starts_with("tt"))
+                    else {
+                        continue;
+                    };
+                    if imdb == clean_id {
+                        continue;
+                    }
+                    mapped.push(MetaPreview {
+                        id: imdb.to_string(),
+                        media_type: clean_type.clone(),
+                        name: if item.title.trim().is_empty() {
+                            imdb.to_string()
+                        } else {
+                            item.title
+                        },
+                        poster: Some(format!(
+                            "https://images.metahub.space/poster/medium/{imdb}/img"
+                        )),
+                        release_info: item.year.map(|y| y.to_string()),
+                        ..Default::default()
+                    });
+                }
+                if !mapped.is_empty() {
+                    return Ok(mapped);
+                }
+            }
+        }
+    }
+
+    // 2. Fallback: search enabled catalog addons using franchise root keywords + primary genre.
+    let targets = resolve_addon_targets(&state, profile_index).await?;
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    seen.insert(clean_id.clone());
+
+    if let Some(raw_title) = title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let franchise_query = raw_title
+            .split([':', '-'])
+            .next()
+            .unwrap_or(raw_title)
+            .trim();
+        if franchise_query.len() >= 2 {
+            for group in state.addon_aggregator.search(&targets, franchise_query).await {
+                for m in group.metas {
+                    if m.media_type.eq_ignore_ascii_case(&clean_type) && seen.insert(m.id.clone()) {
+                        out.push(m);
+                    }
+                    if out.len() >= 18 {
+                        return Ok(out);
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(primary_genre) = genres
+        .as_ref()
+        .and_then(|g| g.first())
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        for target in &targets {
+            let cached_manifest = {
+                state
+                    .manifest_cache
+                    .read()
+                    .await
+                    .get(&target.manifest_url)
+                    .cloned()
+            };
+            let manifest = match cached_manifest {
+                Some(m) => m,
+                None => match state.addon_client.fetch_manifest(&target.manifest_url, false).await {
+                    Ok(m) => m,
+                    Err(_) => continue,
+                },
+            };
+            if let Some(cat) = manifest.catalogs.iter().find(|c| {
+                c.media_type.eq_ignore_ascii_case(&clean_type)
+                    && c.extra
+                        .iter()
+                        .any(|e| e.name.eq_ignore_ascii_case("genre"))
+            }) {
+                if let Ok(res) = state
+                    .addon_client
+                    .fetch_catalog(
+                        &target.manifest_url,
+                        &cat.media_type,
+                        &cat.id,
+                        None,
+                        Some(primary_genre),
+                        None,
+                        false,
+                        false,
+                    )
+                    .await
+                {
+                    for m in res.metas {
+                        if seen.insert(m.id.clone()) {
+                            out.push(m);
+                        }
+                        if out.len() >= 18 {
+                            return Ok(out);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CalendarEpisodeItem {
+    pub content_id: String,
+    pub content_type: String,
+    pub series_title: String,
+    pub series_poster: Option<String>,
+    pub video_id: String,
+    pub episode_title: String,
+    pub season_number: i32,
+    pub episode_number: i32,
+    pub thumbnail: Option<String>,
+    pub released_iso: String,
+    pub released_epoch_ms: i64,
+}
+
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let m = month;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn parse_iso_date_epoch_ms(raw: &str) -> Option<i64> {
+    let date_part = raw.trim().get(..10)?;
+    let mut parts = date_part.split('-');
+    let year: i64 = parts.next()?.parse().ok()?;
+    let month: i64 = parts.next()?.parse().ok()?;
+    let day: i64 = parts.next()?.parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    Some(days * 86_400_000)
+}
+
+#[tauri::command]
+pub async fn calendar_upcoming(state: State<'_, AppState>) -> Result<Vec<CalendarEpisodeItem>, String> {
+    let profile_index = state.active_profile_index().await?;
+    let lib_items = LibraryRepository::new(state.db.clone())
+        .list_items(profile_index)
+        .await
+        .map_err(|e| e.to_string())?;
+    let cw_items = WatchProgressRepository::new(state.db.clone())
+        .list_continue_watching(profile_index)
+        .await
+        .map_err(|e| e.to_string())?;
+    let targets = resolve_addon_targets(&state, profile_index).await?;
+
+    let mut tracked_series: Vec<(String, String, String, Option<String>)> = Vec::new();
+    let mut seen_ids = std::collections::HashSet::new();
+
+    for item in lib_items {
+        let ct = item.content_type.trim().to_ascii_lowercase();
+        if matches!(ct.as_str(), "series" | "tv" | "anime") && seen_ids.insert(item.content_id.clone()) {
+            tracked_series.push((ct, item.content_id, item.name, item.poster));
+        }
+    }
+    for cw in cw_items {
+        let ct = cw.content_type.trim().to_ascii_lowercase();
+        if matches!(ct.as_str(), "series" | "tv" | "anime") && seen_ids.insert(cw.content_id.clone()) {
+            tracked_series.push((ct, cw.content_id, cw.title, cw.poster));
+        }
+    }
+    tracked_series.truncate(24);
+
+    if tracked_series.is_empty() || targets.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let min_ms = now_ms - 14 * 86_400_000;
+    let max_ms = now_ms + 45 * 86_400_000;
+
+    let mut join_set = JoinSet::new();
+    for (ct, cid, fallback_title, fallback_poster) in tracked_series {
+        let cache_key = format!("{}:{}", ct, cid);
+        let cached = {
+            let guard = state.meta_cache.read().await;
+            guard
+                .get(&cache_key)
+                .filter(|(t, _)| t.elapsed() < META_CATALOG_CACHE_TTL)
+                .map(|(_, m)| m.clone())
+        };
+        let aggregator = state.addon_aggregator.clone();
+        let tgs = targets.clone();
+        join_set.spawn(async move {
+            let meta = if let Some(m) = cached {
+                Some(m)
+            } else {
+                aggregator.fetch_meta(&tgs, &ct, &cid).await.ok()
+            };
+            (ct, cid, fallback_title, fallback_poster, meta)
+        });
+    }
+
+    let mut events = Vec::new();
+    while let Some(joined) = join_set.join_next().await {
+        let Ok((ct, cid, fallback_title, fallback_poster, Some(meta_res))) = joined else {
+            continue;
+        };
+        let series_title = if meta_res.meta.name.trim().is_empty() {
+            fallback_title
+        } else {
+            meta_res.meta.name
+        };
+        let series_poster = meta_res.meta.poster.or(fallback_poster);
+
+        for ep in meta_res.meta.videos {
+            let Some(ref rel) = ep.released else {
+                continue;
+            };
+            let Some(rel_ms) = parse_iso_date_epoch_ms(rel) else {
+                continue;
+            };
+            if rel_ms < min_ms || rel_ms > max_ms {
+                continue;
+            }
+            events.push(CalendarEpisodeItem {
+                content_id: cid.clone(),
+                content_type: ct.clone(),
+                series_title: series_title.clone(),
+                series_poster: series_poster.clone(),
+                video_id: ep.id,
+                episode_title: ep.title,
+                season_number: ep.season.unwrap_or(1),
+                episode_number: ep.episode.unwrap_or(1),
+                thumbnail: ep.thumbnail.or_else(|| meta_res.meta.background.clone()),
+                released_iso: rel.clone(),
+                released_epoch_ms: rel_ms,
+            });
+        }
+    }
+
+    events.sort_by_key(|e| (e.released_epoch_ms, e.season_number, e.episode_number));
+    Ok(events)
+}
+
+#[tauri::command]
+pub async fn discord_update_presence<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, AppState>,
+    activity: Option<DiscordActivityInput>,
+) -> Result<(), String> {
+    let Some(discord) = app.try_state::<DiscordRpcController>() else {
+        return Ok(());
+    };
+    let profile_index = state.active_profile_index().await?;
+    let settings = SettingsRepository::new(state.db.clone())
+        .get_typed_player_settings(profile_index)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    if !settings.discord_rpc_enabled {
+        discord.clear();
+        return Ok(());
+    }
+
+    let client_id = settings
+        .discord_client_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_DISCORD_CLIENT_ID)
+        .to_string();
+    discord.update_async(client_id, activity);
+    Ok(())
 }
 
 #[tauri::command]

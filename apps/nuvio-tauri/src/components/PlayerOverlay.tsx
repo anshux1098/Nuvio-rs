@@ -338,6 +338,7 @@ export function PlayerOverlay({
   const targetPoster = target.poster;
   const targetBackdrop = target.backdrop ?? null;
   const targetP2pSessionId = target.p2pSessionId ?? null;
+  const targetLocalSessionId = target.localSessionId ?? null;
   const targetResumeMs = target.resumePositionMs;
   const targetEpisodesQueue = target.episodesQueue;
   const targetPreferredHint = target.preferredStreamHint ?? null;
@@ -923,6 +924,12 @@ export function PlayerOverlay({
             if (targetP2pSessionId) {
               void invoke("engine_stop_session", { sessionId: targetP2pSessionId }).catch(() => {});
             }
+            if (targetLocalSessionId) {
+              void invoke("local_media_unregister", { sessionId: targetLocalSessionId }).catch(
+                () => {}
+              );
+            }
+            void invoke("discord_update_presence", { activity: null }).catch(() => {});
           }
         }, 50);
       }
@@ -938,6 +945,7 @@ export function PlayerOverlay({
     targetContentType,
     targetEpisodeTitle,
     targetHeaders,
+    targetLocalSessionId,
     targetP2pSessionId,
     targetPoster,
     targetTitle,
@@ -962,6 +970,39 @@ export function PlayerOverlay({
     targetEpisodeTitle,
     targetPoster,
     targetTitle,
+  ]);
+
+  // Update Discord Rich Presence when media loads or play/pause state changes
+  useEffect(() => {
+    if (!settings.discord_rpc_enabled || !hasDuration) return;
+    const nowSec = Math.floor(Date.now() / 1000);
+    const snap = snapshotRef.current;
+    const remainingSec = Math.max(0, Math.round(snap.duration_sec - snap.position_sec));
+    const stateLabel = target.subtitle
+      ? `${isPaused ? "Paused · " : ""}${target.subtitle}`
+      : isPaused
+        ? `Paused · ${formatTime(snap.position_sec)}`
+        : `Watching · ${formatTime(snap.duration_sec)}`;
+
+    void invoke("discord_update_presence", {
+      activity: {
+        details: targetTitle,
+        state: stateLabel,
+        large_image: targetPoster ?? targetBackdrop ?? null,
+        large_text: targetTitle,
+        start_epoch_sec: isPaused ? null : nowSec,
+        end_epoch_sec: isPaused ? null : nowSec + remainingSec,
+      },
+    }).catch(() => {});
+  }, [
+    hasDuration,
+    isPaused,
+    settings.discord_rpc_enabled,
+    target.subtitle,
+    targetBackdrop,
+    targetPoster,
+    targetTitle,
+    targetUrl,
   ]);
 
   // Fetch IntroDB + keyless AniSkip segments whenever videoId/episode changes
@@ -1193,6 +1234,14 @@ export function PlayerOverlay({
         // Ignore
       }
     }
+    if (targetLocalSessionId) {
+      try {
+        await invoke("local_media_unregister", { sessionId: targetLocalSessionId });
+      } catch {
+        // Ignore
+      }
+    }
+    void invoke("discord_update_presence", { activity: null }).catch(() => {});
     try {
       const win = getCurrentWindow();
       if (await win.isFullscreen()) {
@@ -1204,7 +1253,7 @@ export function PlayerOverlay({
     await persistProgress(finalSnapshot, false);
     void sendTraktScrobble("stop", finalSnapshot);
     onClose();
-  }, [onClose, persistProgress, sendTraktScrobble, targetP2pSessionId]);
+  }, [onClose, persistProgress, sendTraktScrobble, targetLocalSessionId, targetP2pSessionId]);
 
   const handleTogglePause = useCallback(async () => {
     const next = await sendCommand({ type: "toggle_pause" });

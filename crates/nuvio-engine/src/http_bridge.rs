@@ -44,6 +44,52 @@ pub trait RangeStreamSource: Send + Sync {
     }
 }
 
+/// Seekable local media file backed by `tokio::fs::File` for loopback range streaming.
+#[derive(Debug, Clone)]
+pub struct LocalFileRangeSource {
+    path: std::path::PathBuf,
+    total_len: u64,
+    content_type: &'static str,
+}
+
+impl LocalFileRangeSource {
+    pub async fn from_path(path: impl Into<std::path::PathBuf>) -> EngineResult<Self> {
+        let path = path.into();
+        let meta = tokio::fs::metadata(&path).await?;
+        if !meta.is_file() {
+            return Err(crate::error::EngineError::Resolution(
+                "Dropped path is not a regular file".to_string(),
+            ));
+        }
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("video.mp4");
+        let content_type = infer_video_content_type(file_name);
+        Ok(Self {
+            path,
+            total_len: meta.len(),
+            content_type,
+        })
+    }
+}
+
+#[async_trait]
+impl RangeStreamSource for LocalFileRangeSource {
+    fn content_type(&self) -> &'static str {
+        self.content_type
+    }
+
+    fn len(&self) -> u64 {
+        self.total_len
+    }
+
+    async fn open_reader(&self) -> EngineResult<Box<dyn AsyncReadSeek>> {
+        let file = tokio::fs::File::open(&self.path).await?;
+        Ok(Box::new(file))
+    }
+}
+
 /// Callback trait implemented by the storage/network layer to serve disk-cached artwork.
 #[async_trait]
 pub trait ImageCacheResolver: Send + Sync {
@@ -161,6 +207,11 @@ impl LocalHttpBridge {
     /// Registers a custom `RangeStreamSource` under `session_id`.
     pub async fn register_source(&self, session_id: String, source: Arc<dyn RangeStreamSource>) {
         self.custom_sources.write().await.insert(session_id, source);
+    }
+
+    /// Removes a previously registered custom `RangeStreamSource`.
+    pub async fn unregister_source(&self, session_id: &str) -> bool {
+        self.custom_sources.write().await.remove(session_id).is_some()
     }
 
     /// Builds a standalone Axum router with no attached torrent engine.

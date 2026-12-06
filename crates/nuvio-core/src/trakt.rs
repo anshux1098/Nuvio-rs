@@ -610,6 +610,47 @@ impl TraktClient {
             .await
     }
 
+    /// Fetches related movies or shows from Trakt (`/movies/{id}/related` or `/shows/{id}/related`).
+    pub async fn get_related(
+        &self,
+        client_id: &str,
+        media_type: &str,
+        imdb_id: &str,
+        limit: usize,
+    ) -> CoreResult<Vec<TraktMediaRef>> {
+        let clean_id = client_id.trim();
+        let clean_imdb = imdb_id.trim();
+        if clean_id.is_empty() || !clean_imdb.starts_with("tt") {
+            return Ok(Vec::new());
+        }
+        let segment = if media_type.trim().eq_ignore_ascii_case("movie") {
+            "movies"
+        } else {
+            "shows"
+        };
+        let clamped_limit = limit.clamp(1, 30);
+        let url = format!("{}/{segment}/{clean_imdb}/related?limit={clamped_limit}", self.base_url);
+        let resp = self
+            .http
+            .get(&url)
+            .timeout(TRAKT_HTTP_TIMEOUT)
+            .header(ACCEPT, "application/json")
+            .header("trakt-api-version", TRAKT_API_VERSION)
+            .header("trakt-api-key", clean_id)
+            .send()
+            .await?;
+
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(CoreError::HttpStatus {
+                status: status.as_u16(),
+                url,
+            });
+        }
+        let bytes = read_limited_bytes(resp, ADDON_MAX_RESPONSE_BYTES, &url).await?;
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
     pub async fn push_history(
         &self,
         client_id: &str,

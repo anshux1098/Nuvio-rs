@@ -1448,6 +1448,73 @@ export function SettingsView({
                   )}
                 </div>
               </div>
+
+              {/* Discord Rich Presence */}
+              <div className="space-y-4 px-6 py-5">
+                <div className="flex items-center justify-between gap-4">
+                  <div>
+                    <h3 className="text-sm font-semibold text-white">Discord Rich Presence</h3>
+                    <p className="text-xs text-white/50">
+                      Broadcast currently playing movie/episode and progress to your Discord status via local IPC.
+                    </p>
+                  </div>
+                  <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-white/80">
+                    <input
+                      type="checkbox"
+                      checked={draft.discord_rpc_enabled}
+                      onChange={async (e) => {
+                        const next = { ...draft, discord_rpc_enabled: e.target.checked };
+                        setDraft(next);
+                        setSaveMessage(null);
+                        try {
+                          const saved = await invoke<PlayerSettings>("settings_save", {
+                            settings: next,
+                          });
+                          onSettingsChanged(saved);
+                          if (!saved.discord_rpc_enabled) {
+                            await invoke("discord_update_presence", { activity: null }).catch(
+                              () => {}
+                            );
+                          }
+                        } catch {
+                          // Saved via main Save Settings button if auto-save fails
+                        }
+                      }}
+                      className="h-4 w-4 accent-[#0A84FF]"
+                    />
+                    <span>{draft.discord_rpc_enabled ? "Enabled" : "Off"}</span>
+                  </label>
+                </div>
+
+                <label className="block space-y-1.5 text-xs">
+                  <span className="block font-medium text-white/75">
+                    Custom Discord Application ID (Optional)
+                  </span>
+                  <div className="flex flex-wrap gap-2">
+                    <input
+                      type="text"
+                      value={draft.discord_client_id ?? ""}
+                      onChange={(e) => {
+                        setDraft((prev) => ({
+                          ...prev,
+                          discord_client_id: e.target.value.trim() || null,
+                        }));
+                        setSaveMessage(null);
+                      }}
+                      placeholder="Leave empty to use built-in Nuvio Desktop App ID"
+                      className="min-w-[260px] flex-1 rounded-xl border border-white/[0.1] bg-[#08090C] px-3 py-2 font-mono text-xs text-white placeholder-white/35 outline-none focus:border-[#0A84FF]"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => void handleSave()}
+                      disabled={saving}
+                      className="rounded-full bg-white/[0.1] px-4 py-2 text-xs font-medium text-white hover:bg-white/[0.18] disabled:opacity-50"
+                    >
+                      {saving ? "Saving..." : "Save ID"}
+                    </button>
+                  </div>
+                </label>
+              </div>
             </section>
           )}
 

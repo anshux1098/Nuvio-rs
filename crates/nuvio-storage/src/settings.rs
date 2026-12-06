@@ -268,6 +268,8 @@ pub struct PlayerSettings {
     pub discover_last_type: Option<String>,
     pub discover_last_catalog_key: Option<String>,
     pub discover_last_genre: Option<String>,
+    pub discord_rpc_enabled: bool,
+    pub discord_client_id: Option<String>,
 }
 
 impl Default for PlayerSettings {
@@ -300,6 +302,8 @@ impl Default for PlayerSettings {
             discover_last_type: None,
             discover_last_catalog_key: None,
             discover_last_genre: None,
+            discord_rpc_enabled: false,
+            discord_client_id: None,
         }
     }
 }

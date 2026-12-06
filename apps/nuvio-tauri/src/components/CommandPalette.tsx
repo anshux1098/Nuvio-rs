@@ -6,6 +6,7 @@ import { optimizeImageUrl } from "../utils/imageUrl";
 export type CommandPaletteActionId =
   | "nav_home"
   | "nav_discover"
+  | "nav_calendar"
   | "nav_library"
   | "nav_addons"
   | "nav_settings"
@@ -33,6 +34,13 @@ const QUICK_ACTIONS: QuickAction[] = [
     label: "Discover",
     subtitle: "Browse catalogs by type, genre, and year",
     keywords: "discover genres catalog browse filter movies series",
+    badge: "View",
+  },
+  {
+    id: "nav_calendar",
+    label: "Upcoming Calendar",
+    subtitle: "Episode airing schedule from your saved & watched series",
+    keywords: "calendar upcoming schedule airing episodes shows",
     badge: "View",
   },
   {

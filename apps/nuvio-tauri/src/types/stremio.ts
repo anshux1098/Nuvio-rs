@@ -381,6 +381,31 @@ export interface PlayerSettings {
   discover_last_type: string | null;
   discover_last_catalog_key: string | null;
   discover_last_genre: string | null;
+  discord_rpc_enabled: boolean;
+  discord_client_id: string | null;
+}
+
+export interface LocalMediaPlayResult {
+  session_id: string;
+  stream_url: string;
+  file_name: string;
+  parsed_title: string;
+  season_number: number | null;
+  episode_number: number | null;
+}
+
+export interface CalendarEpisodeItem {
+  content_id: string;
+  content_type: string;
+  series_title: string;
+  series_poster: string | null;
+  video_id: string;
+  episode_title: string;
+  season_number: number;
+  episode_number: number;
+  thumbnail: string | null;
+  released_iso: string;
+  released_epoch_ms: number;
 }
 
 export interface ContentTrackPref {
@@ -523,6 +548,7 @@ export interface PlayerLaunchTarget {
   videoId: string;
   imdbId?: string | null;
   p2pSessionId?: string | null;
+  localSessionId?: string | null;
   poster: string | null;
   backdrop?: string | null;
   seasonNumber: number | null;
