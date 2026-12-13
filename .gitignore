@@ -10,3 +10,10 @@ Thumbs.db
 apps/nuvio-tauri/src-tauri/resources/mpv/*.dll
 *.tsbuildinfo
 dist-releases/
+apps/nuvio-android-tv/.gradle/
+apps/nuvio-android-tv/build/
+apps/nuvio-android-tv/app/build/
+apps/nuvio-android-tv/app/src/main/jniLibs/**/*.so
+apps/nuvio-android-tv/local.properties
+*.jks
+*.keystore

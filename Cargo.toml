@@ -5,8 +5,12 @@ members = [
     "crates/nuvio-storage",
     "crates/nuvio-engine",
     "crates/nuvio-player",
+    "crates/nuvio-mobile-ffi",
     "apps/nuvio-tauri/src-tauri",
 ]
+
+[patch.crates-io]
+librqbit-sha1-wrapper = { path = "crates/vendor/librqbit-sha1-wrapper" }
 
 [workspace.package]
 version = "3.0.0"

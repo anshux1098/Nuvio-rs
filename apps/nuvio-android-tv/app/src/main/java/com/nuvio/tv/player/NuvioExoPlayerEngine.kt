@@ -1,0 +1,787 @@
+package com.nuvio.tv.player
+
+import android.app.Activity
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
+import android.net.Uri
+import android.os.Build
+import android.view.SurfaceView
+import androidx.media3.common.text.CueGroup
+import androidx.media3.ui.SubtitleView
+import androidx.annotation.OptIn
+import androidx.core.content.ContextCompat
+import androidx.media3.common.*
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.exoplayer.DefaultRenderersFactory
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.audio.DefaultAudioSink
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
+import androidx.media3.session.MediaSession
+import com.nuvio.tv.model.*
+import com.nuvio.tv.state.NuvioAppState
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.MutableStateFlow
+import java.util.concurrent.TimeUnit
+
+@OptIn(UnstableApi::class)
+class NuvioExoPlayerEngine(
+    private val context: Context,
+    private val activity: Activity?,
+    private val app: NuvioAppState,
+    initialTarget: PlayerLaunchTarget,
+) {
+    val snapshot = MutableStateFlow(PlayerUiSnapshot())
+    var currentTarget: PlayerLaunchTarget = initialTarget
+        private set
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val delayAudioProcessor = DelayAudioProcessor()
+    private val nightModeController = NightModeAudioController()
+    private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+
+    private var player: ExoPlayer? = null
+    private var mediaSession: MediaSession? = null
+    private var boundSurface: SurfaceView? = null
+    private var boundSubtitleView: SubtitleView? = null
+    private var fallbackCursor: Int = 0
+    private var appliedInitialResume = false
+    private var lastAppliedSkipStart: Double? = null
+    private var lastSavedProgressMs: Long = -1L
+    private var traktStarted = false
+    private var secondaryCues: List<DualSubCue> = emptyList()
+    private var tickerJob: Job? = null
+    private var progressJob: Job? = null
+    private var statsJob: Job? = null
+
+    private var audioFocusRequest: AudioFocusRequest? = null
+    private val noisyReceiver = object : BroadcastReceiver() {
+        override fun onReceive(ctx: Context?, intent: Intent?) {
+            if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY) {
+                setPaused(true)
+            }
+        }
+    }
+
+    init {
+        ContextCompat.registerReceiver(
+            context,
+            noisyReceiver,
+            IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY),
+            ContextCompat.RECEIVER_NOT_EXPORTED,
+        )
+        buildPlayer(initialTarget)
+        loadSidecarMetadata(initialTarget)
+        startLoops()
+    }
+
+    fun attachSurfaceView(surfaceView: SurfaceView) {
+        if (boundSurface === surfaceView) return
+        boundSurface = surfaceView
+        player?.setVideoSurfaceView(surfaceView)
+    }
+
+    fun attachSubtitleView(subtitleView: SubtitleView) {
+        boundSubtitleView = subtitleView
+    }
+
+    private fun buildPlayer(target: PlayerLaunchTarget) {
+        releasePlayerOnly()
+
+        val s = app.settings.value
+        val tv = app.tvPrefs.value
+        val bufferSpec = BufferProfileManager.resolveSpec(context, tv.bufferProfileId, target.isOfflineOrLoopback)
+        val loadControl = BufferProfileManager.buildLoadControl(bufferSpec)
+        val httpFactory = RedirectPreservingHttpDataSource.createFactory(target.url, target.headers)
+        val dataSourceFactory = DefaultDataSource.Factory(context, httpFactory)
+
+        val renderersFactory = object : DefaultRenderersFactory(context) {
+            override fun buildAudioSink(
+                ctx: Context,
+                enableFloatOutput: Boolean,
+                enableAudioTrackPlaybackParams: Boolean,
+            ): AudioSink {
+                return DefaultAudioSink.Builder(ctx)
+                    .setAudioProcessors(arrayOf(delayAudioProcessor))
+                    .setEnableFloatOutput(enableFloatOutput)
+                    .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
+                    .build()
+            }
+        }
+            .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
+            .setMediaCodecSelector(DolbyVisionSafeCodecSelector(s.mapDv7ToHevc))
+
+        val trackSelector = DefaultTrackSelector(context).apply {
+            setParameters(
+                buildUponParameters()
+                    .setTunnelingEnabled(tv.tunnelingEnabled)
+                    .apply {
+                        s.preferredAudioLang?.takeIf { it.isNotBlank() }?.let { setPreferredAudioLanguage(it) }
+                        s.preferredSubtitleLang?.takeIf { it.isNotBlank() }?.let { setPreferredTextLanguage(it) }
+                    }
+            )
+        }
+
+        val exo = ExoPlayer.Builder(context, renderersFactory)
+            .setTrackSelector(trackSelector)
+            .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
+            .setLoadControl(loadControl)
+            .setSeekBackIncrementMs(10_000L)
+            .setSeekForwardIncrementMs(10_000L)
+            .build()
+
+        val afrStrategy = if (tv.autoFrameRateModeId == AutoFrameRateMode.OFF.id) {
+            C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_OFF
+        } else {
+            C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_ONLY_IF_SEAMLESS
+        }
+        exo.setVideoChangeFrameRateStrategy(afrStrategy)
+
+        exo.addListener(playerListener)
+        boundSurface?.let { exo.setVideoSurfaceView(it) }
+        mediaSession = MediaSession.Builder(context, exo).build()
+        player = exo
+
+        val mediaItem = buildMediaItem(target, snapshot.value.activeAddonSubUrl)
+        appliedInitialResume = false
+        requestAudioFocus()
+        exo.setMediaItem(mediaItem)
+        exo.prepare()
+        exo.playWhenReady = true
+
+        snapshot.value = snapshot.value.copy(
+            aspectMode = s.defaultAspectMode,
+            isBuffering = true,
+            error = null,
+            stats = snapshot.value.stats.copy(bufferProfile = tv.bufferProfileId),
+        )
+    }
+
+    private fun buildMediaItem(target: PlayerLaunchTarget, addonSubUrl: String?): MediaItem {
+        val builder = MediaItem.Builder()
+            .setUri(target.url)
+            .setMediaMetadata(
+                MediaMetadata.Builder()
+                    .setTitle(target.title)
+                    .setSubtitle(target.subtitle)
+                    .build()
+            )
+        if (!addonSubUrl.isNullOrBlank()) {
+            val mime = if (addonSubUrl.contains(".vtt", ignoreCase = true)) MimeTypes.TEXT_VTT else MimeTypes.APPLICATION_SUBRIP
+            val subCfg = MediaItem.SubtitleConfiguration.Builder(Uri.parse(addonSubUrl))
+                .setMimeType(mime)
+                .setSelectionFlags(C.SELECTION_FLAG_DEFAULT)
+                .setLabel("Addon Sub")
+                .build()
+            builder.setSubtitleConfigurations(listOf(subCfg))
+        }
+        return builder.build()
+    }
+
+    private val playerListener = object : Player.Listener {
+        override fun onPlaybackStateChanged(playbackState: Int) {
+            val exo = player ?: return
+            when (playbackState) {
+                Player.STATE_BUFFERING -> {
+                    snapshot.value = snapshot.value.copy(isBuffering = true)
+                }
+                Player.STATE_READY -> {
+                    if (!appliedInitialResume && currentTarget.resumePositionMs > 2_000L) {
+                        appliedInitialResume = true
+                        exo.seekTo(currentTarget.resumePositionMs)
+                    } else {
+                        appliedInitialResume = true
+                    }
+                    val vFmt = exo.videoFormat
+                    if (vFmt != null && vFmt.frameRate > 1f) {
+                        DisplayFrameRateHelper.applyRefreshRateForVideo(
+                            activity,
+                            vFmt.frameRate,
+                            app.tvPrefs.value.autoFrameRateModeId,
+                        )
+                    }
+                    extractTracksAndStats()
+                    snapshot.value = snapshot.value.copy(isBuffering = false, error = null)
+                    if (!traktStarted) {
+                        traktStarted = true
+                        sendTraktScrobble("start")
+                    }
+                }
+                Player.STATE_ENDED -> {
+                    snapshot.value = snapshot.value.copy(isPlaying = false, isBuffering = false)
+                    persistWatchProgress(isEnded = true)
+                    sendTraktScrobble("stop")
+                }
+            }
+        }
+
+        override fun onIsPlayingChanged(isPlaying: Boolean) {
+            snapshot.value = snapshot.value.copy(isPlaying = isPlaying)
+            if (!isPlaying && appliedInitialResume) {
+                persistWatchProgress(isEnded = false)
+                sendTraktScrobble("pause")
+            } else if (isPlaying) {
+                sendTraktScrobble("start")
+            }
+        }
+
+        override fun onTracksChanged(tracks: Tracks) {
+            extractTracksAndStats()
+        }
+
+        override fun onCues(cueGroup: CueGroup) {
+            boundSubtitleView?.setCues(cueGroup.cues)
+        }
+
+        override fun onAudioSessionIdChanged(audioSessionId: Int) {
+            val cur = snapshot.value
+            nightModeController.update(audioSessionId, cur.nightMode, cur.dialogueBoost)
+        }
+
+        override fun onPlayerError(error: PlaybackException) {
+            val curTarget = currentTarget
+            curTarget.linkCacheKey?.let { key ->
+                scope.launch { app.rust.invalidateStreamLinkCache(key) }
+            }
+            if (fallbackCursor < curTarget.fallbackStreams.size) {
+                val nextStream = curTarget.fallbackStreams[fallbackCursor++]
+                val direct = nextStream.url?.trim()?.takeIf { it.isNotEmpty() }
+                if (direct != null) {
+                    app.showToast("Primary stream failed, switching to fallback...")
+                    val nextTarget = curTarget.copy(
+                        url = direct,
+                        headers = nextStream.effectiveHeaders(),
+                        linkCacheKey = null,
+                        resumePositionMs = (player?.currentPosition ?: curTarget.resumePositionMs),
+                    )
+                    currentTarget = nextTarget
+                    buildPlayer(nextTarget)
+                    return
+                }
+            }
+            snapshot.value = snapshot.value.copy(
+                isBuffering = false,
+                isPlaying = false,
+                error = "${error.errorCodeName}: ${error.localizedMessage ?: "Playback failed"}",
+            )
+        }
+    }
+
+    private fun extractTracksAndStats() {
+        val exo = player ?: return
+        val audioList = mutableListOf<TvTrackInfo>()
+        val subList = mutableListOf<TvTrackInfo>()
+
+        exo.currentTracks.groups.forEachIndexed { gIdx, group ->
+            if (group.type == C.TRACK_TYPE_AUDIO) {
+                for (tIdx in 0 until group.length) {
+                    val fmt = group.getTrackFormat(tIdx)
+                    val label = listOfNotNull(
+                        fmt.label,
+                        fmt.language?.uppercase(),
+                        fmt.channelCount.takeIf { it > 0 }?.let { "${it}ch" },
+                        fmt.sampleMimeType?.substringAfter('/'),
+                    ).joinToString(" • ").ifBlank { "Audio #${audioList.size + 1}" }
+                    audioList += TvTrackInfo(
+                        groupIndex = gIdx,
+                        trackIndex = tIdx,
+                        id = fmt.id ?: "a_$gIdx:$tIdx",
+                        label = label,
+                        language = fmt.language,
+                        selected = group.isTrackSelected(tIdx),
+                    )
+                }
+            } else if (group.type == C.TRACK_TYPE_TEXT) {
+                for (tIdx in 0 until group.length) {
+                    val fmt = group.getTrackFormat(tIdx)
+                    val forced = (fmt.selectionFlags and C.SELECTION_FLAG_FORCED) != 0
+                    val label = listOfNotNull(
+                        fmt.label,
+                        fmt.language?.uppercase(),
+                        if (forced) "Forced" else null,
+                    ).joinToString(" • ").ifBlank { "Subtitle #${subList.size + 1}" }
+                    subList += TvTrackInfo(
+                        groupIndex = gIdx,
+                        trackIndex = tIdx,
+                        id = fmt.id ?: "t_$gIdx:$tIdx",
+                        label = label,
+                        language = fmt.language,
+                        selected = group.isTrackSelected(tIdx),
+                        isForced = forced,
+                    )
+                }
+            }
+        }
+
+        val vFmt = exo.videoFormat
+        val aFmt = exo.audioFormat
+        val dropped = exo.videoDecoderCounters?.droppedBufferCount ?: 0
+        snapshot.value = snapshot.value.copy(
+            audioTracks = audioList,
+            subtitleTracks = subList,
+            stats = TvPlaybackStats(
+                videoCodec = vFmt?.sampleMimeType.orEmpty(),
+                width = vFmt?.width?.coerceAtLeast(0) ?: 0,
+                height = vFmt?.height?.coerceAtLeast(0) ?: 0,
+                fps = vFmt?.frameRate?.takeIf { it > 0 } ?: 0f,
+                videoBitrateKbps = (vFmt?.bitrate?.takeIf { it > 0 } ?: 0) / 1000,
+                audioCodec = aFmt?.sampleMimeType.orEmpty(),
+                audioChannels = aFmt?.channelCount?.coerceAtLeast(0) ?: 0,
+                droppedFrames = dropped,
+                decoderName = vFmt?.codecs.orEmpty(),
+                bufferProfile = app.tvPrefs.value.bufferProfileId,
+            ),
+        )
+    }
+
+    private fun loadSidecarMetadata(target: PlayerLaunchTarget) {
+        scope.launch {
+            runCatching {
+                app.rust.fetchSkipSegments(
+                    imdbId = target.imdbId,
+                    contentId = target.contentId,
+                    videoId = target.videoId,
+                    season = target.seasonNumber,
+                    episode = target.episodeNumber,
+                    isMovie = target.contentType == "movie",
+                )
+            }.onSuccess { segs ->
+                snapshot.value = snapshot.value.copy(skipSegments = segs)
+            }
+
+            runCatching {
+                app.rust.fetchSubtitles(target.contentType, target.videoId)
+            }.onSuccess { subs ->
+                snapshot.value = snapshot.value.copy(addonSubtitles = subs)
+            }
+
+            runCatching {
+                app.rust.getContentTrackPref(target.contentId)
+            }.onSuccess { pref ->
+                if (pref != null) {
+                    val exo = player ?: return@onSuccess
+                    val builder = exo.trackSelectionParameters.buildUpon()
+                    pref.audioLang?.let { builder.setPreferredAudioLanguage(it) }
+                    if (pref.subDisabled) {
+                        builder.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+                    } else {
+                        builder.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                        pref.subLang?.let { builder.setPreferredTextLanguage(it) }
+                    }
+                    exo.trackSelectionParameters = builder.build()
+                }
+            }
+        }
+    }
+
+    private fun startLoops() {
+        tickerJob = scope.launch {
+            while (isActive) {
+                delay(500L)
+                val exo = player ?: continue
+                val pos = exo.currentPosition.coerceAtLeast(0L)
+                val dur = exo.duration.takeIf { it > 0 } ?: 0L
+                val buf = exo.bufferedPosition.coerceAtLeast(pos)
+                val posSec = pos / 1000.0
+                val cur = snapshot.value
+
+                // Skip segment detection + auto-skip
+                val activeSkip = cur.skipSegments.firstOrNull { posSec >= it.startSec && posSec < it.endSec }
+                val autoTypes = app.settings.value.autoSkipTypes
+                if (activeSkip != null && activeSkip.kind in autoTypes && lastAppliedSkipStart != activeSkip.startSec) {
+                    lastAppliedSkipStart = activeSkip.startSec
+                    exo.seekTo((activeSkip.endSec * 1000.0).toLong())
+                }
+
+                // Dual subtitle text lookup
+                val secText = SecondarySubtitleHelper.findActiveText(
+                    secondaryCues,
+                    pos - (cur.subtitleDelaySec * 1000.0).toLong(),
+                )
+
+                // Sleep timer countdown
+                var sleepRem = cur.sleepTimerRemainingSec
+                if (sleepRem > 0) {
+                    if (pos % 1000L < 500L) {
+                        sleepRem = (sleepRem - 1).coerceAtLeast(0)
+                        if (sleepRem == 0) exo.pause()
+                    }
+                }
+
+                snapshot.value = cur.copy(
+                    positionMs = pos,
+                    durationMs = dur,
+                    bufferedMs = buf,
+                    activeSkipSegment = activeSkip,
+                    secondarySubText = secText,
+                    sleepTimerRemainingSec = sleepRem,
+                )
+            }
+        }
+
+        progressJob = scope.launch {
+            while (isActive) {
+                delay(10_000L)
+                if (snapshot.value.isPlaying) {
+                    persistWatchProgress(isEnded = false)
+                }
+            }
+        }
+
+        if (currentTarget.p2pSessionId != null) {
+            statsJob = scope.launch {
+                while (isActive) {
+                    val sid = currentTarget.p2pSessionId ?: break
+                    runCatching { app.rust.getSessionStats(sid) }
+                        .onSuccess { st -> snapshot.value = snapshot.value.copy(torrentStats = st) }
+                    delay(3_000L)
+                }
+            }
+        }
+    }
+
+    fun togglePlayPause() {
+        val exo = player ?: return
+        if (exo.isPlaying) exo.pause() else exo.play()
+        broadcastWatchPartySync()
+    }
+
+    fun setPaused(paused: Boolean) {
+        val exo = player ?: return
+        if (paused) exo.pause() else exo.play()
+        broadcastWatchPartySync()
+    }
+
+    fun seekTo(ms: Long) {
+        val exo = player ?: return
+        val clamped = ms.coerceIn(0L, exo.duration.takeIf { it > 0 } ?: Long.MAX_VALUE)
+        exo.seekTo(clamped)
+        snapshot.value = snapshot.value.copy(positionMs = clamped)
+        broadcastWatchPartySync()
+    }
+
+    fun seekRelative(deltaMs: Long) {
+        val exo = player ?: return
+        seekTo(exo.currentPosition + deltaMs)
+    }
+
+    fun skipActiveSegment() {
+        val seg = snapshot.value.activeSkipSegment ?: return
+        seekTo((seg.endSec * 1000.0).toLong())
+    }
+
+    fun setSpeed(speed: Float) {
+        val clamped = speed.coerceIn(0.25f, 4.0f)
+        player?.setPlaybackSpeed(clamped)
+        snapshot.value = snapshot.value.copy(speed = clamped)
+        broadcastWatchPartySync()
+    }
+
+    fun setAspectMode(mode: String) {
+        snapshot.value = snapshot.value.copy(aspectMode = mode)
+    }
+
+    fun selectAudioTrack(track: TvTrackInfo) {
+        val exo = player ?: return
+        val group = exo.currentTracks.groups.getOrNull(track.groupIndex) ?: return
+        exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon()
+            .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, track.trackIndex))
+            .build()
+        scope.launch {
+            app.rust.setContentTrackPref(
+                contentId = currentTarget.contentId,
+                audioLang = track.language,
+                subLang = snapshot.value.subtitleTracks.firstOrNull { it.selected }?.language,
+                subDisabled = snapshot.value.subtitleTracks.none { it.selected },
+            )
+        }
+    }
+
+    fun selectInternalSubtitle(track: TvTrackInfo?) {
+        val exo = player ?: return
+        val builder = exo.trackSelectionParameters.buildUpon()
+        if (track == null) {
+            builder.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+        } else {
+            builder.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+            val group = exo.currentTracks.groups.getOrNull(track.groupIndex)
+            if (group != null) {
+                builder.setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, track.trackIndex))
+            }
+        }
+        exo.trackSelectionParameters = builder.build()
+        if (snapshot.value.activeAddonSubUrl != null) {
+            val pos = exo.currentPosition
+            snapshot.value = snapshot.value.copy(activeAddonSubUrl = null)
+            exo.setMediaItem(buildMediaItem(currentTarget, null), pos)
+            exo.prepare()
+        }
+        scope.launch {
+            app.rust.setContentTrackPref(
+                contentId = currentTarget.contentId,
+                audioLang = snapshot.value.audioTracks.firstOrNull { it.selected }?.language,
+                subLang = track?.language,
+                subDisabled = track == null,
+            )
+        }
+    }
+
+    fun selectAddonSubtitle(url: String) {
+        val exo = player ?: return
+        val pos = exo.currentPosition
+        val wasPlaying = exo.playWhenReady
+        snapshot.value = snapshot.value.copy(activeAddonSubUrl = url)
+        exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon()
+            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+            .build()
+        exo.setMediaItem(buildMediaItem(currentTarget, url), pos)
+        exo.prepare()
+        exo.playWhenReady = wasPlaying
+    }
+
+    fun selectSecondarySubtitle(url: String?) {
+        snapshot.value = snapshot.value.copy(activeSecondarySubUrl = url, secondarySubText = null)
+        if (url.isNullOrBlank()) {
+            secondaryCues = emptyList()
+            return
+        }
+        scope.launch {
+            secondaryCues = SecondarySubtitleHelper.fetchAndParse(url, app.settings.value.subtitleStyle.stripSdh)
+        }
+    }
+
+    fun adjustAudioDelayMs(deltaMs: Long) {
+        val next = (delayAudioProcessor.getDelayMs() + deltaMs).coerceIn(-2_000L, 2_000L)
+        delayAudioProcessor.setDelayMs(next)
+        snapshot.value = snapshot.value.copy(audioDelayMs = next)
+    }
+
+    fun adjustSubtitleDelaySec(deltaSec: Double) {
+        val next = (snapshot.value.subtitleDelaySec + deltaSec).coerceIn(-30.0, 30.0)
+        snapshot.value = snapshot.value.copy(subtitleDelaySec = next)
+    }
+
+    fun toggleNightMode() {
+        val cur = snapshot.value
+        val next = !cur.nightMode
+        snapshot.value = cur.copy(nightMode = next)
+        player?.audioSessionId?.let { sid ->
+            nightModeController.update(sid, next, cur.dialogueBoost)
+        }
+    }
+
+    fun toggleDialogueBoost() {
+        val cur = snapshot.value
+        val next = !cur.dialogueBoost
+        snapshot.value = cur.copy(dialogueBoost = next)
+        player?.audioSessionId?.let { sid ->
+            nightModeController.update(sid, cur.nightMode, next)
+        }
+    }
+
+    fun updatePictureAdjustments(next: PictureAdjustments) {
+        snapshot.value = snapshot.value.copy(picture = next)
+        player?.setVideoEffects(PictureEffectsController.buildEffects(next))
+    }
+
+    fun setSleepTimerMinutes(minutes: Int) {
+        snapshot.value = snapshot.value.copy(sleepTimerRemainingSec = (minutes * 60).coerceAtLeast(0))
+    }
+
+    fun applyRemoteWatchPartySync(state: WatchPartySyncPayload) {
+        val exo = player ?: return
+        val targetMs = (state.positionSec * 1000.0).toLong().coerceAtLeast(0L)
+        if (kotlin.math.abs(exo.currentPosition - targetMs) > 1_800L) {
+            exo.seekTo(targetMs)
+        }
+        exo.setPlaybackSpeed(state.speed.toFloat().coerceIn(0.25f, 4.0f))
+        if (state.playing && !exo.isPlaying) exo.play()
+        if (!state.playing && exo.isPlaying) exo.pause()
+    }
+
+    private fun broadcastWatchPartySync() {
+        if (!app.watchPartyStatus.value.connected) return
+        val exo = player ?: return
+        scope.launch {
+            app.rust.syncWatchParty(
+                WatchPartySyncPayload(
+                    playing = exo.isPlaying,
+                    positionSec = exo.currentPosition / 1000.0,
+                    speed = exo.playbackParameters.speed.toDouble(),
+                    videoId = currentTarget.videoId,
+                    title = currentTarget.title,
+                    sentAtMs = System.currentTimeMillis(),
+                )
+            )
+        }
+    }
+
+    fun playNextEpisode() {
+        val nextEp = currentTarget.episodesQueue.firstOrNull() ?: return
+        val remainingQueue = currentTarget.episodesQueue.drop(1)
+        scope.launch {
+            app.showToast("Loading ${nextEp.title}...")
+            val groups = runCatching {
+                app.rust.fetchStreamsProgressive(java.util.UUID.randomUUID().toString(), currentTarget.contentType, nextEp.videoId)
+            }.getOrDefault(emptyList())
+            val flat = groups.flatMap { it.streams }
+            val picked = flat.firstOrNull {
+                currentTarget.preferredBingeGroup != null && it.behaviorHints?.bingeGroup == currentTarget.preferredBingeGroup
+            } ?: flat.firstOrNull()
+            if (picked == null) {
+                app.showToast("No stream found for next episode")
+                return@launch
+            }
+            val nextTarget = app.resolveStreamToLaunchTarget(
+                stream = picked,
+                fallbacks = flat.filter { it !== picked },
+                title = currentTarget.title,
+                subtitle = "S${nextEp.seasonNumber ?: 1}E${nextEp.episodeNumber ?: 1} • ${nextEp.title}",
+                contentId = currentTarget.contentId,
+                contentType = currentTarget.contentType,
+                videoId = nextEp.videoId,
+                imdbId = currentTarget.imdbId,
+                poster = currentTarget.poster,
+                backdrop = nextEp.backdrop ?: currentTarget.backdrop,
+                seasonNumber = nextEp.seasonNumber,
+                episodeNumber = nextEp.episodeNumber,
+                episodeTitle = nextEp.title,
+                resumePositionMs = 0L,
+                episodesQueue = remainingQueue,
+            ) ?: return@launch
+
+            currentTarget.p2pSessionId?.let { app.rust.stopSession(it) }
+            currentTarget = nextTarget
+            fallbackCursor = 0
+            traktStarted = false
+            buildPlayer(nextTarget)
+            loadSidecarMetadata(nextTarget)
+        }
+    }
+
+    fun switchSourceStream(stream: StreamItem) {
+        val exo = player ?: return
+        val pos = exo.currentPosition
+        scope.launch {
+            val nextTarget = app.resolveStreamToLaunchTarget(
+                stream = stream,
+                fallbacks = currentTarget.fallbackStreams,
+                title = currentTarget.title,
+                subtitle = currentTarget.subtitle,
+                contentId = currentTarget.contentId,
+                contentType = currentTarget.contentType,
+                videoId = currentTarget.videoId,
+                imdbId = currentTarget.imdbId,
+                poster = currentTarget.poster,
+                backdrop = currentTarget.backdrop,
+                seasonNumber = currentTarget.seasonNumber,
+                episodeNumber = currentTarget.episodeNumber,
+                episodeTitle = currentTarget.episodeTitle,
+                resumePositionMs = pos,
+                episodesQueue = currentTarget.episodesQueue,
+            ) ?: return@launch
+            currentTarget.p2pSessionId?.let { app.rust.stopSession(it) }
+            currentTarget = nextTarget
+            buildPlayer(nextTarget)
+        }
+    }
+
+    private fun persistWatchProgress(isEnded: Boolean) {
+        val exo = player ?: return
+        val pos = exo.currentPosition.coerceAtLeast(0L)
+        val dur = exo.duration.takeIf { it > 0L } ?: return
+        if (!isEnded && kotlin.math.abs(pos - lastSavedProgressMs) < 3_000L) return
+        lastSavedProgressMs = pos
+        scope.launch {
+            app.rust.upsertWatchProgress(
+                UpsertWatchProgress(
+                    contentId = currentTarget.contentId,
+                    contentType = currentTarget.contentType,
+                    videoId = currentTarget.videoId,
+                    title = currentTarget.title,
+                    poster = currentTarget.poster,
+                    backdrop = currentTarget.backdrop,
+                    seasonNumber = currentTarget.seasonNumber,
+                    episodeNumber = currentTarget.episodeNumber,
+                    episodeTitle = currentTarget.episodeTitle,
+                    positionMs = pos,
+                    durationMs = dur,
+                    isEnded = isEnded,
+                    lastUpdatedEpochMs = System.currentTimeMillis(),
+                )
+            )
+        }
+    }
+
+    private fun sendTraktScrobble(action: String) {
+        val imdbId = currentTarget.imdbId?.takeIf { it.isNotBlank() } ?: return
+        if (!app.traktConnected.value) return
+        val exo = player ?: return
+        val dur = exo.duration.takeIf { it > 0L } ?: return
+        val pct = ((exo.currentPosition.toDouble() / dur.toDouble()) * 100.0).coerceIn(0.0, 100.0)
+        scope.launch {
+            runCatching {
+                app.rust.scrobbleTrakt(
+                    action = action,
+                    mediaType = currentTarget.contentType,
+                    imdbId = imdbId,
+                    season = currentTarget.seasonNumber,
+                    episode = currentTarget.episodeNumber,
+                    progress = pct,
+                )
+            }
+        }
+    }
+
+    private fun requestAudioFocus() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
+                        .build()
+                )
+                .setOnAudioFocusChangeListener { change ->
+                    if (change == AudioManager.AUDIOFOCUS_LOSS || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
+                        player?.pause()
+                    }
+                }
+                .build()
+            audioFocusRequest = req
+            audioManager.requestAudioFocus(req)
+        }
+    }
+
+    private fun releasePlayerOnly() {
+        runCatching { mediaSession?.release() }
+        mediaSession = null
+        runCatching {
+            player?.removeListener(playerListener)
+            player?.release()
+        }
+        player = null
+        nightModeController.release()
+    }
+
+    fun release() {
+        persistWatchProgress(isEnded = false)
+        tickerJob?.cancel()
+        progressJob?.cancel()
+        statsJob?.cancel()
+        scope.cancel()
+        DisplayFrameRateHelper.restoreDefaultMode(activity)
+        runCatching { context.unregisterReceiver(noisyReceiver) }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            audioFocusRequest?.let { audioManager.abandonAudioFocusRequest(it) }
+        }
+        releasePlayerOnly()
+    }
+}
