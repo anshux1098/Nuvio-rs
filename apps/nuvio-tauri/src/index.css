@@ -49,13 +49,38 @@ select {
 .apple-pill-cta {
   background-color: var(--accent-primary);
   color: var(--bg-canvas);
-  transition: transform 220ms var(--ease-apple), background-color 180ms ease;
+  transition: transform 200ms var(--ease-apple), background-color 180ms ease, box-shadow 200ms var(--ease-apple);
 }
 
 .apple-pill-cta:hover,
 .apple-pill-cta:focus-visible {
-  background-color: #E8E8ED;
-  transform: scale(1.03);
+  background-color: #FFFFFF;
+  color: #08090C;
+  transform: scale(1.05);
+  box-shadow: 0 10px 28px -8px rgba(255, 255, 255, 0.35);
+}
+
+.apple-pill-cta:active {
+  transform: scale(0.96);
+}
+
+.tvos-card:active {
+  transform: perspective(900px) scale(0.97) !important;
+  transition: transform 90ms ease-out !important;
+}
+
+.top10-rank-num {
+  font-size: 92px;
+  line-height: 0.85;
+  font-weight: 900;
+  letter-spacing: -0.06em;
+  color: rgba(255, 255, 255, 0.08);
+  -webkit-text-stroke: 2px rgba(255, 255, 255, 0.52);
+  user-select: none;
+}
+
+.ambient-glow-stage {
+  transition: background 450ms var(--ease-apple), opacity 400ms var(--ease-apple);
 }
 
 /* Legacy subtle hover utility */

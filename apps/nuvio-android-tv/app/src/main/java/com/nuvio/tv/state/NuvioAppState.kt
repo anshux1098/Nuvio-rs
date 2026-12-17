@@ -97,7 +97,14 @@ class NuvioAppState(
     val traktStatus = MutableStateFlow(TraktStatusResponse())
 
     val homeCatalogRows = MutableStateFlow<Map<String, CatalogResponse>>(emptyMap())
+    val discoveryFeed = MutableStateFlow(HomeDiscoveryFeed())
+    val becauseYouWatched = MutableStateFlow<Pair<String, List<MetaPreview>>?>(null)
+    val surpriseModalPick = MutableStateFlow<SurprisePick?>(null)
+    val handoffInfo = MutableStateFlow<HandoffReceiverInfo?>(null)
+    val resolvingInstantPlay = MutableStateFlow(false)
     val calendarEpisodes = MutableStateFlow<List<CalendarEpisodeItem>>(emptyList())
+    private var surpriseSeed = 0
+    private var discoveryFeedJob: Job? = null
     val downloads = MutableStateFlow(DownloadsSnapshotDto())
 
     val watchPartyStatus = MutableStateFlow(WatchPartyStatus())
@@ -188,6 +195,33 @@ class NuvioAppState(
                     }
                     else -> showToast("Received input: ${payload.value}")
                 }
+            }
+        }
+        scope.launch {
+            rust.handoffEvents.collect { p ->
+                showToast("Handoff received: ${p.title}")
+                launchResolvedTarget(
+                    PlayerLaunchTarget(
+                        url = p.url,
+                        headers = p.headers,
+                        title = p.title,
+                        subtitle = p.subtitle,
+                        contentId = p.contentId,
+                        contentType = p.contentType,
+                        videoId = p.videoId,
+                        imdbId = p.imdbId,
+                        poster = p.poster,
+                        backdrop = p.backdrop,
+                        seasonNumber = p.seasonNumber,
+                        episodeNumber = p.episodeNumber,
+                        episodeTitle = p.episodeTitle,
+                        resumePositionMs = p.positionMs,
+                        isOfflineOrLoopback = p.url.startsWith("http://127.0.0.1"),
+                        preferredAudioLang = p.audioLang,
+                        preferredSubLang = p.subLang,
+                        launchNonce = System.nanoTime(),
+                    )
+                )
             }
         }
     }
@@ -304,9 +338,122 @@ class NuvioAppState(
                     val next = homeCatalogRows.value.toMutableMap()
                     next[key] = resp
                     homeCatalogRows.value = next
+                    refreshDiscoveryFeed()
                 }
             }
         }
+        refreshBecauseYouWatched()
+    }
+
+    fun refreshDiscoveryFeed() {
+        discoveryFeedJob?.cancel()
+        discoveryFeedJob = scope.launch {
+            delay(300L)
+            val allMetas = homeCatalogRows.value.values.flatMap { it.metas }.take(140)
+            if (allMetas.isEmpty()) return@launch
+            val prefGenres = libraryItems.value.flatMap { it.genres }.distinct().take(6)
+            runCatching {
+                rust.fetchHomeDiscoveryFeed(
+                    items = allMetas,
+                    watchedKeys = watchedKeys.value.toList(),
+                    preferredGenres = prefGenres,
+                    seed = surpriseSeed,
+                )
+            }.onSuccess { feed ->
+                discoveryFeed.value = feed
+            }
+        }
+    }
+
+    fun openSurpriseMe() {
+        surpriseSeed++
+        val allMetas = homeCatalogRows.value.values.flatMap { it.metas }.take(140)
+        if (allMetas.isEmpty()) {
+            showToast("Catalogs are still loading...")
+            return
+        }
+        val prefGenres = libraryItems.value.flatMap { it.genres }.distinct().take(6)
+        scope.launch {
+            runCatching {
+                rust.fetchHomeDiscoveryFeed(
+                    items = allMetas,
+                    watchedKeys = watchedKeys.value.toList(),
+                    preferredGenres = prefGenres,
+                    seed = surpriseSeed,
+                )
+            }.onSuccess { feed ->
+                discoveryFeed.value = feed
+                surpriseModalPick.value = feed.surprisePick
+            }
+        }
+    }
+
+    private fun refreshBecauseYouWatched() {
+        val seed = continueWatching.value.firstOrNull() ?: return
+        scope.launch {
+            runCatching {
+                rust.fetchRelated(seed.contentType, seed.contentId, seed.title, emptyList())
+            }.onSuccess { rel ->
+                if (rel.isNotEmpty()) {
+                    becauseYouWatched.value = seed.title to rel
+                }
+            }
+        }
+    }
+
+    fun toggleLibraryForPreview(item: MetaPreview) {
+        scope.launch {
+            runCatching {
+                rust.toggleLibrary(
+                    LibraryItemInput(
+                        contentId = item.id,
+                        contentType = item.type,
+                        name = item.name,
+                        poster = item.poster,
+                        banner = item.background ?: item.landscapePoster,
+                        logo = item.logo,
+                        description = item.description,
+                        releaseInfo = item.releaseInfo,
+                        imdbRating = item.imdbRating,
+                        genres = item.genres,
+                    )
+                )
+            }.onSuccess { res ->
+                showToast(if (res.saved) "Added to Watchlist" else "Removed from Watchlist")
+                refreshBootstrap(forceRefresh = false)
+            }
+        }
+    }
+
+    fun toggleHandoffReceiver() = scope.launch {
+        if (handoffInfo.value != null) {
+            runCatching { rust.stopHandoffReceiver() }
+            handoffInfo.value = null
+            showToast("Stopped LAN Handoff Receiver")
+        } else {
+            runCatching { rust.startHandoffReceiver() }
+                .onSuccess {
+                    handoffInfo.value = it
+                    showToast("LAN Handoff listening on ${it.receiveUrl}")
+                }
+                .onFailure { showToast("Handoff error: ${it.message}") }
+        }
+    }
+
+    suspend fun sendHandoffToTarget(targetUrl: String, payload: HandoffPayload): Boolean {
+        val trimmed = targetUrl.trim()
+        if (trimmed.isEmpty()) {
+            showToast("Enter the Desktop LAN Handoff URL first")
+            return false
+        }
+        if (payload.url.startsWith("http://127.0.0.1") || payload.url.startsWith("file://") || payload.url.startsWith("content://")) {
+            showToast("Local/P2P streams cannot be beamed over LAN — use a direct/debrid HTTP stream")
+            return false
+        }
+        return runCatching { rust.sendHandoff(trimmed, payload) }
+            .onSuccess { showToast("Beamed playback to device!") }
+            .onFailure { showToast("Handoff failed: ${it.message}") }
+            .isSuccess
     }
 
     fun selectTab(tab: NavTab) {
@@ -485,34 +632,43 @@ class NuvioAppState(
         val meta = d.meta ?: return
         val vid = videoIdOverride ?: d.activeVideoId ?: meta.id
         scope.launch {
-            var groups = d.streamGroups
-            if (groups.isEmpty() || d.activeVideoId != vid) {
-                showToast("Finding best stream...")
-                groups = runCatching {
-                    rust.fetchStreamsProgressive(UUID.randomUUID().toString(), meta.type, vid)
-                }.getOrDefault(emptyList())
+            resolvingInstantPlay.value = true
+            try {
+                var groups = d.streamGroups
+                if (groups.isEmpty() || d.activeVideoId != vid) {
+                    showToast("Finding best stream...")
+                    groups = runCatching {
+                        rust.fetchStreamsProgressive(UUID.randomUUID().toString(), meta.type, vid)
+                    }.getOrDefault(emptyList())
+                }
+                val flat = groups.flatMap { it.streams }
+                if (flat.isEmpty()) {
+                    showToast("No playable streams found")
+                    return@launch
+                }
+                val s = settings.value
+                val rulesJson = buildJsonObject {
+                    put("enabled", s.autoSelectEnabled)
+                    put("max_resolution", s.autoSelectMaxResolution)
+                    put("prefer_cached", s.autoSelectPreferCached)
+                    put("exclude_dv", s.autoSelectExcludeDv)
+                    put("exclude_hdr", s.autoSelectExcludeHdr)
+                    s.autoSelectMaxSizeGb?.let { put("max_size_gb", it) }
+                }
+                val pickedIdx = runCatching { rust.autoSelectStream(flat, rulesJson) }.getOrNull() ?: 0
+                val stream = flat.getOrElse(pickedIdx) { flat.first() }
+                playStreamFromDetailSuspend(stream, vid)
+            } finally {
+                resolvingInstantPlay.value = false
             }
-            val flat = groups.flatMap { it.streams }
-            if (flat.isEmpty()) {
-                showToast("No playable streams found")
-                return@launch
-            }
-            val s = settings.value
-            val rulesJson = buildJsonObject {
-                put("enabled", s.autoSelectEnabled)
-                put("max_resolution", s.autoSelectMaxResolution)
-                put("prefer_cached", s.autoSelectPreferCached)
-                put("exclude_dv", s.autoSelectExcludeDv)
-                put("exclude_hdr", s.autoSelectExcludeHdr)
-                s.autoSelectMaxSizeGb?.let { put("max_size_gb", it) }
-            }
-            val pickedIdx = runCatching { rust.autoSelectStream(flat, rulesJson) }.getOrNull() ?: 0
-            val stream = flat.getOrElse(pickedIdx) { flat.first() }
-            playStreamFromDetail(stream, vid)
         }
     }
 
     fun playStreamFromDetail(stream: StreamItem, videoIdOverride: String? = null) {
+        scope.launch { playStreamFromDetailSuspend(stream, videoIdOverride) }
+    }
+
+    private suspend fun playStreamFromDetailSuspend(stream: StreamItem, videoIdOverride: String? = null) {
         val d = detail.value ?: return
         val meta = d.meta ?: return
         val vid = videoIdOverride ?: d.activeVideoId ?: meta.id
@@ -521,35 +677,46 @@ class NuvioAppState(
         val resumeMs = continueWatching.value.firstOrNull { it.videoId == vid }?.positionMs ?: 0L
         val fallbacks = d.streamGroups.flatMap { it.streams }.filter { it !== stream }
 
-        scope.launch {
-            val target = resolveStreamToLaunchTarget(
-                stream = stream,
-                fallbacks = fallbacks,
-                title = meta.name,
-                subtitle = episode?.let { "S${it.season ?: 1}E${it.episode ?: 1} • ${it.title}" },
-                contentId = meta.id,
-                contentType = meta.type,
-                videoId = vid,
-                imdbId = meta.imdbId,
-                poster = meta.poster,
-                backdrop = meta.background ?: meta.poster,
-                seasonNumber = episode?.season,
-                episodeNumber = episode?.episode,
-                episodeTitle = episode?.title,
-                resumePositionMs = resumeMs,
-                episodesQueue = queue,
-            ) ?: return@launch
-            launchResolvedTarget(target)
-        }
+        val target = resolveStreamToLaunchTarget(
+            stream = stream,
+            fallbacks = fallbacks,
+            title = meta.name,
+            subtitle = episode?.let { "S${it.season ?: 1}E${it.episode ?: 1} • ${it.title}" },
+            contentId = meta.id,
+            contentType = meta.type,
+            videoId = vid,
+            imdbId = meta.imdbId,
+            poster = meta.poster,
+            backdrop = meta.background ?: meta.poster,
+            logo = meta.logo,
+            cast = meta.cast,
+            plot = meta.description,
+            seasonNumber = episode?.season,
+            episodeNumber = episode?.episode,
+            episodeTitle = episode?.title,
+            resumePositionMs = resumeMs,
+            episodesQueue = queue,
+        ) ?: return
+        launchResolvedTarget(target)
     }
 
     suspend fun launchResolvedTarget(target: PlayerLaunchTarget) {
+        val prev = playerTarget.value
+        if (prev != null) {
+            if (prev.p2pSessionId != null && prev.p2pSessionId != target.p2pSessionId) {
+                rust.stopSession(prev.p2pSessionId)
+            }
+            if (prev.localSessionId != null && prev.localSessionId != target.localSessionId) {
+                rust.unregisterLocalMedia(prev.localSessionId)
+            }
+        }
+        val stamped = if (target.launchNonce == 0L) target.copy(launchNonce = System.nanoTime()) else target
         val s = settings.value
         if (s.externalPlayerPreset != "none" || !s.externalPlayerPath.isNullOrBlank()) {
-            externalLaunchRequest.emit(target)
+            externalLaunchRequest.emit(stamped)
         } else {
-            playerTarget.value = target
-            NuvioMediaService.startOrUpdate(appContext, target.title, target.subtitle ?: "Playing on Nuvio TV")
+            playerTarget.value = stamped
+            NuvioMediaService.startOrUpdate(appContext, stamped.title, stamped.subtitle ?: "Playing on Nuvio TV")
         }
     }
 
@@ -580,6 +747,9 @@ class NuvioAppState(
         imdbId: String?,
         poster: String?,
         backdrop: String?,
+        logo: String? = null,
+        cast: List<MetaCastMember> = emptyList(),
+        plot: String? = null,
         seasonNumber: Int?,
         episodeNumber: Int?,
         episodeTitle: String?,
@@ -610,6 +780,9 @@ class NuvioAppState(
                 imdbId = imdbId,
                 poster = poster,
                 backdrop = backdrop,
+                logo = logo,
+                cast = cast,
+                plot = plot,
                 seasonNumber = seasonNumber,
                 episodeNumber = episodeNumber,
                 episodeTitle = episodeTitle,
@@ -649,6 +822,9 @@ class NuvioAppState(
                     p2pSessionId = started.sessionId,
                     poster = poster,
                     backdrop = backdrop,
+                    logo = logo,
+                    cast = cast,
+                    plot = plot,
                     seasonNumber = seasonNumber,
                     episodeNumber = episodeNumber,
                     episodeTitle = episodeTitle,

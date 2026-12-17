@@ -68,6 +68,11 @@ const DEFAULT_PLAYER_SETTINGS: PlayerSettings = {
   discord_client_id: null,
   watch_party_relay_url: null,
   watch_party_nickname: null,
+  hover_preview_mode: "fast",
+  hover_preview_sound: false,
+  instant_play_mode: false,
+  smart_rewind_subtitles: true,
+  ambient_tint_enabled: true,
 };
 
 const AMBIENT_IDLE_TIMEOUT_MS = 4 * 60 * 1000;
@@ -683,6 +688,43 @@ export function App() {
     void refreshBootstrap();
   }, [refreshBootstrap]);
 
+  useEffect(() => {
+    let active = true;
+    let unlisten: (() => void) | null = null;
+    void listen<import("./types/stremio").HandoffPayload>("nuvio://handoff-received", (ev) => {
+      if (!active) return;
+      const p = ev.payload;
+      if (!p || !p.url) return;
+      showGlobalToast(`Handoff received: ${p.title}`);
+      launchPlayerTarget({
+        url: p.url,
+        headers: p.headers ?? null,
+        title: p.title,
+        subtitle: p.subtitle ?? undefined,
+        contentId: p.contentId,
+        contentType: p.contentType,
+        videoId: p.videoId,
+        imdbId: p.imdbId ?? null,
+        poster: p.poster ?? null,
+        backdrop: p.backdrop ?? null,
+        seasonNumber: p.seasonNumber ?? null,
+        episodeNumber: p.episodeNumber ?? null,
+        episodeTitle: p.episodeTitle ?? null,
+        resumePositionMs: p.positionMs ?? 0,
+      });
+    }).then((fn) => {
+      if (!active) {
+        fn();
+      } else {
+        unlisten = fn;
+      }
+    });
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, [launchPlayerTarget, showGlobalToast]);
+
   // Keep browse views mounted (hidden via `display: none`) during playback so scroll/detail state survives.
   return (
     <>
@@ -794,11 +836,15 @@ export function App() {
             addons={bootstrap.addons}
             continueWatching={bootstrap.continue_watching}
             libraryItems={bootstrap.library_items}
+            watchedKeys={bootstrap.watched_keys ?? []}
             settings={bootstrap.settings}
             onOpenDetail={(mediaType, id) => setDetailRoute({ mediaType, id })}
             onResumeProgress={(entry) => void handleResumeProgress(entry)}
             onLibraryChanged={() => void refreshBootstrap()}
             onProgressChanged={() => void refreshBootstrap()}
+            onSettingsChanged={(next) =>
+              setBootstrap((prev) => (prev ? { ...prev, settings: next } : prev))
+            }
             onRetry={() => void refreshBootstrap(true)}
             onOpenAddons={() => {
               setDetailRoute(null);

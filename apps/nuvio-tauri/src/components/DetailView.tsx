@@ -341,6 +341,8 @@ export function DetailView({
   const [activeChips, setActiveChips] = useState<StreamChipFilter[]>([]);
   const [logoFailed, setLogoFailed] = useState(false);
   const [activeTrailer, setActiveTrailer] = useState<MetaTrailer | null>(null);
+  const [infoModalOpen, setInfoModalOpen] = useState(false);
+  const [instantCurtainActive, setInstantCurtainActive] = useState(false);
   const [relatedItems, setRelatedItems] = useState<MetaPreview[]>([]);
   const [actionError, setActionError] = useState<string | null>(null);
   const streamsSectionRef = useRef<HTMLElement | null>(null);
@@ -352,7 +354,11 @@ export function DetailView({
     enabled: true,
     containerRef: detailContainerRef,
     onEscape: () => {
-      if (activeTrailer) {
+      if (instantCurtainActive) {
+        setInstantCurtainActive(false);
+      } else if (infoModalOpen) {
+        setInfoModalOpen(false);
+      } else if (activeTrailer) {
         setActiveTrailer(null);
       } else {
         onBack();
@@ -377,6 +383,8 @@ export function DetailView({
     setMeta(null);
     setLogoFailed(false);
     setActiveTrailer(null);
+    setInfoModalOpen(false);
+    setInstantCurtainActive(false);
     setRelatedItems([]);
     setSelectedEpisode(null);
     setStreamGroups([]);
@@ -851,6 +859,7 @@ export function DetailView({
 
     if (classified.kind === "p2p") {
       if (p2pEnabled === false) {
+        setInstantCurtainActive(false);
         setStreamNotice("P2P torrent streaming is disabled in Settings.");
         return;
       }
@@ -871,6 +880,7 @@ export function DetailView({
             stream.fileMustInclude ?? stream.behaviorHints?.filename ?? null,
         });
         setP2pStartingTitle(null);
+        setInstantCurtainActive(false);
         onPlayTarget({
           url: p2p.stream_url,
           headers: null,
@@ -887,6 +897,9 @@ export function DetailView({
           p2pSessionId: p2p.session_id,
           poster: meta.poster,
           backdrop: backdropUrl,
+          logo: meta.logo,
+          cast: meta.cast,
+          plot: meta.description,
           seasonNumber: resolvedIdentity.season,
           episodeNumber: resolvedIdentity.episode,
           episodeTitle: selectedEpisode?.title ?? null,
@@ -900,6 +913,7 @@ export function DetailView({
         });
       } catch (err) {
         setP2pStartingTitle(null);
+        setInstantCurtainActive(false);
         setStreamError(
           typeof err === "string" ? err : "Failed to start P2P torrent stream"
         );
@@ -908,6 +922,7 @@ export function DetailView({
     }
 
     if (!classified.playableUrl) {
+      setInstantCurtainActive(false);
       setStreamNotice(
         `${classified.badge} streams cannot be played directly in the built-in player.`
       );
@@ -924,6 +939,7 @@ export function DetailView({
       },
     }).catch(() => {});
 
+    setInstantCurtainActive(false);
     onPlayTarget({
       url: classified.playableUrl,
       headers: requestHeaders,
@@ -940,6 +956,9 @@ export function DetailView({
       p2pSessionId: null,
       poster: meta.poster,
       backdrop: backdropUrl,
+      logo: meta.logo,
+      cast: meta.cast,
+      plot: meta.description,
       seasonNumber: resolvedIdentity.season,
       episodeNumber: resolvedIdentity.episode,
       episodeTitle: selectedEpisode?.title ?? null,
@@ -952,6 +971,19 @@ export function DetailView({
       },
     });
   };
+
+  // Auto-launch once streams finish loading if user triggered Instant-Play Curtain during loading
+  useEffect(() => {
+    if (!instantCurtainActive || loadingStreams || p2pStartingTitle !== null) return;
+    if (topPlayableStream) {
+      void handleSelectStream(topPlayableStream);
+    } else {
+      setInstantCurtainActive(false);
+      setStreamNotice("No playable stream matched automatically. Choose a source below.");
+      streamsSectionRef.current?.scrollIntoView({ behavior: "smooth" });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [instantCurtainActive, loadingStreams, topPlayableStream]);
 
   if (loadingMeta) {
     return <div className="h-[62vh] min-h-[460px] w-full animate-pulse bg-white/[0.03]" />;
@@ -1082,10 +1114,15 @@ export function DetailView({
             <button
               type="button"
               data-focusable="true"
-              disabled={p2pStartingTitle !== null || loadingStreams}
+              disabled={p2pStartingTitle !== null}
               onClick={() => {
                 if (topPlayableStream) {
+                  if (settings?.instant_play_mode) {
+                    setInstantCurtainActive(true);
+                  }
                   void handleSelectStream(topPlayableStream);
+                } else if (loadingStreams && settings?.instant_play_mode) {
+                  setInstantCurtainActive(true);
                 } else {
                   if (settings?.auto_select_enabled && streamGroups.length > 0) {
                     setStreamNotice(
@@ -1095,7 +1132,7 @@ export function DetailView({
                   streamsSectionRef.current?.scrollIntoView({ behavior: "smooth" });
                 }
               }}
-              className="apple-pill-cta flex items-center gap-2 rounded-full px-6 py-2.5 text-sm font-semibold shadow-xl focus:outline-none focus-visible:ring-2 focus-visible:ring-[#0A84FF] disabled:opacity-50"
+              className="apple-pill-cta flex items-center gap-2 rounded-full px-6 py-2.5 text-sm font-semibold shadow-xl focus:outline-none focus-visible:ring-2 focus-visible:ring-white disabled:opacity-50"
             >
               <span aria-hidden="true">▶</span>
               <span>
@@ -1116,8 +1153,17 @@ export function DetailView({
             <button
               type="button"
               data-focusable="true"
+              onClick={() => setInfoModalOpen(true)}
+              className="apple-glass rounded-full px-5 py-2.5 text-sm font-medium text-white transition hover:bg-white hover:text-[#08090C] focus:outline-none focus-visible:ring-2 focus-visible:ring-white"
+            >
+              ⓘ Info
+            </button>
+
+            <button
+              type="button"
+              data-focusable="true"
               onClick={() => void handleToggleLibrary()}
-              className="apple-glass rounded-full px-5 py-2.5 text-sm font-medium text-white transition hover:bg-white/[0.18] focus:outline-none focus-visible:ring-2 focus-visible:ring-white"
+              className="apple-glass rounded-full px-5 py-2.5 text-sm font-medium text-white transition hover:bg-white hover:text-[#08090C] focus:outline-none focus-visible:ring-2 focus-visible:ring-white"
             >
               {isSaved ? "✓ In Library" : "+ Add to Library"}
             </button>
@@ -1567,6 +1613,136 @@ export function DetailView({
                 />
               )}
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* Apple TV Instant-Play Curtain */}
+      {instantCurtainActive && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Resolving Stream"
+          className="fixed inset-0 z-50 flex flex-col items-center justify-center bg-[#08090C]/95 p-8 text-center backdrop-blur-2xl"
+        >
+          {backdropUrl && (
+            <img
+              src={backdropUrl}
+              alt=""
+              className="pointer-events-none absolute inset-0 h-full w-full object-cover opacity-25 blur-2xl"
+            />
+          )}
+          <div className="relative z-10 flex max-w-lg flex-col items-center gap-5">
+            {logoUrl ? (
+              <img src={logoUrl} alt={meta.name} className="max-h-20 max-w-sm object-contain drop-shadow-2xl" />
+            ) : (
+              <h2 className="text-4xl font-bold text-white">{meta.name}</h2>
+            )}
+            <div className="flex items-center gap-2.5 rounded-full border border-white/15 bg-white/10 px-5 py-2 text-xs font-semibold text-white">
+              <span className="h-2.5 w-2.5 animate-ping rounded-full bg-white" />
+              <span>
+                {p2pStartingTitle
+                  ? `Buffering P2P · ${p2pStartingTitle}`
+                  : "Resolving best stream..."}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setInstantCurtainActive(false);
+                streamsSectionRef.current?.scrollIntoView({ behavior: "smooth" });
+              }}
+              className="rounded-full border border-white/20 bg-white/10 px-5 py-2 text-xs font-medium text-white/90 hover:bg-white hover:text-[#08090C]"
+            >
+              Choose Source Manually
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Apple TV More Info Modal */}
+      {infoModalOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Title Info"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-8 backdrop-blur-xl"
+          onClick={() => setInfoModalOpen(false)}
+        >
+          <div
+            className="apple-glass max-h-[82vh] w-full max-w-3xl space-y-5 overflow-y-auto rounded-3xl p-8"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-4">
+              <div>
+                <h3 className="text-2xl font-bold text-white">{meta.name}</h3>
+                <p className="mt-1 text-xs text-white/60">
+                  {[meta.releaseInfo, meta.runtime, meta.status, meta.imdbRating ? `IMDb ★ ${meta.imdbRating}` : null]
+                    .filter(Boolean)
+                    .join(" · ")}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setInfoModalOpen(false)}
+                className="rounded-full bg-white/10 px-4 py-1.5 text-xs font-semibold text-white hover:bg-white hover:text-[#08090C]"
+              >
+                Close
+              </button>
+            </div>
+            {meta.description && (
+              <p className="text-sm leading-relaxed text-white/80">{meta.description}</p>
+            )}
+            {meta.genres.length > 0 && (
+              <div className="flex flex-wrap gap-2">
+                {meta.genres.map((g) => (
+                  <span key={g} className="rounded-full bg-white/10 px-3 py-1 text-xs text-white/85">
+                    {g}
+                  </span>
+                ))}
+              </div>
+            )}
+            {meta.director.length > 0 && (
+              <p className="text-xs text-white/75">
+                <span className="font-semibold text-white">Director:</span> {meta.director.join(", ")}
+              </p>
+            )}
+            {meta.writer.length > 0 && (
+              <p className="text-xs text-white/75">
+                <span className="font-semibold text-white">Writers:</span> {meta.writer.join(", ")}
+              </p>
+            )}
+            {meta.cast.length > 0 && (
+              <div className="space-y-3 pt-2">
+                <p className="text-xs font-semibold uppercase tracking-wider text-white/60">Cast &amp; Characters</p>
+                <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
+                  {meta.cast.slice(0, 12).map((member) => (
+                    <div
+                      key={`${member.name}-${member.role ?? ""}`}
+                      className="flex items-center gap-3 rounded-2xl bg-white/[0.06] p-2.5"
+                    >
+                      {member.photo ? (
+                        <img
+                          src={optimizeImageUrl(member.photo, "poster") ?? member.photo}
+                          alt={member.name}
+                          className="h-11 w-11 shrink-0 rounded-full object-cover"
+                        />
+                      ) : (
+                        <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-white/15 text-xs font-bold text-white">
+                          {member.name.slice(0, 2).toUpperCase()}
+                        </div>
+                      )}
+                      <div className="min-w-0">
+                        <p className="truncate text-xs font-semibold text-white">{member.name}</p>
+                        {member.role && (
+                          <p className="truncate text-[11px] text-white/55">{member.role}</p>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
         </div>
       )}

@@ -4,12 +4,14 @@
 
 pub mod downloads;
 pub mod error;
+pub mod handoff;
 pub mod http_bridge;
 pub mod p2p;
 pub mod watch_party;
 
 pub use downloads::{DownloadEngine, DownloadTransferEvent, DownloadTransferRequest};
 pub use error::{EngineError, EngineResult};
+pub use handoff::{send_handoff_payload, HandoffManager, HandoffPayload, HandoffReceiverInfo};
 pub use http_bridge::{
     AsyncReadSeek, ImageCacheResolver, LocalFileRangeSource, LocalHttpBridge, RangeStreamSource,
 };

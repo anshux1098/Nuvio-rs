@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -29,6 +30,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
 import androidx.tv.material3.*
 import coil3.compose.AsyncImage
 import com.nuvio.tv.model.StreamItem
@@ -50,6 +52,9 @@ fun DetailScreen(app: NuvioAppState) {
     val settings by app.settings.collectAsState()
 
     val meta = state.meta
+    val resolvingInstant by app.resolvingInstantPlay.collectAsState()
+    var showInfoDialog by remember { mutableStateOf(false) }
+    var instantCurtainDismissed by remember { mutableStateOf(false) }
     val inLibrary = remember(library, state.id, state.mediaType) {
         library.any { it.contentId == state.id && it.contentType == state.mediaType }
     }
@@ -127,14 +132,24 @@ fun DetailScreen(app: NuvioAppState) {
                         modifier = Modifier.widthIn(max = 680.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        Text(
-                            text = meta?.name ?: state.initialTitle,
-                            fontSize = 34.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = NuvioColors.TextPrimary,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                        )
+                        val logoUrl = app.rust.resolveProxiedImageUrl(meta?.logo)
+                        if (!logoUrl.isNullOrBlank()) {
+                            AsyncImage(
+                                model = logoUrl,
+                                contentDescription = meta?.name ?: state.initialTitle,
+                                contentScale = ContentScale.Fit,
+                                modifier = Modifier.heightIn(max = 68.dp).widthIn(max = 340.dp),
+                            )
+                        } else {
+                            Text(
+                                text = meta?.name ?: state.initialTitle,
+                                fontSize = 34.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = NuvioColors.TextPrimary,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                         val infoLine = listOfNotNull(
                             meta?.releaseInfo,
                             meta?.runtime,
@@ -161,9 +176,16 @@ fun DetailScreen(app: NuvioAppState) {
                                 text = if (meta?.type == "series") "Play Episode" else "Play Best Stream",
                                 primary = true,
                                 leadingIcon = { Icon(Icons.Default.PlayArrow, null) },
-                                onClick = { app.playAutoSelectedFromDetail() },
+                                onClick = {
+                                    instantCurtainDismissed = false
+                                    app.playAutoSelectedFromDetail()
+                                },
                             )
                             if (meta != null) {
+                                TvActionButton(
+                                    text = "Info",
+                                    onClick = { showInfoDialog = true },
+                                )
                                 TvActionButton(
                                     text = if (inLibrary) "In Library" else "Add to Library",
                                     leadingIcon = {
@@ -400,6 +422,75 @@ fun DetailScreen(app: NuvioAppState) {
                                 imageUrl = app.rust.resolveProxiedImageUrl(rel.poster),
                                 onClick = { app.openDetail(rel.type, rel.id, rel.name, rel.poster) },
                             )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (resolvingInstant && settings.instantPlayMode && !instantCurtainDismissed && meta != null) {
+        Dialog(onDismissRequest = { instantCurtainDismissed = true }) {
+            Column(
+                modifier = Modifier
+                    .width(520.dp)
+                    .clip(RoundedCornerShape(22.dp))
+                    .background(NuvioColors.BgSurface)
+                    .border(1.5.dp, NuvioColors.BorderSubtle, RoundedCornerShape(22.dp))
+                    .padding(28.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(16.dp),
+            ) {
+                Text(meta.name, fontSize = 26.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                Text("Resolving best stream...", fontSize = 14.sp, color = NuvioColors.TextSecondary)
+                TvActionButton(
+                    text = "Choose Source Manually",
+                    onClick = { instantCurtainDismissed = true },
+                )
+            }
+        }
+    }
+
+    if (showInfoDialog && meta != null) {
+        Dialog(onDismissRequest = { showInfoDialog = false }) {
+            Column(
+                modifier = Modifier
+                    .width(680.dp)
+                    .clip(RoundedCornerShape(22.dp))
+                    .background(NuvioColors.BgSurface)
+                    .border(1.5.dp, NuvioColors.BorderSubtle, RoundedCornerShape(22.dp))
+                    .padding(24.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(meta.name, fontSize = 22.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                    TvActionButton("Close", primary = true, onClick = { showInfoDialog = false })
+                }
+                if (!meta.description.isNullOrBlank()) {
+                    Text(meta.description, fontSize = 14.sp, color = NuvioColors.TextSecondary)
+                }
+                if (meta.director.isNotEmpty()) {
+                    Text("Director: ${meta.director.joinToString(", ")}", fontSize = 13.sp, color = Color.White)
+                }
+                if (meta.cast.isNotEmpty()) {
+                    Text("Cast", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        itemsIndexed(meta.cast.take(10), key = { idx, c -> "${idx}_${c.name}_${c.role.orEmpty()}" }) { _, c ->
+                            Column(
+                                modifier = Modifier
+                                    .width(120.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(NuvioColors.BgCard)
+                                    .padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Text(c.name, fontSize = 12.sp, fontWeight = FontWeight.Bold, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                c.role?.let { Text(it, fontSize = 11.sp, color = NuvioColors.TextSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                            }
                         }
                     }
                 }

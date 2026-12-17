@@ -60,6 +60,7 @@ class NuvioExoPlayerEngine(
     private var tickerJob: Job? = null
     private var progressJob: Job? = null
     private var statsJob: Job? = null
+    private var smartRewindSubJob: Job? = null
 
     private var audioFocusRequest: AudioFocusRequest? = null
     private val noisyReceiver = object : BroadcastReceiver() {
@@ -123,8 +124,12 @@ class NuvioExoPlayerEngine(
                 buildUponParameters()
                     .setTunnelingEnabled(tv.tunnelingEnabled)
                     .apply {
-                        s.preferredAudioLang?.takeIf { it.isNotBlank() }?.let { setPreferredAudioLanguage(it) }
-                        s.preferredSubtitleLang?.takeIf { it.isNotBlank() }?.let { setPreferredTextLanguage(it) }
+                        val audioPref = target.preferredAudioLang?.takeIf { it.isNotBlank() }
+                            ?: s.preferredAudioLang?.takeIf { it.isNotBlank() }
+                        val subPref = target.preferredSubLang?.takeIf { it.isNotBlank() }
+                            ?: s.preferredSubtitleLang?.takeIf { it.isNotBlank() }
+                        audioPref?.let { setPreferredAudioLanguage(it) }
+                        subPref?.let { setPreferredTextLanguage(it) }
                     }
             )
         }
@@ -459,8 +464,11 @@ class NuvioExoPlayerEngine(
         broadcastWatchPartySync()
     }
 
-    fun seekTo(ms: Long) {
+    fun seekTo(ms: Long, triggerSmartRewind: Boolean = false) {
         val exo = player ?: return
+        if (triggerSmartRewind) {
+            triggerSmartRewindSubtitles()
+        }
         val clamped = ms.coerceIn(0L, exo.duration.takeIf { it > 0 } ?: Long.MAX_VALUE)
         exo.seekTo(clamped)
         snapshot.value = snapshot.value.copy(positionMs = clamped)
@@ -469,7 +477,64 @@ class NuvioExoPlayerEngine(
 
     fun seekRelative(deltaMs: Long) {
         val exo = player ?: return
-        seekTo(exo.currentPosition + deltaMs)
+        seekTo(exo.currentPosition + deltaMs, triggerSmartRewind = deltaMs < 0L)
+    }
+
+    private fun applyTemporarySubtitle(track: TvTrackInfo?) {
+        val exo = player ?: return
+        val builder = exo.trackSelectionParameters.buildUpon()
+        if (track == null) {
+            builder.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+        } else {
+            builder.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+            val group = exo.currentTracks.groups.getOrNull(track.groupIndex)
+            if (group != null) {
+                builder.setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, track.trackIndex))
+            }
+        }
+        exo.trackSelectionParameters = builder.build()
+    }
+
+    private fun cancelSmartRewindSubtitles() {
+        smartRewindSubJob?.cancel()
+        smartRewindSubJob = null
+        if (snapshot.value.smartRewindSubActive) {
+            snapshot.value = snapshot.value.copy(smartRewindSubActive = false)
+        }
+    }
+
+    private fun triggerSmartRewindSubtitles() {
+        if (!app.settings.value.smartRewindSubtitles) return
+        val cur = snapshot.value
+        if (cur.smartRewindSubActive) {
+            // Extend the 15s window on repeated rewinds
+            smartRewindSubJob?.cancel()
+            smartRewindSubJob = scope.launch {
+                delay(15_000L)
+                if (snapshot.value.smartRewindSubActive) {
+                    applyTemporarySubtitle(null)
+                    snapshot.value = snapshot.value.copy(smartRewindSubActive = false)
+                }
+            }
+            return
+        }
+        val alreadyOn = cur.subtitleTracks.any { it.selected } || cur.activeAddonSubUrl != null
+        if (alreadyOn || cur.subtitleTracks.isEmpty()) return
+        val prefLang = app.settings.value.preferredSubtitleLang?.lowercase()
+        val chosen = cur.subtitleTracks.firstOrNull {
+            !prefLang.isNullOrBlank() && (it.language?.lowercase()?.contains(prefLang) == true || it.label.lowercase().contains(prefLang))
+        } ?: cur.subtitleTracks.first()
+
+        applyTemporarySubtitle(chosen)
+        snapshot.value = snapshot.value.copy(smartRewindSubActive = true)
+        smartRewindSubJob?.cancel()
+        smartRewindSubJob = scope.launch {
+            delay(15_000L)
+            if (snapshot.value.smartRewindSubActive) {
+                applyTemporarySubtitle(null)
+                snapshot.value = snapshot.value.copy(smartRewindSubActive = false)
+            }
+        }
     }
 
     fun skipActiveSegment() {
@@ -506,6 +571,7 @@ class NuvioExoPlayerEngine(
 
     fun selectInternalSubtitle(track: TvTrackInfo?) {
         val exo = player ?: return
+        cancelSmartRewindSubtitles()
         val builder = exo.trackSelectionParameters.buildUpon()
         if (track == null) {
             builder.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
@@ -535,6 +601,7 @@ class NuvioExoPlayerEngine(
 
     fun selectAddonSubtitle(url: String) {
         val exo = player ?: return
+        cancelSmartRewindSubtitles()
         val pos = exo.currentPosition
         val wasPlaying = exo.playWhenReady
         snapshot.value = snapshot.value.copy(activeAddonSubUrl = url)
@@ -625,34 +692,42 @@ class NuvioExoPlayerEngine(
 
     fun playNextEpisode() {
         val nextEp = currentTarget.episodesQueue.firstOrNull() ?: return
-        val remainingQueue = currentTarget.episodesQueue.drop(1)
+        playEpisodeFromQueue(nextEp)
+    }
+
+    fun playEpisodeFromQueue(targetEp: NextEpisodeTargetInfo) {
+        val idx = currentTarget.episodesQueue.indexOfFirst { it.videoId == targetEp.videoId }
+        val remainingQueue = if (idx >= 0) currentTarget.episodesQueue.drop(idx + 1) else currentTarget.episodesQueue
         scope.launch {
-            app.showToast("Loading ${nextEp.title}...")
+            app.showToast("Loading ${targetEp.title}...")
             val groups = runCatching {
-                app.rust.fetchStreamsProgressive(java.util.UUID.randomUUID().toString(), currentTarget.contentType, nextEp.videoId)
+                app.rust.fetchStreamsProgressive(java.util.UUID.randomUUID().toString(), currentTarget.contentType, targetEp.videoId)
             }.getOrDefault(emptyList())
             val flat = groups.flatMap { it.streams }
             val picked = flat.firstOrNull {
                 currentTarget.preferredBingeGroup != null && it.behaviorHints?.bingeGroup == currentTarget.preferredBingeGroup
             } ?: flat.firstOrNull()
             if (picked == null) {
-                app.showToast("No stream found for next episode")
+                app.showToast("No stream found for ${targetEp.title}")
                 return@launch
             }
             val nextTarget = app.resolveStreamToLaunchTarget(
                 stream = picked,
                 fallbacks = flat.filter { it !== picked },
                 title = currentTarget.title,
-                subtitle = "S${nextEp.seasonNumber ?: 1}E${nextEp.episodeNumber ?: 1} • ${nextEp.title}",
+                subtitle = "S${targetEp.seasonNumber ?: 1}E${targetEp.episodeNumber ?: 1} • ${targetEp.title}",
                 contentId = currentTarget.contentId,
                 contentType = currentTarget.contentType,
-                videoId = nextEp.videoId,
+                videoId = targetEp.videoId,
                 imdbId = currentTarget.imdbId,
                 poster = currentTarget.poster,
-                backdrop = nextEp.backdrop ?: currentTarget.backdrop,
-                seasonNumber = nextEp.seasonNumber,
-                episodeNumber = nextEp.episodeNumber,
-                episodeTitle = nextEp.title,
+                backdrop = targetEp.backdrop ?: currentTarget.backdrop,
+                logo = currentTarget.logo,
+                cast = currentTarget.cast,
+                plot = currentTarget.plot,
+                seasonNumber = targetEp.seasonNumber,
+                episodeNumber = targetEp.episodeNumber,
+                episodeTitle = targetEp.title,
                 resumePositionMs = 0L,
                 episodesQueue = remainingQueue,
             ) ?: return@launch
@@ -681,6 +756,9 @@ class NuvioExoPlayerEngine(
                 imdbId = currentTarget.imdbId,
                 poster = currentTarget.poster,
                 backdrop = currentTarget.backdrop,
+                logo = currentTarget.logo,
+                cast = currentTarget.cast,
+                plot = currentTarget.plot,
                 seasonNumber = currentTarget.seasonNumber,
                 episodeNumber = currentTarget.episodeNumber,
                 episodeTitle = currentTarget.episodeTitle,
@@ -776,6 +854,7 @@ class NuvioExoPlayerEngine(
         tickerJob?.cancel()
         progressJob?.cancel()
         statsJob?.cancel()
+        smartRewindSubJob?.cancel()
         scope.cancel()
         DisplayFrameRateHelper.restoreDefaultMode(activity)
         runCatching { context.unregisterReceiver(noisyReceiver) }

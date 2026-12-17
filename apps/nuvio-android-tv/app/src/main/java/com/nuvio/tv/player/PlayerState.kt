@@ -44,6 +44,7 @@ data class PlayerUiSnapshot(
     val audioDelayMs: Long = 0L,
     val nightMode: Boolean = false,
     val dialogueBoost: Boolean = false,
+    val smartRewindSubActive: Boolean = false,
     val picture: PictureAdjustments = PictureAdjustments(),
     val sleepTimerRemainingSec: Int = 0,
     val audioTracks: List<TvTrackInfo> = emptyList(),

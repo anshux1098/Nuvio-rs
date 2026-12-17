@@ -8,15 +8,17 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use nuvio_core::addon::normalize_manifest_url;
 use nuvio_core::{
-    merge_skip_segments, AddonAggregator, AddonClient, AddonStreamGroup, AddonSubtitleGroup,
-    AddonTarget, AniSkipClient, CatalogResponse, DiscordActivityInput, HomeCatalogSummary,
-    IntroDbClient, Manifest, MetaPreview, MetaResponse, SearchAddonGroup, SkipSegment,
-    TraktClient, TraktDeviceCode, TraktHistoryPush, TraktScrobbleAction, TraktScrobbleService,
+    build_mood_rows, build_top_ten_picks, merge_skip_segments, pick_surprise_me, AddonAggregator,
+    AddonClient, AddonStreamGroup, AddonSubtitleGroup, AddonTarget, AniSkipClient, CatalogResponse,
+    DiscordActivityInput, HomeCatalogSummary, IntroDbClient, Manifest, MetaPreview, MetaResponse,
+    MoodShelf, RankedPick, SearchAddonGroup, SkipSegment, SurprisePick, TraktClient,
+    TraktDeviceCode, TraktHistoryPush, TraktScrobbleAction, TraktScrobbleService,
     TraktSessionTokens, TraktSyncEpisodeTarget, TraktSyncReport, TraktSyncShowTarget,
     TraktTokenPollResult, TraktWatchlistPush, DEFAULT_DISCORD_CLIENT_ID,
 };
 use nuvio_engine::{
-    DownloadEngine, DownloadTransferEvent, DownloadTransferRequest, EngineError, EngineResult,
+    send_handoff_payload, DownloadEngine, DownloadTransferEvent, DownloadTransferRequest,
+    EngineError, EngineResult, HandoffManager, HandoffPayload, HandoffReceiverInfo,
     ImageCacheResolver, LocalFileRangeSource, LocalHttpBridge, P2pStartRequest, TorrentEngine,
     TorrentStats, WatchPartyManager, WatchPartyStatus, WatchPartySyncPayload, WatchPartyUiEvent,
 };
@@ -50,6 +52,7 @@ pub const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
 pub const STREAMS_CHUNK_EVENT: &str = "nuvio://streams-chunk";
 pub const DOWNLOADS_UPDATED_EVENT: &str = "nuvio://downloads-updated";
 pub const WATCH_PARTY_EVENT: &str = "nuvio://watch-party";
+pub const HANDOFF_RECEIVED_EVENT: &str = "nuvio://handoff-received";
 
 fn hash_url_hex(url: &str) -> String {
     let mut h1: u64 = 0xcbf29ce484222325;
@@ -302,6 +305,9 @@ pub struct AppState {
     download_events_rx: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<DownloadTransferEvent>>>,
     watch_party: WatchPartyManager,
     watch_party_events_rx: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<WatchPartyUiEvent>>>,
+    handoff: HandoffManager,
+    handoff_tx: tokio::sync::mpsc::UnboundedSender<HandoffPayload>,
+    handoff_events_rx: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<HandoffPayload>>>,
 }
 
 impl AppState {
@@ -336,6 +342,7 @@ impl AppState {
         );
         let (download_engine, dl_rx) = DownloadEngine::new();
         let (watch_party, wp_rx) = WatchPartyManager::new();
+        let (handoff_tx, handoff_rx) = tokio::sync::mpsc::unbounded_channel();
         let addon_client = AddonClient::new();
         Ok(Self {
             addon_aggregator: AddonAggregator::new(addon_client.clone()),
@@ -359,6 +366,9 @@ impl AppState {
             download_events_rx: Mutex::new(Some(dl_rx)),
             watch_party,
             watch_party_events_rx: Mutex::new(Some(wp_rx)),
+            handoff: HandoffManager::default(),
+            handoff_tx,
+            handoff_events_rx: Mutex::new(Some(handoff_rx)),
         })
     }
 
@@ -475,6 +485,15 @@ impl AppState {
                     }
                 });
             }
+            let ho_rx_opt = state.handoff_events_rx.lock().await.take();
+            if let Some(mut ho_rx) = ho_rx_opt {
+                let ho_app = app_handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    while let Some(payload) = ho_rx.recv().await {
+                        let _ = ho_app.emit_to("main", HANDOFF_RECEIVED_EVENT, &payload);
+                    }
+                });
+            }
         });
     }
 
@@ -508,6 +527,7 @@ impl AppState {
     pub async fn shutdown(&self) {
         self.download_engine.cancel_all().await;
         self.watch_party.leave().await;
+        self.handoff.stop_receiver().await;
         let guard = self.p2p_runtime.lock().await;
         if let Some(ref rt) = *guard {
             let _ = rt.engine.stop_all().await;
@@ -3389,6 +3409,65 @@ pub async fn watch_party_chat(state: State<'_, AppState>, text: String) -> Resul
 pub async fn watch_party_leave(state: State<'_, AppState>) -> Result<(), String> {
     state.watch_party.leave().await;
     Ok(())
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HomeDiscoveryFeed {
+    pub top_ten: Vec<RankedPick>,
+    pub mood_rows: Vec<MoodShelf>,
+    pub surprise_pick: Option<SurprisePick>,
+}
+
+#[tauri::command]
+pub async fn home_discovery_feed(
+    items: Vec<MetaPreview>,
+    watched_keys: Vec<String>,
+    preferred_genres: Option<Vec<String>>,
+    seed: Option<usize>,
+) -> Result<HomeDiscoveryFeed, String> {
+    let watched_set: std::collections::HashSet<String> = watched_keys.into_iter().collect();
+    let genres = preferred_genres.unwrap_or_default();
+    let top_ten = build_top_ten_picks(&items);
+    let mood_rows = build_mood_rows(&items);
+    let surprise_pick = pick_surprise_me(&items, &watched_set, &genres, seed.unwrap_or(0));
+    Ok(HomeDiscoveryFeed {
+        top_ten,
+        mood_rows,
+        surprise_pick,
+    })
+}
+
+#[tauri::command]
+pub async fn handoff_start_receiver(
+    state: State<'_, AppState>,
+) -> Result<HandoffReceiverInfo, String> {
+    state
+        .handoff
+        .start_receiver(state.handoff_tx.clone())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn handoff_stop_receiver(state: State<'_, AppState>) -> Result<bool, String> {
+    state.handoff.stop_receiver().await;
+    Ok(true)
+}
+
+#[tauri::command]
+pub async fn handoff_status(
+    state: State<'_, AppState>,
+) -> Result<Option<HandoffReceiverInfo>, String> {
+    Ok(state.handoff.status().await)
+}
+
+#[tauri::command]
+pub async fn handoff_send(target_url: String, payload: HandoffPayload) -> Result<bool, String> {
+    send_handoff_payload(&target_url, payload)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(true)
 }
 
 #[cfg(test)]

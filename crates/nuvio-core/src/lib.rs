@@ -6,6 +6,7 @@ pub mod addon;
 pub mod aggregator;
 pub mod aniskip;
 pub mod discord;
+pub mod discovery;
 pub mod error;
 pub(crate) mod http;
 pub mod introdb;
@@ -27,6 +28,10 @@ pub use discord::{
     build_handshake_payload, build_set_activity_payload, encode_ipc_frame, DiscordActivityInput,
     DEFAULT_DISCORD_CLIENT_ID, DISCORD_OPCODE_CLOSE, DISCORD_OPCODE_FRAME,
     DISCORD_OPCODE_HANDSHAKE,
+};
+pub use discovery::{
+    build_mood_rows, build_top_ten_picks, compute_reason_label, pick_surprise_me, MoodShelf,
+    RankedPick, SurprisePick,
 };
 pub use error::{CoreError, CoreResult};
 pub use introdb::{parse_introdb_segments_json, IntroDbClient, SkipSegment, SkipSegmentKind};

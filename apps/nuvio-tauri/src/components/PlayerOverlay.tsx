@@ -41,6 +41,7 @@ import {
   findNextEpisode,
   resolveEpisodeIdentity,
 } from "../utils/episodes";
+import { optimizeImageUrl } from "../utils/imageUrl";
 
 const SAMPLE_HLS_URL = "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8";
 const HUD_IDLE_HIDE_MS = 3500;
@@ -65,6 +66,8 @@ type ActivePopover =
   | "sleep"
   | "speed"
   | "aspect"
+  | "insight"
+  | "handoff"
   | null;
 const HOLD_TO_SPEED_MS = 220;
 const HOLD_TO_SPEED_RATE = 2.0;
@@ -1716,6 +1719,144 @@ export function PlayerOverlay({
     [sendCommand]
   );
 
+  const [smartRewindSubBadge, setSmartRewindSubBadge] = useState(false);
+  const smartRewindTimerRef = useRef<number | null>(null);
+  const [trickPlayRate, setTrickPlayRate] = useState<number | null>(null);
+  const trickPlayTimerRef = useRef<number | null>(null);
+  const trickPlayActiveRef = useRef(false);
+  const trickPlayBaseSpeedRef = useRef<number>(1.0);
+  const [handoffTargetUrl, setHandoffTargetUrl] = useState<string>(
+    () => window.localStorage.getItem("nuvio_handoff_target_url") ?? ""
+  );
+  const [handoffStatusMsg, setHandoffStatusMsg] = useState<string | null>(null);
+
+  const cancelSmartRewindSubtitles = useCallback(() => {
+    if (smartRewindTimerRef.current) {
+      window.clearTimeout(smartRewindTimerRef.current);
+      smartRewindTimerRef.current = null;
+    }
+    setSmartRewindSubBadge(false);
+  }, []);
+
+  const triggerSmartRewindSubtitles = useCallback(() => {
+    if (!settings.smart_rewind_subtitles) return;
+    const snap = snapshotRef.current;
+    // If Smart Rewind is already active, simply extend the 15s window
+    if (smartRewindTimerRef.current !== null) {
+      window.clearTimeout(smartRewindTimerRef.current);
+      smartRewindTimerRef.current = window.setTimeout(() => {
+        smartRewindTimerRef.current = null;
+        setSmartRewindSubBadge(false);
+        void sendCommand({ type: "select_subtitle_track", track_id: null });
+      }, 15_000);
+      return;
+    }
+    if (snap.active_sub_id !== null || snap.subtitle_tracks.length === 0) return;
+    const prefLang = settings.preferred_subtitle_lang?.toLowerCase();
+    const chosen =
+      (prefLang
+        ? snap.subtitle_tracks.find(
+            (t) =>
+              t.language?.toLowerCase().includes(prefLang) ||
+              t.title?.toLowerCase().includes(prefLang)
+          )
+        : null) ?? snap.subtitle_tracks[0];
+    if (!chosen) return;
+
+    void sendCommand({ type: "select_subtitle_track", track_id: chosen.id });
+    setSmartRewindSubBadge(true);
+    smartRewindTimerRef.current = window.setTimeout(() => {
+      smartRewindTimerRef.current = null;
+      setSmartRewindSubBadge(false);
+      void sendCommand({ type: "select_subtitle_track", track_id: null });
+    }, 15_000);
+  }, [sendCommand, settings.preferred_subtitle_lang, settings.smart_rewind_subtitles]);
+
+  const stopTrickPlayCycle = useCallback(() => {
+    if (trickPlayTimerRef.current) {
+      window.clearInterval(trickPlayTimerRef.current);
+      trickPlayTimerRef.current = null;
+    }
+    if (trickPlayActiveRef.current) {
+      trickPlayActiveRef.current = false;
+      setTrickPlayRate(null);
+      void sendCommand({ type: "set_speed", speed: trickPlayBaseSpeedRef.current });
+    }
+  }, [sendCommand]);
+
+  const startTrickPlayCycle = useCallback(() => {
+    if (trickPlayActiveRef.current || holdTriggeredRef.current) return;
+    trickPlayActiveRef.current = true;
+    trickPlayBaseSpeedRef.current = snapshotRef.current.speed || 1.0;
+    const rates = [2, 3, 4];
+    let step = 0;
+    setTrickPlayRate(rates[0]);
+    void sendCommand({ type: "set_speed", speed: rates[0] });
+    trickPlayTimerRef.current = window.setInterval(() => {
+      step += 1;
+      if (step >= rates.length) {
+        if (trickPlayTimerRef.current) {
+          window.clearInterval(trickPlayTimerRef.current);
+          trickPlayTimerRef.current = null;
+        }
+        return;
+      }
+      setTrickPlayRate(rates[step]);
+      void sendCommand({ type: "set_speed", speed: rates[step] });
+    }, 900);
+  }, [sendCommand]);
+
+  const handleSendHandoff = useCallback(async () => {
+    const clean = handoffTargetUrl.trim();
+    if (!clean) {
+      setHandoffStatusMsg("Enter your TV's Handoff URL (Settings → LAN Handoff on TV)");
+      return;
+    }
+    if (
+      target.url.startsWith("http://127.0.0.1") ||
+      target.url.startsWith("http://localhost") ||
+      target.url.startsWith("file://")
+    ) {
+      setHandoffStatusMsg("P2P / local loopback streams cannot be beamed over LAN — use a direct/debrid HTTP stream.");
+      return;
+    }
+    window.localStorage.setItem("nuvio_handoff_target_url", clean);
+    setHandoffStatusMsg("Beaming playback to device...");
+    try {
+      const snap = snapshotRef.current;
+      await invoke("handoff_send", {
+        targetUrl: clean,
+        payload: {
+          url: target.url,
+          headers: target.headers ?? {},
+          title: target.title,
+          subtitle: target.subtitle ?? null,
+          contentId: target.contentId,
+          contentType: target.contentType,
+          videoId: target.videoId,
+          imdbId: target.imdbId ?? null,
+          poster: target.poster ?? null,
+          backdrop: target.backdrop ?? null,
+          seasonNumber: target.seasonNumber ?? null,
+          episodeNumber: target.episodeNumber ?? null,
+          episodeTitle: target.episodeTitle ?? null,
+          positionMs: Math.max(0, Math.round(snap.position_sec * 1000)),
+          audioLang:
+            snap.audio_tracks.find((t) => t.id === snap.active_audio_id)?.language ?? null,
+          subLang:
+            snap.subtitle_tracks.find((t) => t.id === snap.active_sub_id)?.language ?? null,
+          sentAtMs: Date.now(),
+        },
+      });
+      setHandoffStatusMsg("Beamed! Playback handed off.");
+      if (!snap.paused) {
+        void sendCommand({ type: "toggle_pause" });
+      }
+    } catch (err) {
+      setHandoffStatusMsg(typeof err === "string" ? err : "Handoff failed");
+    }
+  }, [handoffTargetUrl, sendCommand, target]);
+
   const togglePopover = useCallback(
     (which: ActivePopover) => {
       resetIdleTimer();
@@ -2288,18 +2429,26 @@ export function PlayerOverlay({
           resetIdleTimer();
           beginHoldToSpeed();
         }
-      } else if (event.code === "ArrowLeft") {
+      } else if (event.code === "ArrowLeft" && activePopoverRef.current === null) {
         event.preventDefault();
         resetIdleTimer();
+        triggerSmartRewindSubtitles();
         void sendCommand({ type: "seek_relative", delta_sec: -10 }).then((next) => {
           if (next) broadcastWatchPartySync(next, next.paused, next.position_sec);
         });
-      } else if (event.code === "ArrowRight") {
+      } else if (event.code === "ArrowRight" && activePopoverRef.current === null) {
         event.preventDefault();
         resetIdleTimer();
-        void sendCommand({ type: "seek_relative", delta_sec: 10 }).then((next) => {
-          if (next) broadcastWatchPartySync(next, next.paused, next.position_sec);
-        });
+        if (event.repeat) {
+          startTrickPlayCycle();
+        } else {
+          void sendCommand({ type: "seek_relative", delta_sec: 10 }).then((next) => {
+            if (next) broadcastWatchPartySync(next, next.paused, next.position_sec);
+          });
+        }
+      } else if (event.code === "ArrowDown" && activePopoverRef.current === null) {
+        event.preventDefault();
+        togglePopover("insight");
       } else if (event.key === "m" || event.key === "M") {
         event.preventDefault();
         resetIdleTimer();
@@ -2364,6 +2513,9 @@ export function PlayerOverlay({
       if (isTextEditable(el)) {
         return;
       }
+      if (event.code === "ArrowRight") {
+        stopTrickPlayCycle();
+      }
       if (event.code === "Space") {
         event.preventDefault();
         const wasHoldSpeed = endHoldToSpeed();
@@ -2378,6 +2530,7 @@ export function PlayerOverlay({
     };
 
     const onGlobalPointerEnd = () => {
+      stopTrickPlayCycle();
       if (endHoldToSpeed()) {
         suppressNextCenterClickRef.current = true;
       }
@@ -2395,6 +2548,10 @@ export function PlayerOverlay({
       window.removeEventListener("pointercancel", onGlobalPointerEnd);
       window.removeEventListener("blur", onGlobalPointerEnd);
       endHoldToSpeed();
+      stopTrickPlayCycle();
+      if (smartRewindTimerRef.current) {
+        window.clearTimeout(smartRewindTimerRef.current);
+      }
     };
   }, [
     beginHoldToSpeed,
@@ -2411,8 +2568,11 @@ export function PlayerOverlay({
     onReplaceTarget,
     resetIdleTimer,
     sendCommand,
+    startTrickPlayCycle,
+    stopTrickPlayCycle,
     targetVideoId,
     togglePopover,
+    triggerSmartRewindSubtitles,
   ]);
 
   const flattenedSources: FlattenedSourceOption[] = [];
@@ -2477,13 +2637,33 @@ export function PlayerOverlay({
         </button>
 
         <div className="min-w-0 flex-1" data-tauri-drag-region={miniMode ? true : undefined}>
-          <p className="truncate text-sm font-semibold tracking-tight text-white drop-shadow">
-            {target.title}
-          </p>
+          {target.logo && !miniMode ? (
+            <img
+              src={target.logo}
+              alt={target.title}
+              className="max-h-9 max-w-[220px] object-contain object-left drop-shadow-lg"
+            />
+          ) : (
+            <p className="truncate text-sm font-semibold tracking-tight text-white drop-shadow">
+              {target.title}
+            </p>
+          )}
           {target.subtitle && !miniMode && (
             <p className="truncate text-xs text-white/70">{target.subtitle}</p>
           )}
         </div>
+
+        {smartRewindSubBadge && !miniMode && (
+          <div className="apple-glass rounded-full border border-white/25 px-3.5 py-1 text-[11px] font-semibold text-white">
+            CC Smart Rewind (15s)
+          </div>
+        )}
+
+        {trickPlayRate !== null && !miniMode && (
+          <div className="rounded-full bg-white px-4 py-1 text-xs font-bold text-[#08090C] shadow-xl">
+            ⏩ {trickPlayRate}x
+          </div>
+        )}
 
         {p2pStats && !miniMode && (
           <div className="apple-glass rounded-full px-3.5 py-1.5 font-mono text-[11px] text-[#8CC8FF]">
@@ -2984,6 +3164,7 @@ export function PlayerOverlay({
                 <button
                   type="button"
                   onClick={() => {
+                    cancelSmartRewindSubtitles();
                     void sendCommand({ type: "select_subtitle_track", track_id: null }).then(
                       (next) => {
                         if (next) {
@@ -3023,6 +3204,7 @@ export function PlayerOverlay({
                       key={`track-${t.id}`}
                       type="button"
                       onClick={() => {
+                        cancelSmartRewindSubtitles();
                         void sendCommand({ type: "select_subtitle_track", track_id: t.id }).then(
                           (next) => {
                             if (next) {
@@ -3074,6 +3256,7 @@ export function PlayerOverlay({
                           key={`addon-${idx}`}
                           type="button"
                           onClick={() => {
+                            cancelSmartRewindSubtitles();
                             void sendCommand({
                               type: "add_external_subtitle",
                               url: entry.sub.url,
@@ -4063,6 +4246,32 @@ export function PlayerOverlay({
 
               <button
                 type="button"
+                onClick={() => togglePopover("insight")}
+                className={`rounded-full px-3.5 py-1.5 text-xs font-medium transition ${
+                  activePopover === "insight"
+                    ? "bg-white text-[#08090C]"
+                    : "bg-white/[0.08] text-white/85 hover:bg-white/[0.16]"
+                }`}
+                title="InSight Cast & Info (Down Arrow)"
+              >
+                InSight
+              </button>
+
+              <button
+                type="button"
+                onClick={() => togglePopover("handoff")}
+                className={`rounded-full px-3.5 py-1.5 text-xs font-medium transition ${
+                  activePopover === "handoff"
+                    ? "bg-white text-[#08090C]"
+                    : "bg-white/[0.08] text-white/85 hover:bg-white/[0.16]"
+                }`}
+                title="Send Playback to Nuvio TV on LAN"
+              >
+                Handoff
+              </button>
+
+              <button
+                type="button"
                 onClick={() => togglePopover("watch_party")}
                 className={`flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-medium transition ${
                   activePopover === "watch_party"
@@ -4131,6 +4340,96 @@ export function PlayerOverlay({
           </div>
         </div>
       </footer>
+
+      {/* Apple TV InSight / Cast Bottom Drawer */}
+      {activePopover === "insight" && !miniMode && (
+        <div className="apple-glass fixed inset-x-10 bottom-28 z-40 max-h-[46vh] overflow-y-auto rounded-3xl p-6 shadow-2xl">
+          <div className="mb-3 flex items-center justify-between">
+            <div>
+              <p className="text-[11px] font-bold uppercase tracking-wider text-white/55">
+                InSight · Cast &amp; Info
+              </p>
+              <h3 className="text-lg font-bold text-white">{target.title}</h3>
+            </div>
+            <button
+              type="button"
+              onClick={() => setActivePopover(null)}
+              className="rounded-full bg-white/10 px-3.5 py-1 text-xs text-white hover:bg-white hover:text-[#08090C]"
+            >
+              Close
+            </button>
+          </div>
+          {target.plot && (
+            <p className="mb-4 max-w-3xl text-xs leading-relaxed text-white/75">{target.plot}</p>
+          )}
+          {target.cast && target.cast.length > 0 ? (
+            <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 md:grid-cols-5">
+              {target.cast.slice(0, 10).map((c) => (
+                <div
+                  key={`${c.name}-${c.role ?? ""}`}
+                  className="flex items-center gap-2.5 rounded-2xl bg-white/[0.06] p-2"
+                >
+                  {c.photo ? (
+                    <img
+                      src={optimizeImageUrl(c.photo, "poster") ?? c.photo}
+                      alt={c.name}
+                      className="h-10 w-10 shrink-0 rounded-full object-cover"
+                    />
+                  ) : (
+                    <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-white/15 text-xs font-bold text-white">
+                      {c.name.slice(0, 2).toUpperCase()}
+                    </div>
+                  )}
+                  <div className="min-w-0">
+                    <p className="truncate text-xs font-semibold text-white">{c.name}</p>
+                    {c.role && <p className="truncate text-[10px] text-white/55">{c.role}</p>}
+                  </div>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <p className="text-xs text-white/55">No cast credits provided by metadata addon.</p>
+          )}
+        </div>
+      )}
+
+      {/* Cross-Device LAN Handoff Popover */}
+      {activePopover === "handoff" && !miniMode && (
+        <div className="apple-glass fixed right-8 bottom-28 z-40 w-80 space-y-3 rounded-3xl p-5 shadow-2xl">
+          <div className="flex items-center justify-between">
+            <p className="text-xs font-bold uppercase tracking-wider text-white">
+              LAN Playback Handoff
+            </p>
+            <button
+              type="button"
+              onClick={() => setActivePopover(null)}
+              className="text-xs text-white/60 hover:text-white"
+            >
+              ✕
+            </button>
+          </div>
+          <p className="text-[11px] text-white/65">
+            Beam this stream and exact timestamp to Nuvio Android TV or another Desktop on your Wi-Fi.
+          </p>
+          <input
+            type="text"
+            value={handoffTargetUrl}
+            onChange={(e) => setHandoffTargetUrl(e.target.value)}
+            placeholder="http://192.168.1.50:PORT/handoff"
+            className="w-full rounded-xl border border-white/15 bg-black/50 px-3 py-2 text-xs text-white placeholder-white/40 outline-none focus:border-white"
+          />
+          <button
+            type="button"
+            onClick={() => void handleSendHandoff()}
+            className="apple-pill-cta w-full rounded-full py-2 text-xs font-bold"
+          >
+            Beam to Device Now
+          </button>
+          {handoffStatusMsg && (
+            <p className="text-[11px] text-white/80">{handoffStatusMsg}</p>
+          )}
+        </div>
+      )}
     </div>
   );
 }

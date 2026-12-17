@@ -138,6 +138,12 @@ export function SettingsView({
 
   // Diagnostics & Updater
   const [diagSummary, setDiagSummary] = useState<DiagnosticsSummary | null>(null);
+  const [handoffInfo, setHandoffInfo] = useState<{ receiveUrl: string; port: number } | null>(null);
+  useEffect(() => {
+    void invoke<{ receiveUrl: string; port: number } | null>("handoff_status")
+      .then((info) => setHandoffInfo(info))
+      .catch(() => {});
+  }, []);
   const [diagStatusMsg, setDiagStatusMsg] = useState<string | null>(null);
   const [checkingUpdates, setCheckingUpdates] = useState(false);
   const [installingUpdate, setInstallingUpdate] = useState(false);
@@ -686,6 +692,166 @@ export function SettingsView({
                       <option value="software">Software Decode (CPU Fallback)</option>
                     </select>
                   </label>
+                </div>
+
+                <div className="flex items-center justify-between gap-4 px-6 py-4">
+                  <div>
+                    <p className="text-xs font-medium text-white/90">
+                      Immersive Hover/Focus Preview Timing
+                    </p>
+                    <p className="text-[11px] text-white/50">
+                      Choose how quickly the focused backdrop &amp; trailer preview appear on Home.
+                    </p>
+                  </div>
+                  <select
+                    value={draft.hover_preview_mode ?? "fast"}
+                    onChange={(e) => {
+                      setDraft((prev) => ({
+                        ...prev,
+                        hover_preview_mode: e.target.value,
+                      }));
+                      setSaveMessage(null);
+                    }}
+                    className="rounded-xl border border-white/[0.12] bg-[#08090C] px-3 py-1.5 text-xs text-white outline-none focus:border-white"
+                  >
+                    <option value="fast">Fast (0.5s info · 3s trailer)</option>
+                    <option value="cinema">Cinema (10s info · 30s trailer)</option>
+                    <option value="off">Off (Still artwork only)</option>
+                  </select>
+                </div>
+
+                <div className="flex items-center justify-between gap-4 px-6 py-4">
+                  <div>
+                    <p className="text-xs font-medium text-white/90">Preview Autoplay Sound</p>
+                    <p className="text-[11px] text-white/50">
+                      Play audio during Home trailer previews (off = muted by default).
+                    </p>
+                  </div>
+                  <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-white/80">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(draft.hover_preview_sound)}
+                      onChange={(e) => {
+                        setDraft((prev) => ({
+                          ...prev,
+                          hover_preview_sound: e.target.checked,
+                        }));
+                        setSaveMessage(null);
+                      }}
+                      className="h-4 w-4 accent-white"
+                    />
+                    <span>{draft.hover_preview_sound ? "Sound On" : "Muted"}</span>
+                  </label>
+                </div>
+
+                <div className="flex items-center justify-between gap-4 px-6 py-4">
+                  <div>
+                    <p className="text-xs font-medium text-white/90">
+                      Smart Rewind Subtitles (&ldquo;What Did They Say?&rdquo;)
+                    </p>
+                    <p className="text-[11px] text-white/50">
+                      Temporarily enable subtitles for 15 seconds when skipping back 10s while subtitles are off.
+                    </p>
+                  </div>
+                  <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-white/80">
+                    <input
+                      type="checkbox"
+                      checked={draft.smart_rewind_subtitles ?? true}
+                      onChange={(e) => {
+                        setDraft((prev) => ({
+                          ...prev,
+                          smart_rewind_subtitles: e.target.checked,
+                        }));
+                        setSaveMessage(null);
+                      }}
+                      className="h-4 w-4 accent-white"
+                    />
+                    <span>{draft.smart_rewind_subtitles ?? true ? "Enabled" : "Off"}</span>
+                  </label>
+                </div>
+
+                <div className="flex items-center justify-between gap-4 px-6 py-4">
+                  <div>
+                    <p className="text-xs font-medium text-white/90">
+                      Apple TV Instant-Play Curtain
+                    </p>
+                    <p className="text-[11px] text-white/50">
+                      Show a full-bleed ClearLogo curtain while auto-resolving the best stream on Play.
+                    </p>
+                  </div>
+                  <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-white/80">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(draft.instant_play_mode)}
+                      onChange={(e) => {
+                        setDraft((prev) => ({
+                          ...prev,
+                          instant_play_mode: e.target.checked,
+                        }));
+                        setSaveMessage(null);
+                      }}
+                      className="h-4 w-4 accent-white"
+                    />
+                    <span>{draft.instant_play_mode ? "Enabled" : "Pro Picker"}</span>
+                  </label>
+                </div>
+
+                <div className="flex items-center justify-between gap-4 px-6 py-4">
+                  <div>
+                    <p className="text-xs font-medium text-white/90">Dynamic Ambient Backdrop Tint</p>
+                    <p className="text-[11px] text-white/50">
+                      Subtly tint the Home spotlight glow from the focused title&rsquo;s artwork.
+                    </p>
+                  </div>
+                  <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-white/80">
+                    <input
+                      type="checkbox"
+                      checked={draft.ambient_tint_enabled ?? true}
+                      onChange={(e) => {
+                        setDraft((prev) => ({
+                          ...prev,
+                          ambient_tint_enabled: e.target.checked,
+                        }));
+                        setSaveMessage(null);
+                      }}
+                      className="h-4 w-4 accent-white"
+                    />
+                    <span>{draft.ambient_tint_enabled ?? true ? "Enabled" : "Off"}</span>
+                  </label>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-4 px-6 py-4">
+                  <div>
+                    <p className="text-xs font-medium text-white/90">
+                      LAN Handoff Receiver (Receive from Android TV)
+                    </p>
+                    <p className="text-[11px] text-white/50">
+                      {handoffInfo
+                        ? `Listening on ${handoffInfo.receiveUrl}`
+                        : "Start receiver to accept beamed streams from Nuvio Android TV on your Wi-Fi."}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      if (handoffInfo) {
+                        await invoke("handoff_stop_receiver").catch(() => {});
+                        setHandoffInfo(null);
+                      } else {
+                        const info = await invoke<{ receiveUrl: string; port: number }>(
+                          "handoff_start_receiver"
+                        ).catch(() => null);
+                        if (info) setHandoffInfo(info);
+                      }
+                    }}
+                    className={`rounded-full px-4 py-1.5 text-xs font-semibold transition ${
+                      handoffInfo
+                        ? "bg-white text-[#08090C]"
+                        : "border border-white/20 bg-white/10 text-white hover:bg-white hover:text-[#08090C]"
+                    }`}
+                  >
+                    {handoffInfo ? "Stop Receiver" : "Start Receiver"}
+                  </button>
                 </div>
 
                 <div className="flex items-center justify-between gap-4 px-6 py-4">

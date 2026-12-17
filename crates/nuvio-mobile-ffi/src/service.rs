@@ -9,17 +9,19 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 use nuvio_core::addon::normalize_manifest_url;
 use nuvio_core::{
-    merge_skip_segments, select_best_stream_index, AddonAggregator, AddonClient, AddonStreamGroup,
-    AddonTarget, AniSkipClient, AutoSelectRules, CatalogResponse, HomeCatalogSummary,
-    IntroDbClient, Manifest, MetaPreview, MetaResponse, SearchAddonGroup, SkipSegment, StreamItem,
-    TraktClient, TraktHistoryPush, TraktScrobbleAction, TraktScrobbleService, TraktSessionTokens,
+    build_mood_rows, build_top_ten_picks, merge_skip_segments, pick_surprise_me,
+    select_best_stream_index, AddonAggregator, AddonClient, AddonStreamGroup, AddonTarget,
+    AniSkipClient, AutoSelectRules, CatalogResponse, HomeCatalogSummary, IntroDbClient, Manifest,
+    MetaPreview, MetaResponse, SearchAddonGroup, SkipSegment, StreamItem, TraktClient,
+    TraktHistoryPush, TraktScrobbleAction, TraktScrobbleService, TraktSessionTokens,
     TraktSyncEpisodeTarget, TraktSyncReport, TraktSyncShowTarget, TraktTokenPollResult,
     TraktWatchlistPush,
 };
 use nuvio_engine::{
-    DownloadEngine, DownloadTransferEvent, DownloadTransferRequest, EngineError, EngineResult,
-    ImageCacheResolver, LocalFileRangeSource, LocalHttpBridge, P2pStartRequest, TorrentEngine,
-    WatchPartyManager, WatchPartySyncPayload, WatchPartyUiEvent,
+    send_handoff_payload, DownloadEngine, DownloadTransferEvent, DownloadTransferRequest,
+    EngineError, EngineResult, HandoffManager, HandoffPayload, ImageCacheResolver,
+    LocalFileRangeSource, LocalHttpBridge, P2pStartRequest, TorrentEngine, WatchPartyManager,
+    WatchPartySyncPayload, WatchPartyUiEvent,
 };
 use nuvio_storage::{
     export_backup, import_backup, AddonRepository, CachedStreamLink, ContentTrackPref,
@@ -381,6 +383,8 @@ pub struct MobileCoreState {
     pub p2p_engine: Mutex<Option<Arc<TorrentEngine>>>,
     pub download_engine: DownloadEngine,
     pub watch_party: WatchPartyManager,
+    pub handoff: HandoffManager,
+    pub handoff_tx: mpsc::UnboundedSender<HandoffPayload>,
     pub pair_server: PairServerController,
     pub pair_tx: mpsc::UnboundedSender<PairInputPayload>,
     pub event_tx: mpsc::UnboundedSender<MobileEventEnvelope>,
@@ -417,6 +421,7 @@ impl MobileCoreState {
 
         let (download_engine, mut dl_rx) = DownloadEngine::new();
         let (watch_party, mut wp_rx) = WatchPartyManager::new();
+        let (handoff_tx, mut handoff_rx) = mpsc::unbounded_channel();
         let (pair_tx, mut pair_rx) = mpsc::unbounded_channel();
         let addon_client = AddonClient::new();
 
@@ -437,9 +442,23 @@ impl MobileCoreState {
             p2p_engine: Mutex::new(None),
             download_engine,
             watch_party,
+            handoff: HandoffManager::default(),
+            handoff_tx,
             pair_server: PairServerController::default(),
             pair_tx,
             event_tx: event_tx.clone(),
+        });
+
+        let ho_ev_tx = event_tx.clone();
+        tokio::spawn(async move {
+            while let Some(payload) = handoff_rx.recv().await {
+                if let Ok(val) = serde_json::to_value(&payload) {
+                    let _ = ho_ev_tx.send(MobileEventEnvelope {
+                        event: "nuvio://handoff-received".to_string(),
+                        payload: val,
+                    });
+                }
+            }
         });
 
         let dl_tx = event_tx.clone();
@@ -571,6 +590,7 @@ impl MobileCoreState {
 
     pub async fn shutdown(&self) {
         self.pair_server.stop().await;
+        self.handoff.stop_receiver().await;
         self.download_engine.cancel_all().await;
         self.watch_party.leave().await;
         if let Some(engine) = self.p2p_engine.lock().await.as_ref() {
@@ -1510,6 +1530,45 @@ impl MobileCoreState {
             }
             "pair_server_stop" => {
                 self.pair_server.stop().await;
+                to_json(true)
+            }
+            "home_discovery_feed" => {
+                let items: Vec<MetaPreview> = parse_field(&args, "items")?;
+                let watched_keys: Vec<String> = args
+                    .get("watchedKeys")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or_default();
+                let preferred_genres: Vec<String> = args
+                    .get("preferredGenres")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or_default();
+                let seed = args.get("seed").and_then(Value::as_u64).unwrap_or(0) as usize;
+                let watched_set: HashSet<String> = watched_keys.into_iter().collect();
+                to_json(json!({
+                    "topTen": build_top_ten_picks(&items),
+                    "moodRows": build_mood_rows(&items),
+                    "surprisePick": pick_surprise_me(&items, &watched_set, &preferred_genres, seed),
+                }))
+            }
+            "handoff_start_receiver" => {
+                let info = self
+                    .handoff
+                    .start_receiver(self.handoff_tx.clone())
+                    .await
+                    .map_err(|e| e.to_string())?;
+                to_json(info)
+            }
+            "handoff_stop_receiver" => {
+                self.handoff.stop_receiver().await;
+                to_json(true)
+            }
+            "handoff_status" => to_json(self.handoff.status().await),
+            "handoff_send" => {
+                let target_url = arg_str(&args, "targetUrl")?;
+                let payload: HandoffPayload = parse_field(&args, "payload")?;
+                send_handoff_payload(&target_url, payload)
+                    .await
+                    .map_err(|e| e.to_string())?;
                 to_json(true)
             }
             "storage_update_paths" => {

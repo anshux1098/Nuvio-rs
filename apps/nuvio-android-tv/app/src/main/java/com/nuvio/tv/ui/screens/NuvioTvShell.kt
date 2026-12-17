@@ -1,6 +1,8 @@
 package com.nuvio.tv.ui.screens
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -13,11 +15,14 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
 import androidx.tv.material3.*
 import com.nuvio.tv.state.NavTab
 import com.nuvio.tv.state.NuvioAppState
@@ -40,6 +45,13 @@ fun NuvioTvShell(app: NuvioAppState) {
     val pairInfo by app.pairServerInfo.collectAsState()
     val lastPair by app.lastPairInput.collectAsState()
 
+    var railFocused by remember { mutableStateOf(false) }
+    val railWidth by animateDpAsState(
+        targetValue = if (railFocused) 214.dp else 72.dp,
+        animationSpec = tween(durationMillis = 200),
+        label = "railWidth",
+    )
+
     BackHandler(enabled = detail != null && playerTarget == null) {
         app.closeDetail()
     }
@@ -51,7 +63,7 @@ fun NuvioTvShell(app: NuvioAppState) {
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
-                Text("NUVIO TV", fontSize = 38.sp, fontWeight = FontWeight.Bold, color = NuvioColors.Accent)
+                Text("NUVIO TV", fontSize = 40.sp, fontWeight = FontWeight.Bold, color = Color.White)
                 Text(
                     text = initError ?: if (bootstrapping) "Starting Rust streaming engine..." else "Ready",
                     fontSize = 15.sp,
@@ -66,56 +78,14 @@ fun NuvioTvShell(app: NuvioAppState) {
         } else if (detail != null) {
             DetailScreen(app = app)
         } else {
-            Row(modifier = Modifier.fillMaxSize()) {
-                // Left 10-foot Navigation Rail
-                Column(
+            // Box layout with constant 72dp start padding so expanding the floating glass
+            // sidebar NEVER re-measures or re-layouts HomeScreen/LazyColumn on every frame.
+            Box(modifier = Modifier.fillMaxSize()) {
+                Box(
                     modifier = Modifier
-                        .width(205.dp)
-                        .fillMaxHeight()
-                        .background(NuvioColors.BgSurface)
-                        .border(1.dp, NuvioColors.BorderSubtle.copy(alpha = 0.5f))
-                        .padding(horizontal = 12.dp, vertical = 20.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                        .fillMaxSize()
+                        .padding(start = 72.dp),
                 ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(34.dp)
-                                .clip(CircleShape)
-                                .background(NuvioColors.Accent),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Text(
-                                text = activeProfile.name.take(1).uppercase(),
-                                color = Color(0xFF041216),
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 16.sp,
-                            )
-                        }
-                        Column {
-                            Text("NUVIO TV", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = NuvioColors.Accent)
-                            Text(activeProfile.name, fontSize = 12.sp, color = NuvioColors.TextSecondary)
-                        }
-                    }
-
-                    Spacer(modifier = Modifier.height(6.dp))
-
-                    NavRailItem(NavTab.HOME, Icons.Default.Home, tab == NavTab.HOME) { app.selectTab(NavTab.HOME) }
-                    NavRailItem(NavTab.DISCOVER, Icons.Default.Explore, tab == NavTab.DISCOVER) { app.selectTab(NavTab.DISCOVER) }
-                    NavRailItem(NavTab.CALENDAR, Icons.Default.CalendarMonth, tab == NavTab.CALENDAR) { app.selectTab(NavTab.CALENDAR) }
-                    NavRailItem(NavTab.SEARCH, Icons.Default.Search, tab == NavTab.SEARCH) { app.selectTab(NavTab.SEARCH) }
-                    NavRailItem(NavTab.LIBRARY, Icons.Default.Bookmarks, tab == NavTab.LIBRARY) { app.selectTab(NavTab.LIBRARY) }
-                    NavRailItem(NavTab.DOWNLOADS, Icons.Default.Download, tab == NavTab.DOWNLOADS) { app.selectTab(NavTab.DOWNLOADS) }
-                    NavRailItem(NavTab.ADDONS, Icons.Default.Extension, tab == NavTab.ADDONS) { app.selectTab(NavTab.ADDONS) }
-                    Spacer(modifier = Modifier.weight(1f))
-                    NavRailItem(NavTab.SETTINGS, Icons.Default.Settings, tab == NavTab.SETTINGS) { app.selectTab(NavTab.SETTINGS) }
-                }
-
-                Box(modifier = Modifier.weight(1f).fillMaxHeight()) {
                     when (tab) {
                         NavTab.HOME -> HomeScreen(app)
                         NavTab.DISCOVER -> DiscoverScreen(app)
@@ -126,6 +96,65 @@ fun NuvioTvShell(app: NuvioAppState) {
                         NavTab.ADDONS -> AddonsScreen(app)
                         NavTab.SETTINGS -> SettingsScreen(app)
                     }
+                }
+
+                // Apple TV Collapsible Floating Glass Sidebar (72dp collapsed -> 214dp overlay on focus)
+                Column(
+                    modifier = Modifier
+                        .align(Alignment.CenterStart)
+                        .zIndex(10f)
+                        .width(railWidth)
+                        .fillMaxHeight()
+                        .background(NuvioColors.BgGlass)
+                        .border(1.dp, NuvioColors.BorderSubtle)
+                        .onFocusChanged { railFocused = it.hasFocus }
+                        .padding(horizontal = 10.dp, vertical = 27.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(34.dp)
+                                .clip(CircleShape)
+                                .background(Color.White),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = activeProfile.name.take(1).uppercase(),
+                                color = NuvioColors.OnWhite,
+                                fontWeight = FontWeight.Black,
+                                fontSize = 16.sp,
+                            )
+                        }
+                        if (railFocused) {
+                            Column {
+                                Text("NUVIO", fontSize = 15.sp, fontWeight = FontWeight.Black, color = Color.White)
+                                Text(
+                                    activeProfile.name,
+                                    fontSize = 11.sp,
+                                    color = NuvioColors.TextSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(6.dp))
+
+                    NavRailItem(NavTab.HOME, Icons.Default.Home, tab == NavTab.HOME, railFocused) { app.selectTab(NavTab.HOME) }
+                    NavRailItem(NavTab.DISCOVER, Icons.Default.Explore, tab == NavTab.DISCOVER, railFocused) { app.selectTab(NavTab.DISCOVER) }
+                    NavRailItem(NavTab.CALENDAR, Icons.Default.CalendarMonth, tab == NavTab.CALENDAR, railFocused) { app.selectTab(NavTab.CALENDAR) }
+                    NavRailItem(NavTab.SEARCH, Icons.Default.Search, tab == NavTab.SEARCH, railFocused) { app.selectTab(NavTab.SEARCH) }
+                    NavRailItem(NavTab.LIBRARY, Icons.Default.Bookmarks, tab == NavTab.LIBRARY, railFocused) { app.selectTab(NavTab.LIBRARY) }
+                    NavRailItem(NavTab.DOWNLOADS, Icons.Default.Download, tab == NavTab.DOWNLOADS, railFocused) { app.selectTab(NavTab.DOWNLOADS) }
+                    NavRailItem(NavTab.ADDONS, Icons.Default.Extension, tab == NavTab.ADDONS, railFocused) { app.selectTab(NavTab.ADDONS) }
+                    Spacer(modifier = Modifier.weight(1f))
+                    NavRailItem(NavTab.SETTINGS, Icons.Default.Settings, tab == NavTab.SETTINGS, railFocused) { app.selectTab(NavTab.SETTINGS) }
                 }
             }
         }
@@ -144,13 +173,12 @@ fun NuvioTvShell(app: NuvioAppState) {
             Box(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
-                    .padding(24.dp)
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(NuvioColors.BgElevated)
-                    .border(1.5.dp, NuvioColors.Accent, RoundedCornerShape(10.dp))
-                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                    .padding(horizontal = 48.dp, vertical = 27.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(Color.White)
+                    .padding(horizontal = 18.dp, vertical = 10.dp),
             ) {
-                Text(msg, color = NuvioColors.TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                Text(msg, color = NuvioColors.OnWhite, fontSize = 13.sp, fontWeight = FontWeight.Bold)
             }
         }
     }
@@ -162,23 +190,24 @@ private fun NavRailItem(
     tab: NavTab,
     icon: ImageVector,
     selected: Boolean,
+    expanded: Boolean,
     onClick: () -> Unit,
 ) {
     Surface(
         onClick = onClick,
         modifier = Modifier.fillMaxWidth(),
-        shape = ClickableSurfaceDefaults.shape(RoundedCornerShape(10.dp)),
+        shape = ClickableSurfaceDefaults.shape(RoundedCornerShape(12.dp)),
         colors = ClickableSurfaceDefaults.colors(
-            containerColor = if (selected) NuvioColors.AccentDim.copy(alpha = 0.45f) else Color.Transparent,
-            focusedContainerColor = NuvioColors.Accent,
-            contentColor = if (selected) NuvioColors.Accent else NuvioColors.TextPrimary,
-            focusedContentColor = Color(0xFF041216),
+            containerColor = if (selected) Color.White.copy(alpha = 0.16f) else Color.Transparent,
+            focusedContainerColor = Color.White,
+            contentColor = if (selected) Color.White else NuvioColors.TextSecondary,
+            focusedContentColor = NuvioColors.OnWhite,
         ),
         border = ClickableSurfaceDefaults.border(
-            border = Border(BorderStroke(1.dp, if (selected) NuvioColors.Accent.copy(alpha = 0.5f) else Color.Transparent)),
+            border = Border(BorderStroke(1.dp, Color.Transparent)),
             focusedBorder = Border(BorderStroke(2.dp, Color.White)),
         ),
-        scale = ClickableSurfaceDefaults.scale(focusedScale = 1.03f),
+        scale = ClickableSurfaceDefaults.scale(focusedScale = 1.04f, pressedScale = 0.96f),
     ) {
         Row(
             modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
@@ -186,7 +215,15 @@ private fun NavRailItem(
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Icon(icon, contentDescription = tab.label, modifier = Modifier.size(20.dp))
-            Text(tab.label, fontSize = 14.sp, fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium)
+            if (expanded) {
+                Text(
+                    tab.label,
+                    fontSize = 14.sp,
+                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
         }
     }
 }

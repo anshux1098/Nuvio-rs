@@ -1,20 +1,24 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type {
   AddonWithManifest,
   CatalogResponse,
+  HomeDiscoveryFeed,
   LibraryItem,
   LibraryItemInput,
   LibraryToggleResult,
   MarkWatchedInput,
   MetaPreview,
   PlayerSettings,
+  SurprisePick,
   WatchProgressEntry,
 } from "../types/stremio";
 import { useParallaxTilt } from "../hooks/useParallaxTilt";
 import { useSpatialNav } from "../hooks/useSpatialNav";
 import { optimizeImageUrl } from "../utils/imageUrl";
+import { ImmersivePreviewStage } from "./ImmersivePreviewStage";
 import { PosterCard } from "./PosterCard";
+import { SurpriseMeModal } from "./SurpriseMeModal";
 
 interface HomeCatalogDef {
   key: string;
@@ -29,11 +33,13 @@ interface HomeViewProps {
   addons: AddonWithManifest[];
   continueWatching: WatchProgressEntry[];
   libraryItems: LibraryItem[];
+  watchedKeys?: string[];
   settings: PlayerSettings;
   onOpenDetail: (mediaType: string, id: string) => void;
   onResumeProgress: (entry: WatchProgressEntry) => void;
   onLibraryChanged: () => void;
   onProgressChanged: () => void;
+  onSettingsChanged?: (next: PlayerSettings) => void;
   onRetry: () => void;
   onOpenAddons: () => void;
   onFeaturedItemsChange?: (items: MetaPreview[]) => void;
@@ -213,6 +219,11 @@ interface VirtualizedPosterShelfProps {
   loading?: boolean;
   error?: string;
   onSelect: (mediaType: string, id: string) => void;
+  variant?: "poster" | "landscape";
+  watchedSet?: Set<string>;
+  librarySet?: Set<string>;
+  onFocusOrHover?: (item: MetaPreview) => void;
+  onQuickToggleWatchlist?: (item: MetaPreview) => void;
 }
 
 function VirtualizedPosterShelf({
@@ -223,6 +234,11 @@ function VirtualizedPosterShelf({
   loading,
   error,
   onSelect,
+  variant = "poster",
+  watchedSet,
+  librarySet,
+  onFocusOrHover,
+  onQuickToggleWatchlist,
 }: VirtualizedPosterShelfProps) {
   const sectionRef = useRef<HTMLElement | null>(null);
   const scrollerRef = useRef<HTMLDivElement | null>(null);
@@ -254,12 +270,13 @@ function VirtualizedPosterShelf({
       el.scrollLeft = scrollLeftRef.current;
     }
 
+    const cardStridePx = variant === "landscape" ? 312 : POSTER_CARD_STRIDE_PX;
     const updateRange = () => {
       const scrollLeft = el.scrollLeft;
       scrollLeftRef.current = scrollLeft;
       const viewportW = el.clientWidth || 1280;
-      const start = Math.max(0, Math.floor(scrollLeft / POSTER_CARD_STRIDE_PX) - HORIZONTAL_OVERSCAN);
-      const visibleCount = Math.ceil(viewportW / POSTER_CARD_STRIDE_PX) + HORIZONTAL_OVERSCAN * 2;
+      const start = Math.max(0, Math.floor(scrollLeft / cardStridePx) - HORIZONTAL_OVERSCAN);
+      const visibleCount = Math.ceil(viewportW / cardStridePx) + HORIZONTAL_OVERSCAN * 2;
       const end = Math.min(items.length, start + Math.max(10, visibleCount));
       setRange((prev) => (prev.start === start && prev.end === end ? prev : { start, end }));
     };
@@ -271,7 +288,7 @@ function VirtualizedPosterShelf({
       el.removeEventListener("scroll", updateRange);
       window.removeEventListener("resize", updateRange);
     };
-  }, [isNearViewport, items.length]);
+  }, [isNearViewport, items.length, variant]);
 
   const scrollBy = (direction: -1 | 1) => {
     const el = scrollerRef.current;
@@ -279,10 +296,11 @@ function VirtualizedPosterShelf({
     el.scrollBy({ left: direction * Math.max(480, el.clientWidth * 0.72), behavior: "smooth" });
   };
 
+  const cardStridePx = variant === "landscape" ? 312 : POSTER_CARD_STRIDE_PX;
   const clampedStart = Math.min(range.start, items.length);
   const clampedEnd = Math.min(range.end, items.length);
-  const leftSpacerPx = clampedStart * POSTER_CARD_STRIDE_PX;
-  const rightSpacerPx = Math.max(0, (items.length - clampedEnd) * POSTER_CARD_STRIDE_PX);
+  const leftSpacerPx = clampedStart * cardStridePx;
+  const rightSpacerPx = Math.max(0, (items.length - clampedEnd) * cardStridePx);
   const windowedItems = isNearViewport ? items.slice(clampedStart, clampedEnd) : [];
 
   return (
@@ -326,8 +344,8 @@ function VirtualizedPosterShelf({
             <p className="text-xs text-red-400">{error}</p>
           ) : !isNearViewport ? (
             <div
-              className="h-[304px] shrink-0"
-              style={{ width: `${Math.max(1, items.length) * POSTER_CARD_STRIDE_PX}px` }}
+              className={variant === "landscape" ? "h-[234px] shrink-0" : "h-[304px] shrink-0"}
+              style={{ width: `${Math.max(1, items.length) * cardStridePx}px` }}
               aria-hidden="true"
             />
           ) : (
@@ -343,6 +361,11 @@ function VirtualizedPosterShelf({
                 <PosterCard
                   key={`${item.type}:${item.id}`}
                   item={item}
+                  variant={variant}
+                  isWatched={watchedSet?.has(`${item.type}:${item.id}`) || watchedSet?.has(item.id)}
+                  isInLibrary={librarySet?.has(`${item.type}:${item.id}`)}
+                  onFocusOrHover={onFocusOrHover}
+                  onQuickToggleWatchlist={onQuickToggleWatchlist}
                   onSelect={onSelect}
                 />
               ))}
@@ -436,11 +459,13 @@ export function HomeView({
   addons,
   continueWatching,
   libraryItems,
+  watchedKeys = [],
   settings,
   onOpenDetail,
   onResumeProgress,
   onLibraryChanged,
   onProgressChanged,
+  onSettingsChanged,
   onRetry,
   onOpenAddons,
   onFeaturedItemsChange,
@@ -560,7 +585,148 @@ export function HomeView({
   const [heroPaused, setHeroPaused] = useState(false);
   const [onboardingDismissed, setOnboardingDismissed] = useState(false);
   const [failedHeroLogos, setFailedHeroLogos] = useState<Record<string, boolean>>({});
+  const [focusedPreviewItem, setFocusedPreviewItem] = useState<MetaPreview | null>(null);
+  const [discoveryFeed, setDiscoveryFeed] = useState<HomeDiscoveryFeed | null>(null);
+  const [becauseYouWatched, setBecauseYouWatched] = useState<{
+    seedTitle: string;
+    items: MetaPreview[];
+  } | null>(null);
+  const [surpriseModalPick, setSurpriseModalPick] = useState<SurprisePick | null>(null);
+  const surpriseSeedRef = useRef(0);
+  const hoverDebounceRef = useRef<number | null>(null);
   const homeContainerRef = useRef<HTMLDivElement | null>(null);
+
+  const handleCardHoverOrFocus = useCallback((item: MetaPreview) => {
+    if (hoverDebounceRef.current) window.clearTimeout(hoverDebounceRef.current);
+    hoverDebounceRef.current = window.setTimeout(() => {
+      setFocusedPreviewItem((prev) =>
+        prev?.id === item.id && prev?.type === item.type ? prev : item,
+      );
+    }, 150);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (hoverDebounceRef.current) window.clearTimeout(hoverDebounceRef.current);
+    };
+  }, []);
+
+  const watchedSet = useMemo(() => new Set(watchedKeys), [watchedKeys]);
+  const librarySet = useMemo(
+    () => new Set(libraryItems.map((it) => `${it.content_type}:${it.content_id}`)),
+    [libraryItems],
+  );
+
+  const allLoadedMetas = useMemo(() => {
+    const out: MetaPreview[] = [];
+    for (const def of catalogDefs) {
+      const list = catalogData[def.key]?.metas;
+      if (list) out.push(...list);
+    }
+    return out;
+  }, [catalogDefs, catalogData]);
+
+  // Debounce home_discovery_feed so multiple parallel catalog loads coalesce cleanly into 1 Rust call
+  useEffect(() => {
+    if (allLoadedMetas.length === 0) return;
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      const preferredGenres = Array.from(
+        new Set(libraryItems.flatMap((it) => it.genres ?? [])),
+      ).slice(0, 6);
+      void invoke<HomeDiscoveryFeed>("home_discovery_feed", {
+        items: allLoadedMetas.slice(0, 140),
+        watchedKeys,
+        preferredGenres,
+        seed: surpriseSeedRef.current,
+      })
+        .then((feed) => {
+          if (!cancelled) setDiscoveryFeed(feed);
+        })
+        .catch(() => {});
+    }, 300);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [allLoadedMetas, watchedKeys, libraryItems]);
+
+  const seedHistoryItem = continueWatching[0] ?? null;
+  useEffect(() => {
+    if (!seedHistoryItem) {
+      setBecauseYouWatched(null);
+      return;
+    }
+    let cancelled = false;
+    void invoke<MetaPreview[]>("meta_related", {
+      mediaType: seedHistoryItem.content_type,
+      id: seedHistoryItem.content_id,
+      title: seedHistoryItem.title,
+      genres: [],
+    })
+      .then((items) => {
+        if (!cancelled && items.length > 0) {
+          setBecauseYouWatched({ seedTitle: seedHistoryItem.title, items });
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [seedHistoryItem?.content_id, seedHistoryItem?.content_type, seedHistoryItem?.title]);
+
+  const handleQuickToggleWatchlist = useCallback(async (item: MetaPreview) => {
+    const payload: LibraryItemInput = {
+      content_id: item.id,
+      content_type: item.type,
+      name: item.name,
+      poster: item.poster,
+      banner: item.background ?? item.landscapePoster,
+      logo: item.logo,
+      description: item.description,
+      release_info: item.releaseInfo,
+      imdb_rating: item.imdbRating,
+      genres: item.genres ?? [],
+      addon_base_url: null,
+      saved_at_epoch_ms: null,
+    };
+    try {
+      await invoke<LibraryToggleResult>("library_toggle", { item: payload });
+      onLibraryChanged();
+    } catch {
+      // ignore transient toggle error
+    }
+  }, [onLibraryChanged]);
+
+  const handleOpenSurpriseMe = useCallback(async () => {
+    surpriseSeedRef.current += 1;
+    if (allLoadedMetas.length === 0) return;
+    const preferredGenres = Array.from(
+      new Set(libraryItems.flatMap((it) => it.genres ?? [])),
+    ).slice(0, 6);
+    try {
+      const feed = await invoke<HomeDiscoveryFeed>("home_discovery_feed", {
+        items: allLoadedMetas.slice(0, 140),
+        watchedKeys,
+        preferredGenres,
+        seed: surpriseSeedRef.current,
+      });
+      setDiscoveryFeed(feed);
+      if (feed.surprisePick) setSurpriseModalPick(feed.surprisePick);
+    } catch {
+      // ignore
+    }
+  }, [allLoadedMetas, libraryItems, watchedKeys]);
+
+  const handleTogglePreviewSound = async () => {
+    const next = { ...settings, hover_preview_sound: !settings.hover_preview_sound };
+    try {
+      const saved = await invoke<PlayerSettings>("settings_save", { settings: next });
+      onSettingsChanged?.(saved);
+    } catch {
+      onSettingsChanged?.(next);
+    }
+  };
 
   useSpatialNav({ enabled: true, containerRef: homeContainerRef });
 
@@ -820,9 +986,18 @@ export function HomeView({
                   type="button"
                   data-focusable="true"
                   onClick={() => void handleToggleHeroLibrary()}
-                  className="apple-glass rounded-full px-5 py-2.5 text-sm font-medium text-white transition hover:bg-white/[0.18] focus:outline-none focus-visible:ring-2 focus-visible:ring-white"
+                  className="apple-glass rounded-full px-5 py-2.5 text-sm font-medium text-white transition hover:bg-white hover:text-[#08090C] focus:outline-none focus-visible:ring-2 focus-visible:ring-white"
                 >
                   {isHeroSaved ? "✓ In Up Next" : "+ Up Next"}
+                </button>
+
+                <button
+                  type="button"
+                  data-focusable="true"
+                  onClick={() => void handleOpenSurpriseMe()}
+                  className="apple-glass rounded-full px-5 py-2.5 text-sm font-medium text-white transition hover:bg-white hover:text-[#08090C] focus:outline-none focus-visible:ring-2 focus-visible:ring-white"
+                >
+                  🎲 Surprise Me
                 </button>
               </div>
             </div>
@@ -898,6 +1073,74 @@ export function HomeView({
           ))}
         </ShelfRow>
       )}
+
+      {/* Apple TV Immersive Focused Preview Stage (always anchored once loaded -> zero layout jump on hover) */}
+      {(focusedPreviewItem ?? discoveryFeed?.topTen?.[0]?.item ?? activeHero) && (
+        <ImmersivePreviewStage
+          item={focusedPreviewItem ?? discoveryFeed?.topTen?.[0]?.item ?? activeHero ?? null}
+          settings={settings}
+          isInLibrary={librarySet.has(
+            `${(focusedPreviewItem ?? discoveryFeed?.topTen?.[0]?.item ?? activeHero)!.type}:${
+              (focusedPreviewItem ?? discoveryFeed?.topTen?.[0]?.item ?? activeHero)!.id
+            }`
+          )}
+          onOpenDetail={onOpenDetail}
+          onToggleWatchlist={handleQuickToggleWatchlist}
+          onToggleSound={() => void handleTogglePreviewSound()}
+          onSurpriseMe={() => void handleOpenSurpriseMe()}
+        />
+      )}
+
+      {/* Top 10 Today Ranked Shelf */}
+      {discoveryFeed && discoveryFeed.topTen.length > 0 && (
+        <ShelfRow title="Top 10 Today" subtitle="Charts">
+          {discoveryFeed.topTen.map((pick) => (
+            <PosterCard
+              key={`top10:${pick.item.type}:${pick.item.id}`}
+              item={pick.item}
+              rank={pick.rank}
+              reasonLabel={pick.reasonLabel}
+              isWatched={watchedSet.has(`${pick.item.type}:${pick.item.id}`)}
+              isInLibrary={librarySet.has(`${pick.item.type}:${pick.item.id}`)}
+              onFocusOrHover={handleCardHoverOrFocus}
+              onQuickToggleWatchlist={handleQuickToggleWatchlist}
+              onSelect={onOpenDetail}
+            />
+          ))}
+        </ShelfRow>
+      )}
+
+      {/* Because You Watched Row */}
+      {becauseYouWatched && becauseYouWatched.items.length > 0 && (
+        <VirtualizedPosterShelf
+          title={`Because You Watched ${becauseYouWatched.seedTitle}`}
+          subtitle="For You"
+          variant="landscape"
+          items={becauseYouWatched.items}
+          watchedSet={watchedSet}
+          librarySet={librarySet}
+          onFocusOrHover={handleCardHoverOrFocus}
+          onQuickToggleWatchlist={handleQuickToggleWatchlist}
+          onSelect={onOpenDetail}
+        />
+      )}
+
+      {/* Genius Browse Mood Shelves */}
+      {discoveryFeed &&
+        discoveryFeed.moodRows.map((shelf, idx) => (
+          <VirtualizedPosterShelf
+            key={`mood:${shelf.id}`}
+            title={shelf.title}
+            subtitle={shelf.subtitle}
+            variant={idx % 2 === 0 ? "landscape" : "poster"}
+            items={shelf.items}
+            watchedSet={watchedSet}
+            librarySet={librarySet}
+            onFocusOrHover={handleCardHoverOrFocus}
+            onQuickToggleWatchlist={handleQuickToggleWatchlist}
+            onSelect={onOpenDetail}
+          />
+        ))}
 
       {/* Manifest Error Banner */}
       {catalogDefs.length > 0 && failedEnabledAddons.length > 0 && (
@@ -998,7 +1241,7 @@ export function HomeView({
           )}
         </div>
       ) : (
-        catalogDefs.map((def) => {
+        catalogDefs.map((def, defIdx) => {
           const state = catalogData[def.key];
           const allMetas = state?.metas ?? [];
           const expanded = Boolean(expandedRows[def.key]);
@@ -1010,9 +1253,14 @@ export function HomeView({
               key={def.key}
               title={def.title}
               subtitle={def.mediaType}
+              variant={defIdx % 3 === 1 ? "landscape" : "poster"}
               items={visibleMetas}
               loading={state?.loading}
               error={state?.error}
+              watchedSet={watchedSet}
+              librarySet={librarySet}
+              onFocusOrHover={handleCardHoverOrFocus}
+              onQuickToggleWatchlist={handleQuickToggleWatchlist}
               onSelect={onOpenDetail}
               trailing={
                 <div className="flex items-center gap-3">
@@ -1034,6 +1282,22 @@ export function HomeView({
           );
         })
       )}
+
+      <SurpriseMeModal
+        pick={surpriseModalPick}
+        muted={!settings.hover_preview_sound}
+        isInLibrary={
+          surpriseModalPick
+            ? librarySet.has(`${surpriseModalPick.item.type}:${surpriseModalPick.item.id}`)
+            : false
+        }
+        onClose={() => setSurpriseModalPick(null)}
+        onNextPick={() => void handleOpenSurpriseMe()}
+        onOpenDetail={onOpenDetail}
+        onToggleWatchlist={() => {
+          if (surpriseModalPick) void handleQuickToggleWatchlist(surpriseModalPick.item);
+        }}
+      />
     </div>
   );
 }

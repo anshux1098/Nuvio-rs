@@ -414,6 +414,66 @@ data class PlayerSettings(
     @SerialName("discord_client_id") val discordClientId: String? = null,
     @SerialName("watch_party_relay_url") val watchPartyRelayUrl: String? = null,
     @SerialName("watch_party_nickname") val watchPartyNickname: String? = null,
+    @SerialName("hover_preview_mode") val hoverPreviewMode: String = "fast",
+    @SerialName("hover_preview_sound") val hoverPreviewSound: Boolean = false,
+    @SerialName("instant_play_mode") val instantPlayMode: Boolean = false,
+    @SerialName("smart_rewind_subtitles") val smartRewindSubtitles: Boolean = true,
+    @SerialName("ambient_tint_enabled") val ambientTintEnabled: Boolean = true,
+)
+
+@Serializable
+data class RankedPick(
+    val rank: Int,
+    val reasonLabel: String,
+    val item: MetaPreview,
+)
+
+@Serializable
+data class MoodShelf(
+    val id: String,
+    val title: String,
+    val subtitle: String,
+    val items: List<MetaPreview> = emptyList(),
+)
+
+@Serializable
+data class SurprisePick(
+    val reasonLabel: String,
+    val item: MetaPreview,
+)
+
+@Serializable
+data class HomeDiscoveryFeed(
+    val topTen: List<RankedPick> = emptyList(),
+    val moodRows: List<MoodShelf> = emptyList(),
+    val surprisePick: SurprisePick? = null,
+)
+
+@Serializable
+data class HandoffPayload(
+    val url: String,
+    val headers: Map<String, String> = emptyMap(),
+    val title: String,
+    val subtitle: String? = null,
+    val contentId: String,
+    val contentType: String,
+    val videoId: String,
+    val imdbId: String? = null,
+    val poster: String? = null,
+    val backdrop: String? = null,
+    val seasonNumber: Int? = null,
+    val episodeNumber: Int? = null,
+    val episodeTitle: String? = null,
+    val positionMs: Long = 0L,
+    val audioLang: String? = null,
+    val subLang: String? = null,
+    val sentAtMs: Long = 0L,
+)
+
+@Serializable
+data class HandoffReceiverInfo(
+    val receiveUrl: String,
+    val port: Int,
 )
 
 @Serializable
@@ -682,6 +742,9 @@ data class PlayerLaunchTarget(
     val localSessionId: String? = null,
     val poster: String? = null,
     val backdrop: String? = null,
+    val logo: String? = null,
+    val cast: List<MetaCastMember> = emptyList(),
+    val plot: String? = null,
     val seasonNumber: Int? = null,
     val episodeNumber: Int? = null,
     val episodeTitle: String? = null,
@@ -691,6 +754,9 @@ data class PlayerLaunchTarget(
     val preferredResolution: String? = null,
     val preferredBingeGroup: String? = null,
     val preferP2p: Boolean = false,
+    val preferredAudioLang: String? = null,
+    val preferredSubLang: String? = null,
+    val launchNonce: Long = 0L,
 )
 
 enum class TvBufferProfile(val id: String, val label: String) {

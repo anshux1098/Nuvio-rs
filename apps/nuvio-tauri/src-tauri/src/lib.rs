@@ -14,7 +14,8 @@ use app_state::{
     diagnostics_open_logs_folder, diagnostics_summary, discord_update_presence, downloads_list,
     downloads_open_folder, downloads_pause, downloads_play, downloads_remove, downloads_resume,
     downloads_start, engine_cache_stats, engine_clear_cache, engine_session_stats,
-    engine_start_p2p, engine_stop_session, image_bridge_url, introdb_segments, library_list,
+    engine_start_p2p, engine_stop_session, handoff_send, handoff_start_receiver, handoff_status,
+    handoff_stop_receiver, home_discovery_feed, image_bridge_url, introdb_segments, library_list,
     library_toggle, local_media_register_file, local_media_unregister, local_search_query,
     meta_fetch, meta_related, normalize_deep_link_addon_url, open_external_url,
     open_in_external_player, profile_create, profile_switch, search_addons, settings_get,
@@ -224,6 +225,11 @@ pub fn run() {
             watch_party_sync,
             watch_party_chat,
             watch_party_leave,
+            home_discovery_feed,
+            handoff_start_receiver,
+            handoff_stop_receiver,
+            handoff_status,
+            handoff_send,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");

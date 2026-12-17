@@ -143,9 +143,14 @@ export function Titlebar({
           <button
             type="button"
             onClick={() => onSelectTab("home")}
-            className="text-[15px] font-semibold tracking-tight text-white/95 transition hover:text-white"
+            className="flex items-center gap-2 text-[15px] font-semibold tracking-tight text-white/95 transition hover:text-white"
           >
-            nuvio
+            <img
+              src="/nuvio-logo.png"
+              alt=""
+              className="h-5 w-5 rounded-md object-cover shadow-sm"
+            />
+            <span>nuvio</span>
           </button>
         )}
       </div>

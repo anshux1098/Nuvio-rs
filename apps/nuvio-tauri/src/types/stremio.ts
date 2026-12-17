@@ -385,6 +385,60 @@ export interface PlayerSettings {
   discord_client_id: string | null;
   watch_party_relay_url: string | null;
   watch_party_nickname: string | null;
+  hover_preview_mode: "fast" | "cinema" | "off" | string;
+  hover_preview_sound: boolean;
+  instant_play_mode: boolean;
+  smart_rewind_subtitles: boolean;
+  ambient_tint_enabled: boolean;
+}
+
+export interface RankedPick {
+  rank: number;
+  reasonLabel: string;
+  item: MetaPreview;
+}
+
+export interface MoodShelf {
+  id: string;
+  title: string;
+  subtitle: string;
+  items: MetaPreview[];
+}
+
+export interface SurprisePick {
+  reasonLabel: string;
+  item: MetaPreview;
+}
+
+export interface HomeDiscoveryFeed {
+  topTen: RankedPick[];
+  moodRows: MoodShelf[];
+  surprisePick: SurprisePick | null;
+}
+
+export interface HandoffPayload {
+  url: string;
+  headers: Record<string, string>;
+  title: string;
+  subtitle?: string | null;
+  contentId: string;
+  contentType: string;
+  videoId: string;
+  imdbId?: string | null;
+  poster?: string | null;
+  backdrop?: string | null;
+  seasonNumber?: number | null;
+  episodeNumber?: number | null;
+  episodeTitle?: string | null;
+  positionMs: number;
+  audioLang?: string | null;
+  subLang?: string | null;
+  sentAtMs?: number;
+}
+
+export interface HandoffReceiverInfo {
+  receiveUrl: string;
+  port: number;
 }
 
 export type OfflineDownloadStatus =
@@ -646,6 +700,9 @@ export interface PlayerLaunchTarget {
   localSessionId?: string | null;
   poster: string | null;
   backdrop?: string | null;
+  logo?: string | null;
+  cast?: MetaCastMember[];
+  plot?: string | null;
   seasonNumber: number | null;
   episodeNumber: number | null;
   episodeTitle: string | null;

@@ -8,6 +8,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -106,8 +108,8 @@ fun SettingsScreen(app: NuvioAppState) {
         // 1. Profiles
         item(key = "sec_profiles") {
             SettingsCard("Profiles (Up to 6)") {
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
-                    profiles.forEach { p ->
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                    items(profiles, key = { it.profileIndex }) { p ->
                         TvChip(
                             label = if (p.profileIndex == activeProfile.profileIndex) "${p.name} (Active)" else p.name,
                             selected = p.profileIndex == activeProfile.profileIndex,
@@ -155,8 +157,8 @@ fun SettingsScreen(app: NuvioAppState) {
         item(key = "sec_tv_playback") {
             SettingsCard("TV Playback & Hardware Acceleration") {
                 Text("Streaming Buffer Profile", fontSize = 14.sp, color = NuvioColors.TextSecondary)
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    TvBufferProfile.entries.forEach { profile ->
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    items(TvBufferProfile.entries, key = { it.id }) { profile ->
                         TvChip(
                             label = profile.label,
                             selected = tvPrefs.bufferProfileId == profile.id,
@@ -166,8 +168,8 @@ fun SettingsScreen(app: NuvioAppState) {
                 }
 
                 Text("Auto Frame Rate (HDMI 24Hz / 23.976Hz Match)", fontSize = 14.sp, color = NuvioColors.TextSecondary)
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    AutoFrameRateMode.entries.forEach { mode ->
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    items(AutoFrameRateMode.entries, key = { it.id }) { mode ->
                         TvChip(
                             label = mode.label,
                             selected = tvPrefs.autoFrameRateModeId == mode.id,
@@ -176,31 +178,39 @@ fun SettingsScreen(app: NuvioAppState) {
                     }
                 }
 
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    TvChip(
-                        label = "DV Profile 7 -> HEVC Fallback: ${if (settings.mapDv7ToHevc) "ON" else "OFF"}",
-                        selected = settings.mapDv7ToHevc,
-                        onClick = { app.saveSettings(settings.copy(mapDv7ToHevc = !settings.mapDv7ToHevc)) },
-                    )
-                    TvChip(
-                        label = "Hardware Tunneled Mode: ${if (tvPrefs.tunnelingEnabled) "ON" else "OFF"}",
-                        selected = tvPrefs.tunnelingEnabled,
-                        onClick = { app.updateTvPrefs { it.copy(tunnelingEnabled = !it.tunnelingEnabled) } },
-                    )
-                    TvChip(
-                        label = "Blur Unwatched Spoilers: ${if (settings.blurUnwatchedEpisodes) "ON" else "OFF"}",
-                        selected = settings.blurUnwatchedEpisodes,
-                        onClick = { app.saveSettings(settings.copy(blurUnwatchedEpisodes = !settings.blurUnwatchedEpisodes)) },
-                    )
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    item {
+                        TvChip(
+                            label = "DV Profile 7 -> HEVC Fallback: ${if (settings.mapDv7ToHevc) "ON" else "OFF"}",
+                            selected = settings.mapDv7ToHevc,
+                            onClick = { app.saveSettings(settings.copy(mapDv7ToHevc = !settings.mapDv7ToHevc)) },
+                        )
+                    }
+                    item {
+                        TvChip(
+                            label = "Hardware Tunneled Mode: ${if (tvPrefs.tunnelingEnabled) "ON" else "OFF"}",
+                            selected = tvPrefs.tunnelingEnabled,
+                            onClick = { app.updateTvPrefs { it.copy(tunnelingEnabled = !it.tunnelingEnabled) } },
+                        )
+                    }
+                    item {
+                        TvChip(
+                            label = "Blur Unwatched Spoilers: ${if (settings.blurUnwatchedEpisodes) "ON" else "OFF"}",
+                            selected = settings.blurUnwatchedEpisodes,
+                            onClick = { app.saveSettings(settings.copy(blurUnwatchedEpisodes = !settings.blurUnwatchedEpisodes)) },
+                        )
+                    }
                 }
 
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    TvChip(
-                        label = "Auto-Skip Intro/Recap: ${if (settings.skipIntroEnabled) "ON" else "OFF"}",
-                        selected = settings.skipIntroEnabled,
-                        onClick = { app.saveSettings(settings.copy(skipIntroEnabled = !settings.skipIntroEnabled)) },
-                    )
-                    listOf("fit", "zoom", "stretch").forEach { mode ->
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    item {
+                        TvChip(
+                            label = "Auto-Skip Intro/Recap: ${if (settings.skipIntroEnabled) "ON" else "OFF"}",
+                            selected = settings.skipIntroEnabled,
+                            onClick = { app.saveSettings(settings.copy(skipIntroEnabled = !settings.skipIntroEnabled)) },
+                        )
+                    }
+                    items(listOf("fit", "zoom", "stretch"), key = { it }) { mode ->
                         TvChip(
                             label = "Aspect: ${mode.uppercase()}",
                             selected = settings.defaultAspectMode == mode,
@@ -208,33 +218,93 @@ fun SettingsScreen(app: NuvioAppState) {
                         )
                     }
                 }
+
+                Text("Apple TV Experience & Preview Timing", fontSize = 14.sp, color = NuvioColors.TextSecondary)
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    items(
+                        listOf("fast" to "Preview: Fast (0.5s/3s)", "cinema" to "Preview: Cinema (10s/30s)", "off" to "Preview: Off"),
+                        key = { it.first },
+                    ) { (id, label) ->
+                        TvChip(
+                            label = label,
+                            selected = settings.hoverPreviewMode == id,
+                            onClick = { app.saveSettings(settings.copy(hoverPreviewMode = id)) },
+                        )
+                    }
+                }
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    item {
+                        TvChip(
+                            label = "Smart Rewind Subtitles (15s): ${if (settings.smartRewindSubtitles) "ON" else "OFF"}",
+                            selected = settings.smartRewindSubtitles,
+                            onClick = { app.saveSettings(settings.copy(smartRewindSubtitles = !settings.smartRewindSubtitles)) },
+                        )
+                    }
+                    item {
+                        TvChip(
+                            label = "Instant-Play Curtain: ${if (settings.instantPlayMode) "ON" else "OFF"}",
+                            selected = settings.instantPlayMode,
+                            onClick = { app.saveSettings(settings.copy(instantPlayMode = !settings.instantPlayMode)) },
+                        )
+                    }
+                    item {
+                        TvChip(
+                            label = "Ambient Glow Tint: ${if (settings.ambientTintEnabled) "ON" else "OFF"}",
+                            selected = settings.ambientTintEnabled,
+                            onClick = { app.saveSettings(settings.copy(ambientTintEnabled = !settings.ambientTintEnabled)) },
+                        )
+                    }
+                }
+                val hoInfo by app.handoffInfo.collectAsState()
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = hoInfo?.let { "LAN Handoff Listening: ${it.receiveUrl}" }
+                            ?: "LAN Handoff Receiver: Off (start to receive streams from Nuvio Desktop)",
+                        fontSize = 13.sp,
+                        color = NuvioColors.TextSecondary,
+                        modifier = Modifier.weight(1f),
+                    )
+                    TvActionButton(
+                        text = if (hoInfo != null) "Stop Handoff" else "Start Handoff Receiver",
+                        primary = hoInfo == null,
+                        onClick = { app.toggleHandoffReceiver() },
+                    )
+                }
             }
         }
 
         // 3. Stream Auto-Select & P2P Engine
         item(key = "sec_autoselect") {
             SettingsCard("Stream Auto-Select & P2P Engine") {
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    TvChip(
-                        label = "Auto-Select Best Stream: ${if (settings.autoSelectEnabled) "ON" else "OFF"}",
-                        selected = settings.autoSelectEnabled,
-                        onClick = { app.saveSettings(settings.copy(autoSelectEnabled = !settings.autoSelectEnabled)) },
-                    )
-                    TvChip(
-                        label = "Prefer Cached: ${if (settings.autoSelectPreferCached) "ON" else "OFF"}",
-                        selected = settings.autoSelectPreferCached,
-                        onClick = { app.saveSettings(settings.copy(autoSelectPreferCached = !settings.autoSelectPreferCached)) },
-                    )
-                    TvChip(
-                        label = "Exclude DV: ${if (settings.autoSelectExcludeDv) "ON" else "OFF"}",
-                        selected = settings.autoSelectExcludeDv,
-                        onClick = { app.saveSettings(settings.copy(autoSelectExcludeDv = !settings.autoSelectExcludeDv)) },
-                    )
-                    TvChip(
-                        label = "P2P Torrents: ${if (settings.p2pEnabled) "ON" else "OFF"}",
-                        selected = settings.p2pEnabled,
-                        onClick = { app.saveSettings(settings.copy(p2pEnabled = !settings.p2pEnabled)) },
-                    )
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    item {
+                        TvChip(
+                            label = "Auto-Select Best Stream: ${if (settings.autoSelectEnabled) "ON" else "OFF"}",
+                            selected = settings.autoSelectEnabled,
+                            onClick = { app.saveSettings(settings.copy(autoSelectEnabled = !settings.autoSelectEnabled)) },
+                        )
+                    }
+                    item {
+                        TvChip(
+                            label = "Prefer Cached: ${if (settings.autoSelectPreferCached) "ON" else "OFF"}",
+                            selected = settings.autoSelectPreferCached,
+                            onClick = { app.saveSettings(settings.copy(autoSelectPreferCached = !settings.autoSelectPreferCached)) },
+                        )
+                    }
+                    item {
+                        TvChip(
+                            label = "Exclude DV: ${if (settings.autoSelectExcludeDv) "ON" else "OFF"}",
+                            selected = settings.autoSelectExcludeDv,
+                            onClick = { app.saveSettings(settings.copy(autoSelectExcludeDv = !settings.autoSelectExcludeDv)) },
+                        )
+                    }
+                    item {
+                        TvChip(
+                            label = "P2P Torrents: ${if (settings.p2pEnabled) "ON" else "OFF"}",
+                            selected = settings.p2pEnabled,
+                            onClick = { app.saveSettings(settings.copy(p2pEnabled = !settings.p2pEnabled)) },
+                        )
+                    }
                 }
 
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -315,8 +385,8 @@ fun SettingsScreen(app: NuvioAppState) {
                 }
 
                 Text("External Player Preset", fontSize = 14.sp, color = NuvioColors.TextSecondary)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    listOf("none", "vlc", "kodi", "just_player", "mx_player", "nova").forEach { preset ->
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    items(listOf("none", "vlc", "kodi", "just_player", "mx_player", "nova"), key = { it }) { preset ->
                         TvChip(
                             label = preset.uppercase(),
                             selected = settings.externalPlayerPreset == preset,
@@ -341,8 +411,12 @@ fun SettingsScreen(app: NuvioAppState) {
         item(key = "sec_storage_backup") {
             SettingsCard("Storage & JSON Backup") {
                 val dlDir = dlSnap.downloadsDir
+                var freeSpaceLabel by remember(dlDir) { mutableStateOf("checking...") }
+                LaunchedEffect(dlDir) {
+                    freeSpaceLabel = withContext(Dispatchers.IO) { app.getFreeSpaceLabel(dlDir) }
+                }
                 Text(
-                    text = "Downloads Directory: $dlDir (${app.getFreeSpaceLabel(dlDir)})",
+                    text = "Downloads Directory: $dlDir ($freeSpaceLabel)",
                     fontSize = 13.sp,
                     color = NuvioColors.TextSecondary,
                 )

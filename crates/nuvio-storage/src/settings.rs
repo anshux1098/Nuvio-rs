@@ -282,6 +282,11 @@ pub struct PlayerSettings {
     pub discord_client_id: Option<String>,
     pub watch_party_relay_url: Option<String>,
     pub watch_party_nickname: Option<String>,
+    pub hover_preview_mode: String,
+    pub hover_preview_sound: bool,
+    pub instant_play_mode: bool,
+    pub smart_rewind_subtitles: bool,
+    pub ambient_tint_enabled: bool,
 }
 
 impl Default for PlayerSettings {
@@ -318,6 +323,11 @@ impl Default for PlayerSettings {
             discord_client_id: None,
             watch_party_relay_url: None,
             watch_party_nickname: None,
+            hover_preview_mode: "fast".to_string(),
+            hover_preview_sound: false,
+            instant_play_mode: false,
+            smart_rewind_subtitles: true,
+            ambient_tint_enabled: true,
         }
     }
 }

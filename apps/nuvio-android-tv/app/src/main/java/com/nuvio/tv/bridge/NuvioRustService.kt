@@ -44,6 +44,9 @@ class NuvioRustService(private val context: Context) {
     private val _pairInputEvents = MutableSharedFlow<PairInputPayload>(extraBufferCapacity = 16)
     val pairInputEvents: SharedFlow<PairInputPayload> = _pairInputEvents.asSharedFlow()
 
+    private val _handoffEvents = MutableSharedFlow<HandoffPayload>(extraBufferCapacity = 8)
+    val handoffEvents: SharedFlow<HandoffPayload> = _handoffEvents.asSharedFlow()
+
     private val callback = object : NuvioNativeBridge.Callback {
         override fun onRpcResult(id: String, ok: Boolean, payload: String) {
             val deferred = pending.remove(id) ?: return
@@ -67,6 +70,9 @@ class NuvioRustService(private val context: Context) {
                 }
                 "nuvio://pair-input" -> runCatching {
                     _pairInputEvents.tryEmit(json.decodeFromString<PairInputPayload>(payloadJson))
+                }
+                "nuvio://handoff-received" -> runCatching {
+                    _handoffEvents.tryEmit(json.decodeFromString<HandoffPayload>(payloadJson))
                 }
             }
         }
@@ -442,5 +448,29 @@ class NuvioRustService(private val context: Context) {
     suspend fun updateStoragePaths(downloadsDir: String?): Boolean =
         call("storage_update_paths", buildJsonObject {
             downloadsDir?.let { put("downloadsDir", it) }
+        })
+
+    suspend fun fetchHomeDiscoveryFeed(
+        items: List<MetaPreview>,
+        watchedKeys: List<String>,
+        preferredGenres: List<String>,
+        seed: Int,
+    ): HomeDiscoveryFeed = call("home_discovery_feed", buildJsonObject {
+        put("items", json.encodeToJsonElement(items))
+        putJsonArray("watchedKeys") { watchedKeys.forEach { add(it) } }
+        putJsonArray("preferredGenres") { preferredGenres.forEach { add(it) } }
+        put("seed", seed)
+    })
+
+    suspend fun startHandoffReceiver(): HandoffReceiverInfo = call("handoff_start_receiver")
+
+    suspend fun stopHandoffReceiver(): Boolean = call("handoff_stop_receiver")
+
+    suspend fun getHandoffStatus(): HandoffReceiverInfo? = call("handoff_status")
+
+    suspend fun sendHandoff(targetUrl: String, payload: HandoffPayload): Boolean =
+        call("handoff_send", buildJsonObject {
+            put("targetUrl", targetUrl)
+            put("payload", json.encodeToJsonElement(payload))
         })
 }

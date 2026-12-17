@@ -14,7 +14,9 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -62,6 +64,8 @@ private enum class PlayerDrawer(val title: String) {
     PICTURE("Picture Adjustments"),
     SPEED_ASPECT("Speed, Aspect & Sleep"),
     STATS("Stats for Nerds"),
+    INSIGHT("InSight · Cast & Info"),
+    HANDOFF("LAN Playback Handoff"),
     WATCH_PARTY("Watch Party"),
 }
 
@@ -75,7 +79,7 @@ fun PlayerScreen(
     val activity = context as? Activity
     val settings by app.settings.collectAsState()
 
-    val engine = remember(initialTarget.videoId, initialTarget.url) {
+    val engine = remember(initialTarget.videoId, initialTarget.url, initialTarget.launchNonce) {
         NuvioExoPlayerEngine(context, activity, app, initialTarget)
     }
     DisposableEffect(engine) {
@@ -92,6 +96,8 @@ fun PlayerScreen(
     var hudVisible by remember { mutableStateOf(true) }
     var activeDrawer by remember { mutableStateOf(PlayerDrawer.NONE) }
     var scrubPreviewMs by remember { mutableStateOf<Long?>(null) }
+    var trickPlayRate by remember { mutableStateOf<Float?>(null) }
+    var preTrickPlaySpeed by remember { mutableFloatStateOf(1.0f) }
     var hudInteractionSeq by remember { mutableIntStateOf(0) }
 
     // Auto-hide HUD after 5 seconds when no drawer is open and video is playing
@@ -106,7 +112,7 @@ fun PlayerScreen(
     LaunchedEffect(scrubPreviewMs) {
         val pending = scrubPreviewMs ?: return@LaunchedEffect
         delay(500L)
-        engine.seekTo(pending)
+        engine.seekTo(pending, triggerSmartRewind = pending < snap.positionMs)
         scrubPreviewMs = null
     }
 
@@ -139,6 +145,16 @@ fun PlayerScreen(
             .focusable()
             .onPreviewKeyEvent { keyEvent ->
                 val native = keyEvent.nativeKeyEvent
+                if (native.action == KeyEvent.ACTION_UP &&
+                    (native.keyCode == KeyEvent.KEYCODE_DPAD_RIGHT || native.keyCode == KeyEvent.KEYCODE_MEDIA_FAST_FORWARD)
+                ) {
+                    if (trickPlayRate != null) {
+                        trickPlayRate = null
+                        engine.setSpeed(preTrickPlaySpeed)
+                        return@onPreviewKeyEvent true
+                    }
+                    return@onPreviewKeyEvent false
+                }
                 if (native.action != KeyEvent.ACTION_DOWN) return@onPreviewKeyEvent false
                 hudInteractionSeq++
                 when (native.keyCode) {
@@ -150,27 +166,56 @@ fun PlayerScreen(
                     }
                     KeyEvent.KEYCODE_DPAD_LEFT,
                     KeyEvent.KEYCODE_MEDIA_REWIND -> {
-                        if (!hudVisible || activeDrawer == PlayerDrawer.NONE) {
-                            hudVisible = true
+                        if (!hudVisible && activeDrawer == PlayerDrawer.NONE) {
                             val base = scrubPreviewMs ?: snap.positionMs
                             scrubPreviewMs = (base - 10_000L).coerceAtLeast(0L)
+                            true
+                        } else if (native.keyCode == KeyEvent.KEYCODE_MEDIA_REWIND && activeDrawer == PlayerDrawer.NONE) {
+                            engine.seekRelative(-10_000L)
                             true
                         } else false
                     }
                     KeyEvent.KEYCODE_DPAD_RIGHT,
                     KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> {
-                        if (!hudVisible || activeDrawer == PlayerDrawer.NONE) {
+                        if (!hudVisible && activeDrawer == PlayerDrawer.NONE) {
+                            if (native.repeatCount >= 2) {
+                                scrubPreviewMs = null
+                                if (trickPlayRate == null) {
+                                    preTrickPlaySpeed = snap.speed
+                                }
+                                val nextRate = when (trickPlayRate) {
+                                    null -> 2.0f
+                                    2.0f -> if (native.repeatCount >= 6) 3.0f else 2.0f
+                                    3.0f -> if (native.repeatCount >= 10) 4.0f else 3.0f
+                                    else -> 4.0f
+                                }
+                                if (trickPlayRate != nextRate) {
+                                    trickPlayRate = nextRate
+                                    engine.setSpeed(nextRate)
+                                }
+                            } else {
+                                val base = scrubPreviewMs ?: snap.positionMs
+                                val max = snap.durationMs.takeIf { it > 0L } ?: Long.MAX_VALUE
+                                scrubPreviewMs = (base + 10_000L).coerceAtMost(max)
+                            }
+                            true
+                        } else if (native.keyCode == KeyEvent.KEYCODE_MEDIA_FAST_FORWARD && activeDrawer == PlayerDrawer.NONE) {
+                            engine.seekRelative(10_000L)
+                            true
+                        } else false
+                    }
+                    KeyEvent.KEYCODE_DPAD_DOWN -> {
+                        if (!hudVisible && activeDrawer == PlayerDrawer.NONE) {
                             hudVisible = true
-                            val base = scrubPreviewMs ?: snap.positionMs
-                            val max = snap.durationMs.takeIf { it > 0L } ?: Long.MAX_VALUE
-                            scrubPreviewMs = (base + 10_000L).coerceAtMost(max)
+                            activeDrawer = PlayerDrawer.INSIGHT
                             true
                         } else false
                     }
                     KeyEvent.KEYCODE_DPAD_CENTER,
                     KeyEvent.KEYCODE_ENTER -> {
                         if (scrubPreviewMs != null) {
-                            engine.seekTo(scrubPreviewMs!!)
+                            val pending = scrubPreviewMs!!
+                            engine.seekTo(pending, triggerSmartRewind = pending < snap.positionMs)
                             scrubPreviewMs = null
                             true
                         } else if (!hudVisible) {
@@ -179,7 +224,6 @@ fun PlayerScreen(
                         } else false
                     }
                     KeyEvent.KEYCODE_DPAD_UP,
-                    KeyEvent.KEYCODE_DPAD_DOWN,
                     KeyEvent.KEYCODE_MENU -> {
                         if (!hudVisible) {
                             hudVisible = true
@@ -352,11 +396,33 @@ fun PlayerScreen(
                         }
                     }
                 }
-                Text(
-                    text = if (snap.isBuffering) "Buffering..." else "${snap.stats.width}x${snap.stats.height}",
-                    fontSize = 13.sp,
-                    color = NuvioColors.TextSecondary,
-                )
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                    if (snap.smartRewindSubActive) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(Color.White.copy(alpha = 0.2f))
+                                .padding(horizontal = 12.dp, vertical = 4.dp),
+                        ) {
+                            Text("CC Smart Rewind (15s)", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                        }
+                    }
+                    trickPlayRate?.let { rate ->
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(Color.White)
+                                .padding(horizontal = 14.dp, vertical = 4.dp),
+                        ) {
+                            Text("⏩ ${rate.toInt()}x", fontSize = 13.sp, fontWeight = FontWeight.Black, color = NuvioColors.OnWhite)
+                        }
+                    }
+                    Text(
+                        text = if (snap.isBuffering) "Buffering..." else "${snap.stats.width}x${snap.stats.height}",
+                        fontSize = 13.sp,
+                        color = NuvioColors.TextSecondary,
+                    )
+                }
             }
 
             // Bottom timeline + actions
@@ -400,30 +466,34 @@ fun PlayerScreen(
                     )
                 }
 
-                Row(
+                LazyRow(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    TvActionButton(
-                        text = if (snap.isPlaying) "Pause" else "Play",
-                        primary = true,
-                        leadingIcon = { Icon(if (snap.isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow, null) },
-                        onClick = { engine.togglePlayPause() },
-                    )
-                    TvActionButton("-10s", onClick = { engine.seekRelative(-10_000L) })
-                    TvActionButton("+10s", onClick = { engine.seekRelative(10_000L) })
-                    TvActionButton("Audio", onClick = { activeDrawer = PlayerDrawer.AUDIO })
-                    TvActionButton("Subtitles", onClick = { activeDrawer = PlayerDrawer.SUBTITLES })
-                    TvActionButton("Sources", onClick = { activeDrawer = PlayerDrawer.SOURCES })
-                    if (engine.currentTarget.episodesQueue.isNotEmpty()) {
-                        TvActionButton("Up Next", onClick = { activeDrawer = PlayerDrawer.EPISODES })
+                    item(key = "btn_play") {
+                        TvActionButton(
+                            text = if (snap.isPlaying) "Pause" else "Play",
+                            primary = true,
+                            leadingIcon = { Icon(if (snap.isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow, null) },
+                            onClick = { engine.togglePlayPause() },
+                        )
                     }
-                    TvActionButton("Sync & Night", onClick = { activeDrawer = PlayerDrawer.SYNC_AUDIO })
-                    TvActionButton("Picture", onClick = { activeDrawer = PlayerDrawer.PICTURE })
-                    TvActionButton("More", onClick = { activeDrawer = PlayerDrawer.SPEED_ASPECT })
-                    TvActionButton("Stats", onClick = { activeDrawer = PlayerDrawer.STATS })
-                    TvActionButton("Party", onClick = { activeDrawer = PlayerDrawer.WATCH_PARTY })
+                    item(key = "btn_rew") { TvActionButton("-10s", onClick = { engine.seekRelative(-10_000L) }) }
+                    item(key = "btn_fwd") { TvActionButton("+10s", onClick = { engine.seekRelative(10_000L) }) }
+                    item(key = "btn_audio") { TvActionButton("Audio", onClick = { activeDrawer = PlayerDrawer.AUDIO }) }
+                    item(key = "btn_subs") { TvActionButton("Subtitles", onClick = { activeDrawer = PlayerDrawer.SUBTITLES }) }
+                    item(key = "btn_sources") { TvActionButton("Sources", onClick = { activeDrawer = PlayerDrawer.SOURCES }) }
+                    if (engine.currentTarget.episodesQueue.isNotEmpty()) {
+                        item(key = "btn_upnext") { TvActionButton("Up Next", onClick = { activeDrawer = PlayerDrawer.EPISODES }) }
+                    }
+                    item(key = "btn_sync") { TvActionButton("Sync & Night", onClick = { activeDrawer = PlayerDrawer.SYNC_AUDIO }) }
+                    item(key = "btn_pic") { TvActionButton("Picture", onClick = { activeDrawer = PlayerDrawer.PICTURE }) }
+                    item(key = "btn_more") { TvActionButton("More", onClick = { activeDrawer = PlayerDrawer.SPEED_ASPECT }) }
+                    item(key = "btn_insight") { TvActionButton("InSight", onClick = { activeDrawer = PlayerDrawer.INSIGHT }) }
+                    item(key = "btn_handoff") { TvActionButton("Handoff", onClick = { activeDrawer = PlayerDrawer.HANDOFF }) }
+                    item(key = "btn_stats") { TvActionButton("Stats", onClick = { activeDrawer = PlayerDrawer.STATS }) }
+                    item(key = "btn_party") { TvActionButton("Party", onClick = { activeDrawer = PlayerDrawer.WATCH_PARTY }) }
                 }
             }
         }
@@ -553,7 +623,7 @@ private fun PlayerSideDrawer(
                         TvActionButton(
                             text = "S${ep.seasonNumber ?: 1}E${ep.episodeNumber ?: 1} • ${ep.title}",
                             onClick = {
-                                engine.playNextEpisode()
+                                engine.playEpisodeFromQueue(ep)
                                 onClose()
                             },
                             modifier = Modifier.fillMaxWidth(),
@@ -651,6 +721,94 @@ private fun PlayerSideDrawer(
                     item { Text("Buffer Tier: ${st.bufferProfile}", color = NuvioColors.Accent, fontSize = 14.sp) }
                     snap.torrentStats?.let { ts ->
                         item { Text("P2P Peers: ${ts.peers} • ${"%.1f".format(ts.progressPercent)}%", color = NuvioColors.Accent, fontSize = 14.sp) }
+                    }
+                }
+                PlayerDrawer.INSIGHT -> {
+                    val curTarget = engine.currentTarget
+                    item {
+                        Text(curTarget.title, fontSize = 18.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                    }
+                    curTarget.plot?.takeIf { it.isNotBlank() }?.let { plot ->
+                        item { Text(plot, fontSize = 13.sp, color = NuvioColors.TextSecondary) }
+                    }
+                    if (curTarget.cast.isNotEmpty()) {
+                        item { Text("Cast & Characters", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = Color.White) }
+                        itemsIndexed(curTarget.cast.take(12), key = { idx, member -> "${idx}_${member.name}_${member.role.orEmpty()}" }) { _, member ->
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(NuvioColors.BgCard)
+                                    .padding(10.dp),
+                            ) {
+                                Text(member.name, fontSize = 14.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                                member.role?.let { Text(it, fontSize = 12.sp, color = NuvioColors.TextSecondary) }
+                            }
+                        }
+                    } else {
+                        item { Text("No cast credits provided for this stream.", fontSize = 13.sp, color = NuvioColors.TextSecondary) }
+                    }
+                }
+                PlayerDrawer.HANDOFF -> {
+                    item {
+                        val hoInfo by app.handoffInfo.collectAsState()
+                        var targetInput by remember { mutableStateOf("") }
+                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Text(
+                                text = hoInfo?.let { "This TV Receiver: ${it.receiveUrl}" }
+                                    ?: "Start receiver so Desktop can beam streams directly to this TV.",
+                                fontSize = 13.sp,
+                                color = NuvioColors.TextSecondary,
+                            )
+                            TvActionButton(
+                                text = if (hoInfo != null) "Stop TV Receiver" else "Start TV Receiver",
+                                primary = hoInfo == null,
+                                onClick = { app.toggleHandoffReceiver() },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            OutlinedTextField(
+                                value = targetInput,
+                                onValueChange = { targetInput = it },
+                                placeholder = { Text("Desktop http://192.168.x.x:PORT/handoff", color = NuvioColors.TextMuted) },
+                                singleLine = true,
+                                colors = OutlinedTextFieldDefaults.colors(focusedTextColor = Color.White, unfocusedTextColor = Color.White),
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            TvActionButton(
+                                text = "Beam Active Stream to Desktop",
+                                onClick = {
+                                    val t = engine.currentTarget
+                                    val targetAddr = targetInput.trim()
+                                    app.scope.launch {
+                                        val ok = app.sendHandoffToTarget(
+                                            targetAddr,
+                                            com.nuvio.tv.model.HandoffPayload(
+                                                url = t.url,
+                                                headers = t.headers,
+                                                title = t.title,
+                                                subtitle = t.subtitle,
+                                                contentId = t.contentId,
+                                                contentType = t.contentType,
+                                                videoId = t.videoId,
+                                                imdbId = t.imdbId,
+                                                poster = t.poster,
+                                                backdrop = t.backdrop,
+                                                seasonNumber = t.seasonNumber,
+                                                episodeNumber = t.episodeNumber,
+                                                episodeTitle = t.episodeTitle,
+                                                positionMs = snap.positionMs,
+                                                audioLang = snap.audioTracks.firstOrNull { it.selected }?.language,
+                                                subLang = snap.subtitleTracks.firstOrNull { it.selected }?.language,
+                                            )
+                                        )
+                                        if (ok) {
+                                            engine.setPaused(true)
+                                        }
+                                    }
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
                     }
                 }
                 PlayerDrawer.WATCH_PARTY -> {
