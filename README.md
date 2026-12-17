@@ -207,14 +207,26 @@ Connect in **Settings → Integrations** via **Device Code OAuth**:
 
 ---
 
+## 📺 Android TV (`apps/nuvio-android-tv`)
+
+Nuvio also ships a native **Android TV** Leanback client (`minSdk 26`, `targetSdk 35`, 16 KB ELF page-aligned for `arm64-v8a` & `armeabi-v7a`) sharing the exact same Rust core via [`crates/nuvio-mobile-ffi`](crates/nuvio-mobile-ffi):
+
+- **10-Foot Compose for TV UI**: Collapsible navigation rail, spotlight Hero carousel, Continue Watching, Discover filters, Release Calendar, FTS5 + addon search, Detail with spoiler blur & More Like This, Addons, Offline Downloads, and Settings.
+- **QR Companion (`/pair`)**: Built-in Axum LAN web input lets you scan a QR code from your phone to send addon URLs, direct network/WebDAV links, or search queries without typing on a TV remote.
+- **Stream-Optimized Media3 Engine**: RAM-adaptive 3-tier (`Low-RAM` / `Standard` / `4K Shield`) and loopback `DefaultLoadControl`, `org.jellyfin.media3:media3-ffmpeg-decoder` software audio (DTS / TrueHD / AC3 / EAC3), Dolby Vision Profile 7 → HEVC fallback selector, Auto Frame Rate (AFR) display mode matching, `DynamicsProcessing` Night Mode & Dialogue Boost, PCM audio sync offset, Media3 video picture adjustments, dual subtitles, IntroDB/AniSkip, Trakt scrobbling, Watch Party sync/chat, and external player handoff (VLC / Kodi / Just Player / MX / Nova).
+
+---
+
 ## 🏗️ Architecture
 
-`nuvio-rs` enforces strict separation between UI-agnostic Rust crates and the thin Tauri v2 desktop shell:
+`nuvio-rs` enforces strict separation between UI-agnostic Rust crates and thin native adapters for desktop (`nuvio-tauri`) and Android TV (`nuvio-android-tv`):
 
 ```mermaid
 flowchart LR
     UI["React 19 + TypeScript + Tailwind\n(Browse Shell + Transparent PlayerOverlay)"]
     IPC["apps/nuvio-tauri/src-tauri\nThin Tauri v2 IPC + SMTC + Discord RPC"]
+    TVUI["apps/nuvio-android-tv\nCompose for TV + Media3 + Jellyfin FFmpeg"]
+    JNI["crates/nuvio-mobile-ffi\n16KB JNI Async JSON-RPC + LAN /pair"]
 
     CORE["crates/nuvio-core\nStremio Addons · Scorer · Trakt · IntroDB/AniSkip · Discord Frames"]
     STORAGE["crates/nuvio-storage\nSQLite WAL · FTS5 · Downloads · DPAPI Secrets · Profiles"]
@@ -222,10 +234,14 @@ flowchart LR
     PLAYER["crates/nuvio-player\nlibmpv Config · Tracks/Chapters · Audio/Video Filters · Telemetry"]
 
     UI <-->|"Tauri invoke / events"| IPC
+    TVUI <-->|"JNI async RPC / events"| JNI
     IPC --> CORE
     IPC --> STORAGE
     IPC --> ENGINE
     IPC --> PLAYER
+    JNI --> CORE
+    JNI --> STORAGE
+    JNI --> ENGINE
 ```
 
 | Crate / App | Responsibility |
@@ -234,7 +250,9 @@ flowchart LR
 | [`crates/nuvio-storage`](crates/nuvio-storage) | Async SQLite persistence (`rusqlite` via `tokio::task::spawn_blocking`) for 6 profiles, addons, watch progress, library items, offline downloads metadata, per-show track prefs, FTS5 local search index, LRU image cache index, DPAPI-encrypted Trakt secrets, and JSON backups. |
 | [`crates/nuvio-engine`](crates/nuvio-engine) | `librqbit` P2P torrent engine (persistent DHT, sequential streaming, season-pack reuse), async HTTP Range & P2P `DownloadEngine`, Watch Party WebSocket host & client (`axum` + `tokio-tungstenite`), `LocalFileRangeSource`, and loopback HTTP `206` bridge. |
 | [`crates/nuvio-player`](crates/nuvio-player) | UI-agnostic `libmpv` config (multi-GPU profiles, DV7 tone-mapping, RTX VSR/HDR), subtitle styling, dual subtitles, audio filter graphs, video adjustments, track/chapter parsing, and telemetry snapshots. |
+| [`crates/nuvio-mobile-ffi`](crates/nuvio-mobile-ffi) | Android JNI bridge (`jni` 0.22), async Tokio JSON-RPC dispatcher, 16 KB ELF page alignment, `rustls-platform-verifier` integration, and `/pair` LAN companion server. |
 | [`apps/nuvio-tauri`](apps/nuvio-tauri) | Thin Tauri v2 IPC adapter (`src-tauri`) + React/TypeScript/Tailwind frontend (`src`) with Home, Discover, Calendar, Search, Detail, Library, Downloads, Addons, Settings, and transparent `PlayerOverlay` views. |
+| [`apps/nuvio-android-tv`](apps/nuvio-android-tv) | Native Kotlin + Jetpack Compose for TV + Media3 ExoPlayer app (`arm64-v8a` & `armeabi-v7a`) with D-pad HUD, hardware/loopback buffer tuning, and background engine service. |
 
 ---
 
@@ -333,6 +351,20 @@ cargo tree -i aws-lc-sys
 - **Manual dry-run**: `Actions → Release Windows Installers → Run workflow` (`gh workflow run release.yml`).
 - **Tagged release**: `git tag -a v3.0.0 -m "Release v3.0.0" && git push origin v3.0.0`.
 - **Signed Auto-Updater (`latest.json`)**: Generate keys via `npm --prefix apps/nuvio-tauri run tauri signer generate` and add `TAURI_SIGNING_PRIVATE_KEY`, `TAURI_SIGNING_PUBLIC_KEY` (and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` if needed) in **Repository Settings → Secrets and variables → Actions**.
+
+### 6. Build & Release Android TV APK
+
+Requires **JDK 17**, **Android SDK (API 35)**, **NDK r29 (`29.0.14206865`)**, `cargo-ndk`, and Rust targets `aarch64-linux-android` + `armv7-linux-androideabi`:
+
+```powershell
+$env:ANDROID_NDK_HOME = "$env:ANDROID_HOME\ndk\29.0.14206865"
+cargo ndk -t arm64-v8a -t armeabi-v7a -P 26 -o apps/nuvio-android-tv/app/src/main/jniLibs build --release -p nuvio-mobile-ffi
+Push-Location apps/nuvio-android-tv
+.\gradlew.bat testDebugUnitTest assembleRelease
+Pop-Location
+```
+
+[`.github/workflows/release-android-tv.yml`](.github/workflows/release-android-tv.yml) automatically builds and uploads `app-release.apk` on `workflow_dispatch` or `v*` tag pushes.
 
 </details>
 
