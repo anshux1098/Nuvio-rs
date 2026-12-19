@@ -144,7 +144,11 @@ impl DownloadEngine {
             let mut cancel_wait = cancel_rx.clone();
             let _permit = tokio::select! {
                 _ = wait_flag(&mut cancel_wait) => {
-                    let bytes = tokio::fs::metadata(&req.target_path).await.map(|m| m.len()).unwrap_or(0);
+                    let part_path = part_file_path(&req.target_path);
+                    let bytes = match tokio::fs::metadata(&part_path).await {
+                        Ok(m) => m.len(),
+                        Err(_) => tokio::fs::metadata(&req.target_path).await.map(|m| m.len()).unwrap_or(0),
+                    };
                     let _ = engine.event_tx.send(DownloadTransferEvent::Paused {
                         id: req.id.clone(),
                         bytes_downloaded: bytes,
@@ -297,10 +301,17 @@ impl DownloadEngine {
                 .map_err(|e| (0, None, format!("failed to create download directory: {e}")))?;
         }
 
-        let existing_bytes = tokio::fs::metadata(&req.target_path)
-            .await
-            .map(|m| m.len())
-            .unwrap_or(0);
+        let part_path = part_file_path(&req.target_path);
+        let part_bytes = tokio::fs::metadata(&part_path).await.ok().map(|m| m.len());
+        let legacy_target_bytes = if part_bytes.is_none() {
+            tokio::fs::metadata(&req.target_path)
+                .await
+                .ok()
+                .map(|m| m.len())
+        } else {
+            None
+        };
+        let existing_bytes = part_bytes.or(legacy_target_bytes).unwrap_or(0);
 
         let mut builder = self.http.get(url);
         for (k, v) in &req.headers {
@@ -341,10 +352,21 @@ impl DownloadEngine {
                             ));
                         }
                     }
+                    if part_bytes.is_none() && legacy_target_bytes.is_some() {
+                        tokio::fs::rename(&req.target_path, &part_path)
+                            .await
+                            .map_err(|e| {
+                                (
+                                    existing_bytes,
+                                    total,
+                                    format!("failed to stage partial download file: {e}"),
+                                )
+                            })?;
+                    }
                     let file = tokio::fs::OpenOptions::new()
                         .create(true)
                         .append(true)
-                        .open(&req.target_path)
+                        .open(&part_path)
                         .await
                         .map_err(|e| {
                             (
@@ -360,7 +382,7 @@ impl DownloadEngine {
                         existing_bytes,
                         "Server returned Content-Range starting at 0; restarting download from beginning"
                     );
-                    let file = tokio::fs::File::create(&req.target_path)
+                    let file = tokio::fs::File::create(&part_path)
                         .await
                         .map_err(|e| (0, total, format!("failed to recreate download file: {e}")))?;
                     (0u64, total, file)
@@ -381,6 +403,17 @@ impl DownloadEngine {
                 );
                 if let Some(total_len) = total {
                     if total_len == existing_bytes {
+                        if part_bytes.is_some() {
+                            finalize_part_file(&part_path, &req.target_path)
+                                .await
+                                .map_err(|e| {
+                                    (
+                                        existing_bytes,
+                                        Some(total_len),
+                                        format!("failed to finalize download file: {e}"),
+                                    )
+                                })?;
+                        }
                         return Ok(TransferEnd::Completed {
                             bytes_downloaded: existing_bytes,
                             total_bytes: Some(total_len),
@@ -402,7 +435,7 @@ impl DownloadEngine {
                     );
                 }
                 let total = resp.content_length();
-                let file = tokio::fs::File::create(&req.target_path)
+                let file = tokio::fs::File::create(&part_path)
                     .await
                     .map_err(|e| (0, total, format!("failed to create download file: {e}")))?;
                 (0u64, total, file)
@@ -469,6 +502,16 @@ impl DownloadEngine {
         file.sync_data()
             .await
             .map_err(|e| (downloaded, total_bytes, format!("disk sync failed: {e}")))?;
+        drop(file);
+        finalize_part_file(&part_path, &req.target_path)
+            .await
+            .map_err(|e| {
+                (
+                    downloaded,
+                    total_bytes,
+                    format!("failed to finalize download file: {e}"),
+                )
+            })?;
 
         Ok(TransferEnd::Completed {
             bytes_downloaded: downloaded,
@@ -531,10 +574,17 @@ impl DownloadEngine {
             g = self.p2p_download_lock.lock() => g,
         };
 
-        let existing_bytes = tokio::fs::metadata(&req.target_path)
-            .await
-            .map(|m| m.len())
-            .unwrap_or(0);
+        let part_path = part_file_path(&req.target_path);
+        let part_bytes = tokio::fs::metadata(&part_path).await.ok().map(|m| m.len());
+        let legacy_target_bytes = if part_bytes.is_none() {
+            tokio::fs::metadata(&req.target_path)
+                .await
+                .ok()
+                .map(|m| m.len())
+        } else {
+            None
+        };
+        let existing_bytes = part_bytes.or(legacy_target_bytes).unwrap_or(0);
 
         let p2p = self
             .get_or_init_p2p(&req.p2p_temp_dir)
@@ -676,6 +726,17 @@ impl DownloadEngine {
             total_bytes: total_bytes.or(Some(downloaded)),
         })
     }
+}
+
+/// Returns the temporary `.part` staging path used while an HTTP download is in progress.
+pub fn part_file_path(target: &Path) -> PathBuf {
+    let mut os = target.as_os_str().to_os_string();
+    os.push(".part");
+    PathBuf::from(os)
+}
+
+async fn finalize_part_file(part_path: &Path, target_path: &Path) -> Result<(), std::io::Error> {
+    tokio::fs::rename(part_path, target_path).await
 }
 
 async fn wait_flag(rx: &mut watch::Receiver<bool>) {
@@ -862,6 +923,74 @@ mod tests {
         assert!(completed);
         let written = std::fs::read(&target).unwrap();
         assert_eq!(written.as_slice(), payload);
+        assert!(!part_file_path(&target).exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn http_download_stages_in_part_file_and_renames_atomically() {
+        let payload = b"staged-download-payload-0123456789";
+        let app = Router::new().route(
+            "/fresh.bin",
+            get(move || async move { (StatusCode::OK, Body::from(payload.to_vec())) }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "nuvio_dl_part_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("fresh.bin");
+        let part = part_file_path(&target);
+        // Seed partial `.part` file to verify `.part` resume and atomic promotion.
+        std::fs::write(&part, &payload[..7]).unwrap();
+
+        let (engine, mut rx) = DownloadEngine::new();
+        engine
+            .enqueue(DownloadTransferRequest {
+                id: "dl-part".into(),
+                target_path: target.clone(),
+                source_kind: "http".into(),
+                source_url: Some(format!("http://{addr}/fresh.bin")),
+                headers: HashMap::new(),
+                info_hash: None,
+                file_idx: None,
+                file_must_include: None,
+                sources: vec![],
+                p2p_temp_dir: dir.join(".p2p_tmp"),
+            })
+            .await
+            .unwrap();
+
+        let mut completed = false;
+        while let Some(ev) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("event timeout")
+        {
+            if let DownloadTransferEvent::Completed {
+                id,
+                bytes_downloaded,
+                ..
+            } = ev
+            {
+                assert_eq!(id, "dl-part");
+                assert_eq!(bytes_downloaded, payload.len() as u64);
+                completed = true;
+                break;
+            }
+        }
+        assert!(completed);
+        assert_eq!(std::fs::read(&target).unwrap().as_slice(), payload);
+        assert!(!part.exists(), ".part file should be renamed into target");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

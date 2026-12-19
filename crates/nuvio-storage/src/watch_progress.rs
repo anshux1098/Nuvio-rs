@@ -392,6 +392,80 @@ impl WatchProgressRepository {
             .await
     }
 
+    /// Marks a batch of items as completed (`100%`, `is_completed = 1`) inside a single
+    /// SQLite transaction. Returns the number of entries written.
+    pub async fn mark_watched_batch(
+        &self,
+        profile_index: i32,
+        inputs: Vec<MarkWatchedInput>,
+    ) -> StorageResult<usize> {
+        if inputs.is_empty() {
+            return Ok(0);
+        }
+        let updated_at = now_epoch_ms();
+        self.db
+            .with_conn(move |conn| {
+                let tx = conn.transaction()?;
+                let mut count = 0usize;
+                {
+                    let mut stmt = tx.prepare(
+                        "
+                        INSERT INTO watch_progress (
+                            profile_id, progress_key, content_id, content_type, video_id,
+                            title, poster, backdrop, season_number, episode_number, episode_title,
+                            position_ms, duration_ms, progress_percent, is_completed,
+                            last_updated_epoch_ms
+                        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12, 100.0, 1, ?13)
+                        ON CONFLICT(profile_id, progress_key) DO UPDATE SET
+                            video_id = excluded.video_id,
+                            title = excluded.title,
+                            poster = COALESCE(excluded.poster, watch_progress.poster),
+                            backdrop = COALESCE(excluded.backdrop, watch_progress.backdrop),
+                            episode_title = COALESCE(excluded.episode_title, watch_progress.episode_title),
+                            duration_ms = CASE
+                                WHEN watch_progress.duration_ms > 0 THEN watch_progress.duration_ms
+                                ELSE excluded.duration_ms
+                            END,
+                            position_ms = CASE
+                                WHEN watch_progress.duration_ms > 0 THEN watch_progress.duration_ms
+                                ELSE excluded.duration_ms
+                            END,
+                            progress_percent = 100.0,
+                            is_completed = 1,
+                            last_updated_epoch_ms = excluded.last_updated_epoch_ms
+                        ",
+                    )?;
+                    for input in inputs {
+                        let progress_key = build_progress_key(
+                            &input.content_id,
+                            input.season_number,
+                            input.episode_number,
+                        );
+                        let duration_ms = input.duration_ms.filter(|d| *d > 0).unwrap_or(1_800_000);
+                        stmt.execute(params![
+                            profile_index,
+                            progress_key,
+                            input.content_id,
+                            input.content_type,
+                            input.video_id,
+                            input.title,
+                            input.poster,
+                            input.backdrop,
+                            input.season_number,
+                            input.episode_number,
+                            input.episode_title,
+                            duration_ms,
+                            updated_at
+                        ])?;
+                        count += 1;
+                    }
+                }
+                tx.commit()?;
+                Ok(count)
+            })
+            .await
+    }
+
     /// Lists canonical `progress_key` values marked completed for `profile_index`.
     pub async fn list_watched_keys(&self, profile_index: i32) -> StorageResult<Vec<String>> {
         self.db

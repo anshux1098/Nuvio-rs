@@ -1002,6 +1002,21 @@ pub async fn profile_create(
 }
 
 #[tauri::command]
+pub async fn profile_delete(
+    state: State<'_, AppState>,
+    profile_index: i32,
+) -> Result<BootstrapPayload, String> {
+    if profile_index == PRIMARY_PROFILE_INDEX {
+        return Err("primary profile 1 cannot be deleted".to_string());
+    }
+    ProfileRepository::new(state.db.clone())
+        .delete_profile(profile_index)
+        .await
+        .map_err(|e| e.to_string())?;
+    build_bootstrap_payload(&state, false).await
+}
+
+#[tauri::command]
 pub async fn addon_install(
     state: State<'_, AppState>,
     url: String,

@@ -51,6 +51,7 @@ data class PlayerUiSnapshot(
     val subtitleTracks: List<TvTrackInfo> = emptyList(),
     val addonSubtitles: List<AddonSubtitleGroup> = emptyList(),
     val activeAddonSubUrl: String? = null,
+    val primaryAddonSubText: String? = null,
     val activeSecondarySubUrl: String? = null,
     val secondarySubText: String? = null,
     val skipSegments: List<SkipSegment> = emptyList(),

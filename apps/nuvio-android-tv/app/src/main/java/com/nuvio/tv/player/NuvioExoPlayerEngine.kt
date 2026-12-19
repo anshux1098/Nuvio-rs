@@ -66,11 +66,14 @@ class NuvioExoPlayerEngine(
     private var appliedAfrForCurrentItem = false
     private var sleepDeadlineElapsedMs: Long = 0L
     private var preSmartRewindTrackParams: TrackSelectionParameters? = null
+    private var preAddonSubTrackParams: TrackSelectionParameters? = null
+    private var primaryAddonCues: List<DualSubCue> = emptyList()
     private var secondaryCues: List<DualSubCue> = emptyList()
     private var tickerJob: Job? = null
     private var progressJob: Job? = null
     private var statsJob: Job? = null
     private var smartRewindSubJob: Job? = null
+    private var primaryAddonSubJob: Job? = null
 
     private var audioFocusRequest: AudioFocusRequest? = null
     private val noisyReceiver = object : BroadcastReceiver() {
@@ -214,7 +217,7 @@ class NuvioExoPlayerEngine(
         mediaSession = MediaSession.Builder(context, exo).build()
         player = exo
 
-        val mediaItem = buildMediaItem(target, snapshot.value.activeAddonSubUrl)
+        val mediaItem = buildMediaItem(target)
         appliedInitialResume = false
         abandonAudioFocus()
         requestAudioFocus()
@@ -230,8 +233,8 @@ class NuvioExoPlayerEngine(
         )
     }
 
-    private fun buildMediaItem(target: PlayerLaunchTarget, addonSubUrl: String?): MediaItem {
-        val builder = MediaItem.Builder()
+    private fun buildMediaItem(target: PlayerLaunchTarget): MediaItem {
+        return MediaItem.Builder()
             .setUri(target.url)
             .setMediaMetadata(
                 MediaMetadata.Builder()
@@ -239,16 +242,7 @@ class NuvioExoPlayerEngine(
                     .setSubtitle(target.subtitle)
                     .build()
             )
-        if (!addonSubUrl.isNullOrBlank()) {
-            val mime = if (addonSubUrl.contains(".vtt", ignoreCase = true)) MimeTypes.TEXT_VTT else MimeTypes.APPLICATION_SUBRIP
-            val subCfg = MediaItem.SubtitleConfiguration.Builder(Uri.parse(addonSubUrl))
-                .setMimeType(mime)
-                .setSelectionFlags(C.SELECTION_FLAG_DEFAULT)
-                .setLabel("Addon Sub")
-                .build()
-            builder.setSubtitleConfigurations(listOf(subCfg))
-        }
-        return builder.build()
+            .build()
     }
 
     private val playerListener = object : Player.Listener {
@@ -319,6 +313,7 @@ class NuvioExoPlayerEngine(
         }
 
         override fun onCues(cueGroup: CueGroup) {
+            if (snapshot.value.activeAddonSubUrl != null) return
             boundSubtitleView?.setCues(cueGroup.cues)
         }
 
@@ -487,11 +482,10 @@ class NuvioExoPlayerEngine(
                     }
                 }
 
-                // Dual subtitle text lookup
-                val secText = SecondarySubtitleHelper.findActiveText(
-                    secondaryCues,
-                    pos - (cur.subtitleDelaySec * 1000.0).toLong(),
-                )
+                // Live primary addon + dual secondary subtitle text lookup
+                val delayedPosMs = pos - (cur.subtitleDelaySec * 1000.0).toLong()
+                val primaryAddonText = SecondarySubtitleHelper.findActiveText(primaryAddonCues, delayedPosMs)
+                val secText = SecondarySubtitleHelper.findActiveText(secondaryCues, delayedPosMs)
 
                 // Sleep timer countdown using wall-clock time
                 var sleepRem = cur.sleepTimerRemainingSec
@@ -511,6 +505,7 @@ class NuvioExoPlayerEngine(
                     durationMs = dur,
                     bufferedMs = buf,
                     activeSkipSegment = activeSkip,
+                    primaryAddonSubText = primaryAddonText,
                     secondarySubText = secText,
                     sleepTimerRemainingSec = sleepRem,
                 )
@@ -664,6 +659,11 @@ class NuvioExoPlayerEngine(
     fun selectInternalSubtitle(track: TvTrackInfo?) {
         val exo = player ?: return
         cancelSmartRewindSubtitles()
+        primaryAddonSubJob?.cancel()
+        primaryAddonSubJob = null
+        primaryAddonCues = emptyList()
+        preAddonSubTrackParams = null
+
         val builder = exo.trackSelectionParameters.buildUpon()
         if (track == null) {
             builder.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
@@ -675,11 +675,11 @@ class NuvioExoPlayerEngine(
             }
         }
         exo.trackSelectionParameters = builder.build()
-        if (snapshot.value.activeAddonSubUrl != null) {
-            val pos = exo.currentPosition
-            snapshot.value = snapshot.value.copy(activeAddonSubUrl = null)
-            exo.setMediaItem(buildMediaItem(currentTarget, null), pos)
-            exo.prepare()
+        if (snapshot.value.activeAddonSubUrl != null || snapshot.value.primaryAddonSubText != null) {
+            snapshot.value = snapshot.value.copy(
+                activeAddonSubUrl = null,
+                primaryAddonSubText = null,
+            )
         }
         scope.launch {
             app.rust.setContentTrackPref(
@@ -694,15 +694,48 @@ class NuvioExoPlayerEngine(
     fun selectAddonSubtitle(url: String) {
         val exo = player ?: return
         cancelSmartRewindSubtitles()
-        val pos = exo.currentPosition
-        val wasPlaying = exo.playWhenReady
-        snapshot.value = snapshot.value.copy(activeAddonSubUrl = url)
+        primaryAddonSubJob?.cancel()
+        if (preAddonSubTrackParams == null) {
+            preAddonSubTrackParams = exo.trackSelectionParameters
+        }
         exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon()
-            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
             .build()
-        exo.setMediaItem(buildMediaItem(currentTarget, url), pos)
-        exo.prepare()
-        exo.playWhenReady = wasPlaying
+        boundSubtitleView?.setCues(emptyList())
+        primaryAddonCues = emptyList()
+        snapshot.value = snapshot.value.copy(
+            activeAddonSubUrl = url,
+            primaryAddonSubText = null,
+        )
+        primaryAddonSubJob = scope.launch {
+            val cues = SecondarySubtitleHelper.fetchAndParse(url, app.settings.value.subtitleStyle.stripSdh)
+            if (!isActive || snapshot.value.activeAddonSubUrl != url) return@launch
+            if (cues.isEmpty()) {
+                val prev = preAddonSubTrackParams
+                preAddonSubTrackParams = null
+                player?.let { activeExo ->
+                    val restore = activeExo.trackSelectionParameters.buildUpon()
+                    val wasDisabled = prev?.disabledTrackTypes?.contains(C.TRACK_TYPE_TEXT) ?: true
+                    restore.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, wasDisabled)
+                    restore.clearOverridesOfType(C.TRACK_TYPE_TEXT)
+                    prev?.overrides?.entries
+                        ?.firstOrNull { it.key.type == C.TRACK_TYPE_TEXT }
+                        ?.let { restore.setOverrideForType(it.value) }
+                    activeExo.trackSelectionParameters = restore.build()
+                }
+                snapshot.value = snapshot.value.copy(
+                    activeAddonSubUrl = null,
+                    primaryAddonSubText = null,
+                )
+                app.showToast("Could not load addon subtitle cues")
+                return@launch
+            }
+            primaryAddonCues = cues
+            val delayedPosMs = (player?.currentPosition ?: 0L) - (snapshot.value.subtitleDelaySec * 1000.0).toLong()
+            snapshot.value = snapshot.value.copy(
+                primaryAddonSubText = SecondarySubtitleHelper.findActiveText(cues, delayedPosMs),
+            )
+        }
     }
 
     fun selectSecondarySubtitle(url: String?) {
@@ -825,6 +858,10 @@ class NuvioExoPlayerEngine(
 
             currentTarget.p2pSessionId?.let { app.rust.stopSession(it) }
             cancelSmartRewindSubtitles(restorePrevious = false)
+            primaryAddonSubJob?.cancel()
+            primaryAddonSubJob = null
+            primaryAddonCues = emptyList()
+            preAddonSubTrackParams = null
             secondaryCues = emptyList()
             lastAppliedSkipStart = null
             lastSavedProgressMs = -1L
@@ -834,6 +871,7 @@ class NuvioExoPlayerEngine(
             traktPaused = false
             snapshot.value = snapshot.value.copy(
                 activeAddonSubUrl = null,
+                primaryAddonSubText = null,
                 activeSecondarySubUrl = null,
                 secondarySubText = null,
                 addonSubtitles = emptyList(),
@@ -1014,6 +1052,7 @@ class NuvioExoPlayerEngine(
         progressJob?.cancel()
         statsJob?.cancel()
         smartRewindSubJob?.cancel()
+        primaryAddonSubJob?.cancel()
         scope.cancel()
         DisplayFrameRateHelper.restoreDefaultMode(activity)
         runCatching { context.unregisterReceiver(noisyReceiver) }

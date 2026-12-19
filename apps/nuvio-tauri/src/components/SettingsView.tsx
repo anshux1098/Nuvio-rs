@@ -62,6 +62,7 @@ interface SettingsViewProps {
   onTraktChanged: () => void;
   onSwitchProfile: (profileIndex: number) => void;
   onCreateProfile: (name: string) => Promise<void>;
+  onDeleteProfile?: (profileIndex: number) => Promise<void>;
   onBackupImported: (next: BootstrapPayload) => void;
   onLaunchTestPlayer: () => void;
 }
@@ -238,6 +239,7 @@ export function SettingsView({
   onTraktChanged,
   onSwitchProfile,
   onCreateProfile,
+  onDeleteProfile,
   onBackupImported,
   onLaunchTestPlayer,
 }: SettingsViewProps) {
@@ -267,6 +269,9 @@ export function SettingsView({
   // Profiles & backup
   const [newProfileName, setNewProfileName] = useState("");
   const [creatingProfile, setCreatingProfile] = useState(false);
+  const [confirmingDeleteProfile, setConfirmingDeleteProfile] = useState(false);
+  const [deletingProfile, setDeletingProfile] = useState(false);
+  const [profileErr, setProfileErr] = useState<string | null>(null);
   const [backupBusy, setBackupBusy] = useState(false);
   const [backupMsg, setBackupMsg] = useState<string | null>(null);
   const [backupErr, setBackupErr] = useState<string | null>(null);
@@ -431,6 +436,8 @@ export function SettingsView({
     setTraktPollingMsg(null);
     setTraktSyncMsg(null);
     setTraktError(null);
+    setConfirmingDeleteProfile(false);
+    setProfileErr(null);
     void loadTraktStatus();
     void loadCacheStats();
     void loadDiagnostics();
@@ -600,11 +607,28 @@ export function SettingsView({
     const trimmed = newProfileName.trim();
     if (!trimmed) return;
     setCreatingProfile(true);
+    setProfileErr(null);
     try {
       await onCreateProfile(trimmed);
       setNewProfileName("");
+    } catch (err) {
+      setProfileErr(typeof err === "string" ? err : "Failed to create profile");
     } finally {
       setCreatingProfile(false);
+    }
+  };
+
+  const handleConfirmDeleteProfile = async () => {
+    if (!onDeleteProfile || activeProfile.profile_index === 1) return;
+    setDeletingProfile(true);
+    setProfileErr(null);
+    try {
+      await onDeleteProfile(activeProfile.profile_index);
+      setConfirmingDeleteProfile(false);
+    } catch (err) {
+      setProfileErr(typeof err === "string" ? err : "Failed to delete profile");
+    } finally {
+      setDeletingProfile(false);
     }
   };
 
@@ -1146,6 +1170,49 @@ export function SettingsView({
                     </button>
                   </form>
                 )}
+
+                {onDeleteProfile && activeProfile.profile_index !== 1 && (
+                  <div className="flex flex-wrap items-center justify-between gap-3 border-t border-white/[0.06] pt-3">
+                    <div className="min-w-0">
+                      <div className="text-xs font-medium text-white/85">
+                        Remove &ldquo;{activeProfile.name}&rdquo;
+                      </div>
+                      <div className="mt-0.5 text-[11px] text-white/50">
+                        Deletes this profile&apos;s history, watchlist, and settings.
+                      </div>
+                    </div>
+                    {!confirmingDeleteProfile ? (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmingDeleteProfile(true)}
+                        className="rounded-xl border border-red-400/30 bg-red-500/10 px-3.5 py-1.5 text-xs font-semibold text-red-300 transition hover:bg-red-500/20"
+                      >
+                        Delete
+                      </button>
+                    ) : (
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setConfirmingDeleteProfile(false)}
+                          disabled={deletingProfile}
+                          className="rounded-xl bg-white/[0.08] px-3 py-1.5 text-xs font-medium text-white/80 transition hover:bg-white/[0.14] disabled:opacity-50"
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleConfirmDeleteProfile()}
+                          disabled={deletingProfile}
+                          className="rounded-xl bg-red-500 px-3.5 py-1.5 text-xs font-semibold text-white transition hover:bg-red-400 disabled:opacity-50"
+                        >
+                          {deletingProfile ? "Deleting…" : "Confirm"}
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {profileErr && <p className="text-xs text-red-400">{profileErr}</p>}
               </SectionCard>
 
               <SectionCard

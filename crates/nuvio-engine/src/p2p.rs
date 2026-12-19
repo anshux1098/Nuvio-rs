@@ -351,6 +351,30 @@ pub async fn sweep_orphan_cache(cache_dir: impl AsRef<Path>) -> EngineResult<u64
     .map_err(EngineError::from)
 }
 
+fn remaining_duration(
+    deadline: tokio::time::Instant,
+    now: tokio::time::Instant,
+) -> Option<Duration> {
+    deadline
+        .checked_duration_since(now)
+        .filter(|d| !d.is_zero())
+}
+
+fn remaining_budget(
+    deadline: tokio::time::Instant,
+    phase: &str,
+    total_timeout: Duration,
+    tracker_count: usize,
+    dht_enabled: bool,
+) -> EngineResult<Duration> {
+    remaining_duration(deadline, tokio::time::Instant::now()).ok_or_else(|| {
+        EngineError::P2p(format!(
+            "timed out waiting for torrent {phase} after {}s (trackers={tracker_count}, dht_enabled={dht_enabled})",
+            total_timeout.as_secs(),
+        ))
+    })
+}
+
 /// Embedded `librqbit` P2P torrent session manager.
 pub struct TorrentEngine {
     session: Arc<Session>,
@@ -547,8 +571,16 @@ impl TorrentEngine {
             ..Default::default()
         };
 
-        let first_attempt = tokio::time::timeout(
+        let deadline = tokio::time::Instant::now() + self.metadata_timeout;
+        let first_timeout = remaining_budget(
+            deadline,
+            "metadata",
             self.metadata_timeout,
+            tracker_count,
+            self.dht_enabled,
+        )?;
+        let first_attempt = tokio::time::timeout(
+            first_timeout,
             self.session.add_torrent(AddTorrent::from_url(&magnet), Some(add_opts)),
         )
         .await
@@ -572,8 +604,15 @@ impl TorrentEngine {
                     trackers: Some(trackers),
                     ..Default::default()
                 };
-                tokio::time::timeout(
+                let fallback_timeout = remaining_budget(
+                    deadline,
+                    "metadata",
                     self.metadata_timeout,
+                    tracker_count,
+                    self.dht_enabled,
+                )?;
+                tokio::time::timeout(
+                    fallback_timeout,
                     self.session.add_torrent(AddTorrent::from_url(&magnet), Some(fallback_opts)),
                 )
                 .await
@@ -601,7 +640,24 @@ impl TorrentEngine {
             .into_handle()
             .ok_or_else(|| EngineError::P2p("torrent handle unavailable".into()))?;
 
-        match tokio::time::timeout(self.metadata_timeout, handle.wait_until_initialized()).await {
+        let init_timeout = match remaining_budget(
+            deadline,
+            "initialization",
+            self.metadata_timeout,
+            tracker_count,
+            self.dht_enabled,
+        ) {
+            Ok(d) => d,
+            Err(err) => {
+                let _ = self
+                    .session
+                    .delete(TorrentIdOrHash::Id(torrent_id), true)
+                    .await;
+                return Err(err);
+            }
+        };
+
+        match tokio::time::timeout(init_timeout, handle.wait_until_initialized()).await {
             Ok(Ok(())) => {}
             Ok(Err(err)) => {
                 let _ = self
@@ -1049,5 +1105,18 @@ mod tests {
         );
         let _ = engine.stop_all().await;
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn remaining_budget_never_exceeds_shared_deadline() {
+        let now = tokio::time::Instant::now();
+        let deadline = now + std::time::Duration::from_secs(45);
+        let first = super::remaining_duration(deadline, now).expect("has budget");
+        assert_eq!(first, std::time::Duration::from_secs(45));
+        let later = now + std::time::Duration::from_secs(30);
+        let second = super::remaining_duration(deadline, later).expect("remaining budget");
+        assert_eq!(second, std::time::Duration::from_secs(15));
+        assert!(super::remaining_duration(deadline, deadline).is_none());
+        assert!(super::remaining_duration(deadline, deadline + std::time::Duration::from_secs(1)).is_none());
     }
 }

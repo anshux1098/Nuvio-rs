@@ -1,6 +1,6 @@
 //! Clean-room Watch Party synchronized playback coordinator (built-in Axum WS host + relay client).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -20,6 +20,12 @@ use crate::error::{EngineError, EngineResult};
 
 const MAX_CHAT_CHARS: usize = 500;
 const MAX_PEERS_PER_ROOM: usize = 32;
+const MAX_INCOMING_FRAME_BYTES: usize = 8 * 1024;
+const WS_HARD_FRAME_LIMIT_BYTES: usize = 64 * 1024;
+const WS_PING_INTERVAL: Duration = Duration::from_secs(30);
+const WS_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(5);
+const RATE_LIMIT_MAX_MSGS: usize = 40;
 
 fn now_ms() -> i64 {
     SystemTime::now()
@@ -169,9 +175,14 @@ pub enum WatchPartyUiEvent {
     },
 }
 
+enum OutgoingFrame {
+    Text(String),
+    Ping(Vec<u8>),
+}
+
 #[derive(Default)]
 struct RoomState {
-    peers: HashMap<String, (String, mpsc::UnboundedSender<String>)>,
+    peers: HashMap<String, (String, mpsc::UnboundedSender<OutgoingFrame>)>,
     last_state: Option<WatchPartySyncPayload>,
 }
 
@@ -549,17 +560,23 @@ async fn handle_ws_upgrade(
     ws: WebSocketUpgrade,
     State(hub): State<HostHub>,
 ) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| handle_host_socket(socket, hub))
+    ws.max_frame_size(WS_HARD_FRAME_LIMIT_BYTES)
+        .max_message_size(WS_HARD_FRAME_LIMIT_BYTES)
+        .on_upgrade(move |socket| handle_host_socket(socket, hub))
 }
 
 async fn handle_host_socket(socket: WebSocket, hub: HostHub) {
     let (mut ws_tx, mut ws_rx) = socket.split();
-    let (peer_tx, mut peer_rx) = mpsc::unbounded_channel::<String>();
+    let (peer_tx, mut peer_rx) = mpsc::unbounded_channel::<OutgoingFrame>();
     let mut host_shutdown_rx = hub.shutdown_rx.clone();
 
     let writer_task = tokio::spawn(async move {
-        while let Some(msg) = peer_rx.recv().await {
-            if ws_tx.send(AxumWsMessage::Text(msg.into())).await.is_err() {
+        while let Some(frame) = peer_rx.recv().await {
+            let ws_msg = match frame {
+                OutgoingFrame::Text(msg) => AxumWsMessage::Text(msg.into()),
+                OutgoingFrame::Ping(payload) => AxumWsMessage::Ping(payload.into()),
+            };
+            if ws_tx.send(ws_msg).await.is_err() {
                 break;
             }
         }
@@ -567,22 +584,76 @@ async fn handle_host_socket(socket: WebSocket, hub: HostHub) {
     });
 
     let mut joined: Option<(String, String, String)> = None;
+    let mut last_activity = tokio::time::Instant::now();
+    let mut msg_timestamps: VecDeque<tokio::time::Instant> = VecDeque::new();
+    let mut ping_interval = tokio::time::interval_at(
+        tokio::time::Instant::now() + WS_PING_INTERVAL,
+        WS_PING_INTERVAL,
+    );
+    ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
         let frame = tokio::select! {
             _ = wait_shutdown(&mut host_shutdown_rx) => break,
+            _ = ping_interval.tick() => {
+                if last_activity.elapsed() >= WS_IDLE_TIMEOUT {
+                    break;
+                }
+                if peer_tx.send(OutgoingFrame::Ping(Vec::new())).is_err() {
+                    break;
+                }
+                continue;
+            }
             next = ws_rx.next() => match next {
                 Some(Ok(f)) => f,
                 _ => break,
             }
         };
 
-        let AxumWsMessage::Text(text) = frame else {
-            if matches!(frame, AxumWsMessage::Close(_)) {
-                break;
+        last_activity = tokio::time::Instant::now();
+
+        let text = match frame {
+            AxumWsMessage::Text(text) => text,
+            AxumWsMessage::Close(_) => break,
+            AxumWsMessage::Binary(bin) => {
+                if bin.len() > MAX_INCOMING_FRAME_BYTES {
+                    if let Ok(err_json) = serde_json::to_string(&WatchPartyWireMessage::Error {
+                        message: "message too large (max 8 KiB)".to_string(),
+                    }) {
+                        let _ = peer_tx.send(OutgoingFrame::Text(err_json));
+                    }
+                }
+                continue;
+            }
+            AxumWsMessage::Pong(_) | AxumWsMessage::Ping(_) => continue,
+        };
+
+        if text.len() > MAX_INCOMING_FRAME_BYTES {
+            if let Ok(err_json) = serde_json::to_string(&WatchPartyWireMessage::Error {
+                message: "message too large (max 8 KiB)".to_string(),
+            }) {
+                let _ = peer_tx.send(OutgoingFrame::Text(err_json));
             }
             continue;
-        };
+        }
+
+        let now = tokio::time::Instant::now();
+        while let Some(&front) = msg_timestamps.front() {
+            if now.duration_since(front) >= RATE_LIMIT_WINDOW {
+                msg_timestamps.pop_front();
+            } else {
+                break;
+            }
+        }
+        if msg_timestamps.len() >= RATE_LIMIT_MAX_MSGS {
+            if let Ok(err_json) = serde_json::to_string(&WatchPartyWireMessage::Error {
+                message: "rate limit exceeded; slow down".to_string(),
+            }) {
+                let _ = peer_tx.send(OutgoingFrame::Text(err_json));
+            }
+            continue;
+        }
+        msg_timestamps.push_back(now);
 
         let Ok(wire) = serde_json::from_str::<WatchPartyWireMessage>(&text) else {
             continue;
@@ -610,7 +681,7 @@ async fn handle_host_socket(socket: WebSocket, hub: HostHub) {
                     if let Ok(err_json) = serde_json::to_string(&WatchPartyWireMessage::Error {
                         message: "client_id cannot be empty".to_string(),
                     }) {
-                        let _ = peer_tx.send(err_json);
+                        let _ = peer_tx.send(OutgoingFrame::Text(err_json));
                     }
                     continue;
                 }
@@ -640,7 +711,7 @@ async fn handle_host_socket(socket: WebSocket, hub: HostHub) {
                         if let Ok(err_json) =
                             serde_json::to_string(&WatchPartyWireMessage::Error { message })
                         {
-                            let _ = peer_tx.send(err_json);
+                            let _ = peer_tx.send(OutgoingFrame::Text(err_json));
                         }
                         continue;
                     }
@@ -654,7 +725,7 @@ async fn handle_host_socket(socket: WebSocket, hub: HostHub) {
                     peer_count,
                     state: last_state,
                 }) {
-                    let _ = peer_tx.send(welcome_json);
+                    let _ = peer_tx.send(OutgoingFrame::Text(welcome_json));
                 }
 
                 if let Ok(event_json) = serde_json::to_string(&WatchPartyWireMessage::PeerEvent {
@@ -664,7 +735,7 @@ async fn handle_host_socket(socket: WebSocket, hub: HostHub) {
                     kind: "joined".to_string(),
                 }) {
                     for tx in existing_peers {
-                        let _ = tx.send(event_json.clone());
+                        let _ = tx.send(OutgoingFrame::Text(event_json.clone()));
                     }
                 }
             }
@@ -692,7 +763,7 @@ async fn handle_host_socket(socket: WebSocket, hub: HostHub) {
                     state,
                 }) {
                     for tx in recipients {
-                        let _ = tx.send(json.clone());
+                        let _ = tx.send(OutgoingFrame::Text(json.clone()));
                     }
                 }
             }
@@ -724,7 +795,7 @@ async fn handle_host_socket(socket: WebSocket, hub: HostHub) {
                     ts_ms,
                 }) {
                     for tx in recipients {
-                        let _ = tx.send(json.clone());
+                        let _ = tx.send(OutgoingFrame::Text(json.clone()));
                     }
                 }
             }
@@ -767,7 +838,7 @@ async fn remove_peer_from_room(hub: &HostHub, code: &str, client_id: &str, nickn
         kind: "left".to_string(),
     }) {
         for tx in recipients {
-            let _ = tx.send(event_json.clone());
+            let _ = tx.send(OutgoingFrame::Text(event_json.clone()));
         }
     }
 }
@@ -863,6 +934,44 @@ mod tests {
         assert!(got_chat, "host should receive guest chat");
 
         guest_mgr.leave().await;
+        host_mgr.leave().await;
+    }
+
+    #[tokio::test]
+    async fn host_rejects_oversized_incoming_frame_cleanly() {
+        let (host_mgr, _host_rx) = WatchPartyManager::new();
+        let host_status = host_mgr
+            .host_room(Some("SIZECHK".into()), "Host".into(), None)
+            .await
+            .expect("host room");
+        let url = host_status.server_url.clone().unwrap();
+
+        let (ws, _) = tokio_tungstenite::connect_async(&url)
+            .await
+            .expect("raw ws connect");
+        let (mut sink, mut source) = ws.split();
+
+        let big = "A".repeat(MAX_INCOMING_FRAME_BYTES + 128);
+        sink.send(ClientWsMessage::Text(big.into()))
+            .await
+            .expect("send oversized frame");
+
+        let reply = tokio::time::timeout(Duration::from_secs(3), source.next())
+            .await
+            .expect("error frame timeout")
+            .expect("stream open")
+            .expect("ws ok");
+        let ClientWsMessage::Text(text) = reply else {
+            panic!("expected text error frame");
+        };
+        let wire: WatchPartyWireMessage = serde_json::from_str(&text).expect("valid wire json");
+        match wire {
+            WatchPartyWireMessage::Error { message } => {
+                assert!(message.contains("too large"), "unexpected error: {message}");
+            }
+            other => panic!("expected Error frame, got {other:?}"),
+        }
+
         host_mgr.leave().await;
     }
 }

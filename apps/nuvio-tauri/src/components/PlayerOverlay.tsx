@@ -42,6 +42,38 @@ import {
   resolveEpisodeIdentity,
 } from "../utils/episodes";
 import { optimizeImageUrl } from "../utils/imageUrl";
+import {
+  IconArrowLeft,
+  IconAspect,
+  IconAudio,
+  IconCamera,
+  IconChapters,
+  IconChevronLeft,
+  IconClose,
+  IconEpisodes,
+  IconExitFullscreen,
+  IconFastForward,
+  IconForward,
+  IconFullscreen,
+  IconInfo,
+  IconMore,
+  IconMute,
+  IconNext,
+  IconParty,
+  IconPause,
+  IconPicture,
+  IconPin,
+  IconPiP,
+  IconPlay,
+  IconRewind,
+  IconSkip,
+  IconSleep,
+  IconSources,
+  IconSpeed,
+  IconStats,
+  IconSubtitles,
+  IconVolume,
+} from "./Icons";
 
 const SAMPLE_HLS_URL = "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8";
 const HUD_IDLE_HIDE_MS = 3500;
@@ -67,7 +99,20 @@ type ActivePopover =
   | "speed"
   | "aspect"
   | "insight"
+  | "more"
   | null;
+
+function isSecondaryPopover(popover: ActivePopover): boolean {
+  return (
+    popover === "video" ||
+    popover === "chapters" ||
+    popover === "watch_party" ||
+    popover === "sleep" ||
+    popover === "speed" ||
+    popover === "aspect" ||
+    popover === "insight"
+  );
+}
 const HOLD_TO_SPEED_MS = 220;
 const HOLD_TO_SPEED_RATE = 2.0;
 type SleepTimerMode = "off" | "15" | "30" | "60" | "end_of_episode";
@@ -1394,7 +1439,7 @@ export function PlayerOverlay({
           void sendCommand({ type: "set_speed", speed: remote.speed });
         }
         showToast(
-          `${payload.sender_name} synced ${remote.playing ? "▶" : "❚❚"} @ ${formatTime(remote.position_sec)}`
+          `${payload.sender_name} synced ${remote.playing ? "Playing" : "Paused"} @ ${formatTime(remote.position_sec)}`
         );
       }
     });
@@ -2609,7 +2654,7 @@ export function PlayerOverlay({
           onClick={() => void handleClose()}
           className="apple-glass flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-medium text-white transition hover:bg-white/20"
         >
-          <span aria-hidden="true">←</span>
+          <IconArrowLeft size={14} />
           {!miniMode && <span>Back</span>}
         </button>
 
@@ -2637,8 +2682,9 @@ export function PlayerOverlay({
         )}
 
         {trickPlayRate !== null && !miniMode && (
-          <div className="rounded-full bg-white px-4 py-1 text-xs font-bold text-[#08090C] shadow-xl">
-            ⏩ {trickPlayRate}x
+          <div className="flex items-center gap-1.5 rounded-full bg-white px-4 py-1 text-xs font-bold text-[#08090C] shadow-xl">
+            <IconFastForward size={13} />
+            <span>{trickPlayRate}x</span>
           </div>
         )}
 
@@ -2655,48 +2701,54 @@ export function PlayerOverlay({
               <button
                 type="button"
                 onClick={() => void handleTakeScreenshot()}
-                className="apple-glass rounded-full px-3 py-1.5 text-[11px] font-medium text-white/90 transition hover:bg-white/20"
+                className="apple-glass flex h-8 w-8 items-center justify-center rounded-full text-white/90 transition hover:bg-white/20"
                 title="Take Screenshot (F12)"
+                aria-label="Take Screenshot"
               >
-                📷 Screenshot
+                <IconCamera size={14} />
               </button>
               <button
                 type="button"
                 onClick={() => void handleToggleStats()}
-                className={`rounded-full px-3 py-1.5 text-[11px] font-medium transition ${
+                className={`flex h-8 w-8 items-center justify-center rounded-full transition ${
                   statsEnabled
                     ? "bg-white text-[#08090C]"
                     : "apple-glass text-white/90 hover:bg-white/20"
                 }`}
                 title="Stats for Nerds (I)"
+                aria-label="Stats for Nerds"
               >
-                Stats
+                <IconStats size={14} />
               </button>
               <button
                 type="button"
                 onClick={() => void handleToggleAlwaysOnTop()}
-                className={`rounded-full px-3 py-1.5 text-[11px] font-medium transition ${
+                className={`flex h-8 items-center gap-1.5 rounded-full px-3 text-[11px] font-medium transition ${
                   alwaysOnTop
                     ? "bg-[#0A84FF] text-white"
                     : "apple-glass text-white/90 hover:bg-white/20"
                 }`}
                 title="Always on Top"
+                aria-label="Always on Top"
               >
-                {alwaysOnTop ? "Pinned" : "Pin"}
+                <IconPin size={13} />
+                <span>{alwaysOnTop ? "Pinned" : "Pin"}</span>
               </button>
             </>
           )}
           <button
             type="button"
             onClick={() => void handleToggleMiniMode()}
-            className={`rounded-full px-3 py-1.5 text-[11px] font-medium transition ${
+            className={`flex h-8 items-center gap-1.5 rounded-full px-3 text-[11px] font-medium transition ${
               miniMode
                 ? "bg-white text-[#08090C]"
                 : "apple-glass text-white/90 hover:bg-white/20"
             }`}
             title={miniMode ? "Expand Window (P)" : "Mini-Player / PiP (P)"}
+            aria-label={miniMode ? "Expand Window" : "Mini-Player PiP"}
           >
-            {miniMode ? "Expand" : "Mini"}
+            <IconPiP size={14} />
+            <span>{miniMode ? "Expand" : "PiP"}</span>
           </button>
         </div>
 
@@ -2809,8 +2861,9 @@ export function PlayerOverlay({
 
       {/* Hold-to-2x Speed Pill */}
       {holdSpeedActive && (
-        <div className="apple-glass pointer-events-none fixed top-10 left-1/2 z-30 -translate-x-1/2 rounded-full px-4 py-1.5 text-xs font-semibold tracking-wide text-white shadow-2xl">
-          2x Speed ⏩
+        <div className="apple-glass pointer-events-none fixed top-10 left-1/2 z-30 flex -translate-x-1/2 items-center gap-1.5 rounded-full px-4 py-1.5 text-xs font-semibold tracking-wide text-white shadow-2xl">
+          <span>2x Speed</span>
+          <IconFastForward size={13} />
         </div>
       )}
 
@@ -2826,9 +2879,10 @@ export function PlayerOverlay({
             <button
               type="button"
               onClick={() => void handleToggleStats()}
-              className="text-xs text-white/55 hover:text-white"
+              className="rounded-full p-1 text-white/55 transition hover:bg-white/10 hover:text-white"
+              aria-label="Close stats"
             >
-              ✕
+              <IconClose size={13} />
             </button>
           </div>
           {snapshot.stats ? (
@@ -2906,9 +2960,10 @@ export function PlayerOverlay({
             id="skipPrompt"
             type="button"
             onClick={handleSkipSegment}
-            className="apple-pill-cta rounded-full px-5 py-2 text-xs font-semibold shadow-2xl"
+            className="apple-pill-cta flex items-center gap-1.5 rounded-full px-5 py-2 text-xs font-semibold shadow-2xl"
           >
-            {skipLabel(activeSkipSegment.kind)} →
+            <span>{skipLabel(activeSkipSegment.kind)}</span>
+            <IconSkip size={13} />
           </button>
         </div>
       )}
@@ -2972,9 +3027,10 @@ export function PlayerOverlay({
                 <button
                   type="button"
                   onClick={() => setActivePopover(null)}
-                  className="text-xs text-white/50 hover:text-white"
+                  className="rounded-full p-1 text-white/50 transition hover:bg-white/10 hover:text-white"
+                  aria-label="Close"
                 >
-                  ✕
+                  <IconClose size={13} />
                 </button>
               </div>
 
@@ -3106,9 +3162,10 @@ export function PlayerOverlay({
                 <button
                   type="button"
                   onClick={() => setActivePopover(null)}
-                  className="text-xs text-white/50 hover:text-white"
+                  className="rounded-full p-1 text-white/50 transition hover:bg-white/10 hover:text-white"
+                  aria-label="Close"
                 >
-                  ✕
+                  <IconClose size={13} />
                 </button>
               </div>
 
@@ -3334,7 +3391,17 @@ export function PlayerOverlay({
           {activePopover === "video" && (
             <div className="apple-glass rounded-2xl p-3.5 shadow-2xl">
               <div className="mb-2.5 flex items-center justify-between px-1">
-                <span className="text-xs font-semibold text-white">Picture Adjustments (V)</span>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setActivePopover("more")}
+                    className="rounded-full p-1 text-white/55 transition hover:bg-white/10 hover:text-white"
+                    aria-label="Back to More"
+                  >
+                    <IconChevronLeft size={14} />
+                  </button>
+                  <span className="text-xs font-semibold text-white">Picture Adjustments (V)</span>
+                </div>
                 <div className="flex items-center gap-2">
                   <button
                     type="button"
@@ -3346,9 +3413,10 @@ export function PlayerOverlay({
                   <button
                     type="button"
                     onClick={() => setActivePopover(null)}
-                    className="text-xs text-white/50 hover:text-white"
+                    className="rounded-full p-1 text-white/50 transition hover:bg-white/10 hover:text-white"
+                    aria-label="Close"
                   >
-                    ✕
+                    <IconClose size={13} />
                   </button>
                 </div>
               </div>
@@ -3418,9 +3486,10 @@ export function PlayerOverlay({
                   <button
                     type="button"
                     onClick={() => setActivePopover(null)}
-                    className="text-xs text-white/50 hover:text-white"
+                    className="rounded-full p-1 text-white/50 transition hover:bg-white/10 hover:text-white"
+                    aria-label="Close"
                   >
-                    ✕
+                    <IconClose size={13} />
                   </button>
                 </div>
               </div>
@@ -3564,9 +3633,10 @@ export function PlayerOverlay({
                 <button
                   type="button"
                   onClick={() => setActivePopover(null)}
-                  className="text-xs text-white/50 hover:text-white"
+                  className="rounded-full p-1 text-white/50 transition hover:bg-white/10 hover:text-white"
+                  aria-label="Close"
                 >
-                  ✕
+                  <IconClose size={13} />
                 </button>
               </div>
               {drawerSeasons.length > 1 && (
@@ -3643,13 +3713,24 @@ export function PlayerOverlay({
           {activePopover === "chapters" && (
             <div className="apple-glass rounded-2xl p-3 shadow-2xl">
               <div className="mb-2 flex items-center justify-between px-2">
-                <span className="text-xs font-semibold text-white">Chapters (C)</span>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setActivePopover("more")}
+                    className="rounded-full p-1 text-white/55 transition hover:bg-white/10 hover:text-white"
+                    aria-label="Back to More"
+                  >
+                    <IconChevronLeft size={14} />
+                  </button>
+                  <span className="text-xs font-semibold text-white">Chapters (C)</span>
+                </div>
                 <button
                   type="button"
                   onClick={() => setActivePopover(null)}
-                  className="text-xs text-white/50 hover:text-white"
+                  className="rounded-full p-1 text-white/50 transition hover:bg-white/10 hover:text-white"
+                  aria-label="Close"
                 >
-                  ✕
+                  <IconClose size={13} />
                 </button>
               </div>
               <div className="max-h-64 space-y-1 overflow-y-auto pr-1">
@@ -3687,13 +3768,24 @@ export function PlayerOverlay({
           {activePopover === "sleep" && (
             <div className="apple-glass rounded-2xl p-3 shadow-2xl">
               <div className="mb-2 flex items-center justify-between px-2">
-                <span className="text-xs font-semibold text-white">Sleep Timer</span>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setActivePopover("more")}
+                    className="rounded-full p-1 text-white/55 transition hover:bg-white/10 hover:text-white"
+                    aria-label="Back to More"
+                  >
+                    <IconChevronLeft size={14} />
+                  </button>
+                  <span className="text-xs font-semibold text-white">Sleep Timer</span>
+                </div>
                 <button
                   type="button"
                   onClick={() => setActivePopover(null)}
-                  className="text-xs text-white/50 hover:text-white"
+                  className="rounded-full p-1 text-white/50 transition hover:bg-white/10 hover:text-white"
+                  aria-label="Close"
                 >
-                  ✕
+                  <IconClose size={13} />
                 </button>
               </div>
               <div className="space-y-1">
@@ -3722,13 +3814,24 @@ export function PlayerOverlay({
           {activePopover === "speed" && (
             <div className="apple-glass rounded-2xl p-3 shadow-2xl">
               <div className="mb-2 flex items-center justify-between px-2">
-                <span className="text-xs font-semibold text-white">Playback Speed</span>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setActivePopover("more")}
+                    className="rounded-full p-1 text-white/55 transition hover:bg-white/10 hover:text-white"
+                    aria-label="Back to More"
+                  >
+                    <IconChevronLeft size={14} />
+                  </button>
+                  <span className="text-xs font-semibold text-white">Playback Speed</span>
+                </div>
                 <button
                   type="button"
                   onClick={() => setActivePopover(null)}
-                  className="text-xs text-white/50 hover:text-white"
+                  className="rounded-full p-1 text-white/50 transition hover:bg-white/10 hover:text-white"
+                  aria-label="Close"
                 >
-                  ✕
+                  <IconClose size={13} />
                 </button>
               </div>
               <div className="grid grid-cols-3 gap-1.5">
@@ -3760,13 +3863,24 @@ export function PlayerOverlay({
           {activePopover === "aspect" && (
             <div className="apple-glass rounded-2xl p-3 shadow-2xl">
               <div className="mb-2 flex items-center justify-between px-2">
-                <span className="text-xs font-semibold text-white">Aspect Ratio</span>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setActivePopover("more")}
+                    className="rounded-full p-1 text-white/55 transition hover:bg-white/10 hover:text-white"
+                    aria-label="Back to More"
+                  >
+                    <IconChevronLeft size={14} />
+                  </button>
+                  <span className="text-xs font-semibold text-white">Aspect Ratio</span>
+                </div>
                 <button
                   type="button"
                   onClick={() => setActivePopover(null)}
-                  className="text-xs text-white/50 hover:text-white"
+                  className="rounded-full p-1 text-white/50 transition hover:bg-white/10 hover:text-white"
+                  aria-label="Close"
                 >
-                  ✕
+                  <IconClose size={13} />
                 </button>
               </div>
               <div className="space-y-1">
@@ -3795,23 +3909,230 @@ export function PlayerOverlay({
             </div>
           )}
 
+          {activePopover === "more" && (
+            <div className="apple-glass rounded-2xl p-2.5 shadow-2xl">
+              <div className="mb-1.5 flex items-center justify-between px-2 pt-0.5">
+                <span className="text-xs font-semibold text-white">More Controls</span>
+                <button
+                  type="button"
+                  onClick={() => setActivePopover(null)}
+                  className="rounded-full p-1 text-white/50 transition hover:bg-white/10 hover:text-white"
+                  aria-label="Close"
+                >
+                  <IconClose size={13} />
+                </button>
+              </div>
+              <div className="space-y-0.5 text-xs">
+                {nextEpisode && onReplaceTarget && (
+                  <button
+                    type="button"
+                    disabled={nextEpStarting}
+                    onClick={() => {
+                      setActivePopover(null);
+                      void handlePlayNextEpisode();
+                    }}
+                    className="flex w-full items-center justify-between gap-3 rounded-xl px-2.5 py-2 text-left text-white/90 transition hover:bg-white/12 disabled:opacity-50"
+                  >
+                    <span className="flex items-center gap-2.5 font-medium">
+                      <IconNext size={14} className="text-white/75" />
+                      <span>
+                        {nextEpStarting
+                          ? `Loading S${nextEpisode.seasonNumber ?? 0}E${nextEpisode.episodeNumber ?? 0}...`
+                          : "Next Episode"}
+                      </span>
+                    </span>
+                    <span className="font-mono text-[10px] text-white/50">
+                      S{nextEpisode.seasonNumber ?? 0}E{nextEpisode.episodeNumber ?? 0}
+                    </span>
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => setActivePopover("video")}
+                  className="flex w-full items-center justify-between gap-3 rounded-xl px-2.5 py-2 text-left text-white/90 transition hover:bg-white/12"
+                >
+                  <span className="flex items-center gap-2.5 font-medium">
+                    <IconPicture size={14} className="text-white/75" />
+                    <span>Picture</span>
+                  </span>
+                  <span className="font-mono text-[10px] text-white/50">V</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setActivePopover("speed")}
+                  className="flex w-full items-center justify-between gap-3 rounded-xl px-2.5 py-2 text-left text-white/90 transition hover:bg-white/12"
+                >
+                  <span className="flex items-center gap-2.5 font-medium">
+                    <IconSpeed size={14} className="text-white/75" />
+                    <span>Speed</span>
+                  </span>
+                  <span className="font-mono text-[10px] text-white/65">{snapshot.speed}x</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setActivePopover("aspect")}
+                  className="flex w-full items-center justify-between gap-3 rounded-xl px-2.5 py-2 text-left text-white/90 transition hover:bg-white/12"
+                >
+                  <span className="flex items-center gap-2.5 font-medium">
+                    <IconAspect size={14} className="text-white/75" />
+                    <span>Aspect</span>
+                  </span>
+                  <span className="text-[10px] text-white/65">
+                    {formatAspectLabel(snapshot.aspect_mode)}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setActivePopover("sleep")}
+                  className={`flex w-full items-center justify-between gap-3 rounded-xl px-2.5 py-2 text-left transition ${
+                    sleepBadgeLabel
+                      ? "bg-[#0A84FF]/20 text-[#8CC8FF] hover:bg-[#0A84FF]/30"
+                      : "text-white/90 hover:bg-white/12"
+                  }`}
+                >
+                  <span className="flex items-center gap-2.5 font-medium">
+                    <IconSleep size={14} className={sleepBadgeLabel ? "text-[#8CC8FF]" : "text-white/75"} />
+                    <span>Sleep Timer</span>
+                  </span>
+                  <span className="font-mono text-[10px] opacity-75">
+                    {sleepBadgeLabel ?? "Off"}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setActivePopover("watch_party")}
+                  className={`flex w-full items-center justify-between gap-3 rounded-xl px-2.5 py-2 text-left transition ${
+                    watchPartyStatus.connected
+                      ? "bg-emerald-500/20 text-emerald-200 hover:bg-emerald-500/30"
+                      : "text-white/90 hover:bg-white/12"
+                  }`}
+                >
+                  <span className="flex items-center gap-2.5 font-medium">
+                    <IconParty size={14} className={watchPartyStatus.connected ? "text-emerald-300" : "text-white/75"} />
+                    <span>Watch Party</span>
+                  </span>
+                  <span className="font-mono text-[10px] opacity-75">
+                    {watchPartyStatus.connected ? `${watchPartyStatus.peer_count} online` : "W"}
+                  </span>
+                </button>
+
+                {(snapshot.chapters?.length ?? 0) > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setActivePopover("chapters")}
+                    className="flex w-full items-center justify-between gap-3 rounded-xl px-2.5 py-2 text-left text-white/90 transition hover:bg-white/12"
+                  >
+                    <span className="flex items-center gap-2.5 font-medium">
+                      <IconChapters size={14} className="text-white/75" />
+                      <span>Chapters</span>
+                    </span>
+                    <span className="font-mono text-[10px] text-white/50">
+                      {snapshot.chapters?.length} · C
+                    </span>
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => setActivePopover("insight")}
+                  className="flex w-full items-center justify-between gap-3 rounded-xl px-2.5 py-2 text-left text-white/90 transition hover:bg-white/12"
+                >
+                  <span className="flex items-center gap-2.5 font-medium">
+                    <IconInfo size={14} className="text-white/75" />
+                    <span>InSight</span>
+                  </span>
+                  <span className="text-[10px] text-white/50">Cast &amp; Info</span>
+                </button>
+
+                <div className="my-1 border-t border-white/10" />
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActivePopover(null);
+                    void handleToggleStats();
+                  }}
+                  className={`flex w-full items-center justify-between gap-3 rounded-xl px-2.5 py-2 text-left transition ${
+                    statsEnabled
+                      ? "bg-white/15 text-white"
+                      : "text-white/90 hover:bg-white/12"
+                  }`}
+                >
+                  <span className="flex items-center gap-2.5 font-medium">
+                    <IconStats size={14} className="text-white/75" />
+                    <span>Stats for Nerds</span>
+                  </span>
+                  <span className="font-mono text-[10px] text-white/55">
+                    {statsEnabled ? "On" : "I"}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActivePopover(null);
+                    void handleToggleMiniMode();
+                  }}
+                  className="flex w-full items-center justify-between gap-3 rounded-xl px-2.5 py-2 text-left text-white/90 transition hover:bg-white/12"
+                >
+                  <span className="flex items-center gap-2.5 font-medium">
+                    <IconPiP size={14} className="text-white/75" />
+                    <span>Mini-Player PiP</span>
+                  </span>
+                  <span className="font-mono text-[10px] text-white/50">P</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActivePopover(null);
+                    void handleTakeScreenshot();
+                  }}
+                  className="flex w-full items-center justify-between gap-3 rounded-xl px-2.5 py-2 text-left text-white/90 transition hover:bg-white/12"
+                >
+                  <span className="flex items-center gap-2.5 font-medium">
+                    <IconCamera size={14} className="text-white/75" />
+                    <span>Screenshot</span>
+                  </span>
+                  <span className="font-mono text-[10px] text-white/50">F12</span>
+                </button>
+              </div>
+            </div>
+          )}
+
           {activePopover === "watch_party" && (
             <div className="apple-glass rounded-2xl p-3.5 shadow-2xl">
               <div className="mb-2.5 flex items-center justify-between px-1">
-                <div>
-                  <span className="text-xs font-semibold text-white">Watch Party (W)</span>
-                  <p className="text-[10px] text-white/50">
-                    {watchPartyStatus.connected
-                      ? `${watchPartyStatus.is_host ? "Hosting" : "Joined"} · Room ${watchPartyStatus.room_code ?? ""} · ${watchPartyStatus.peer_count} online`
-                      : "Sync play, pause & seeks with friends over LAN or WebSocket relay"}
-                  </p>
+                <div className="flex items-start gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setActivePopover("more")}
+                    className="mt-0.5 rounded-full p-1 text-white/55 transition hover:bg-white/10 hover:text-white"
+                    aria-label="Back to More"
+                  >
+                    <IconChevronLeft size={14} />
+                  </button>
+                  <div>
+                    <span className="text-xs font-semibold text-white">Watch Party (W)</span>
+                    <p className="text-[10px] text-white/50">
+                      {watchPartyStatus.connected
+                        ? `${watchPartyStatus.is_host ? "Hosting" : "Joined"} · Room ${watchPartyStatus.room_code ?? ""} · ${watchPartyStatus.peer_count} online`
+                        : "Sync play, pause & seeks with friends over LAN or WebSocket relay"}
+                    </p>
+                  </div>
                 </div>
                 <button
                   type="button"
                   onClick={() => setActivePopover(null)}
-                  className="text-xs text-white/50 hover:text-white"
+                  className="rounded-full p-1 text-white/50 transition hover:bg-white/10 hover:text-white"
+                  aria-label="Close"
                 >
-                  ✕
+                  <IconClose size={13} />
                 </button>
               </div>
 
@@ -4048,15 +4369,17 @@ export function PlayerOverlay({
           </div>
 
           {/* Transport & Popover Pill Row */}
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-2">
+          <div className="flex items-center justify-between gap-2 whitespace-nowrap">
+            <div className="flex shrink-0 items-center gap-1.5">
               <button
                 type="button"
                 onClick={() => void handleTogglePause()}
-                className="apple-pill-cta rounded-full px-4 py-1.5 text-xs font-semibold"
+                className="apple-pill-cta flex items-center gap-1.5 rounded-full px-4 py-1.5 text-xs font-semibold"
                 title="Play / Pause (Space)"
+                aria-label={snapshot.paused ? "Play" : "Pause"}
               >
-                {snapshot.paused ? "▶ Play" : "❚❚ Pause"}
+                {snapshot.paused ? <IconPlay size={13} /> : <IconPause size={13} />}
+                <span>{snapshot.paused ? "Play" : "Pause"}</span>
               </button>
 
               <button
@@ -4066,10 +4389,12 @@ export function PlayerOverlay({
                     if (next) broadcastWatchPartySync(next, next.paused, next.position_sec);
                   })
                 }
-                className="rounded-full bg-white/[0.08] px-3 py-1.5 text-xs font-medium text-white/85 transition hover:bg-white/[0.16]"
+                className="flex items-center gap-1 rounded-full bg-white/[0.08] px-2.5 py-1.5 text-xs font-medium text-white/85 transition hover:bg-white/[0.16]"
                 title="Seek -10s (ArrowLeft)"
+                aria-label="Rewind 10 seconds"
               >
-                -10s
+                <IconRewind size={13} />
+                <span>10</span>
               </button>
 
               <button
@@ -4079,20 +4404,27 @@ export function PlayerOverlay({
                     if (next) broadcastWatchPartySync(next, next.paused, next.position_sec);
                   })
                 }
-                className="rounded-full bg-white/[0.08] px-3 py-1.5 text-xs font-medium text-white/85 transition hover:bg-white/[0.16]"
+                className="flex items-center gap-1 rounded-full bg-white/[0.08] px-2.5 py-1.5 text-xs font-medium text-white/85 transition hover:bg-white/[0.16]"
                 title="Seek +10s (ArrowRight)"
+                aria-label="Forward 10 seconds"
               >
-                +10s
+                <span>10</span>
+                <IconForward size={13} />
               </button>
 
-              <div className="ml-1 flex items-center gap-2 rounded-full bg-white/[0.08] px-3 py-1">
+              <div className="ml-0.5 flex items-center gap-2 rounded-full bg-white/[0.08] px-2.5 py-1.5">
                 <button
                   type="button"
                   onClick={() => void sendCommand({ type: "toggle_mute" })}
-                  className="text-xs font-medium text-white/85 hover:text-white"
+                  className="flex items-center text-white/85 transition hover:text-white"
                   title="Mute (M)"
+                  aria-label={snapshot.muted ? "Unmute" : "Mute"}
                 >
-                  {snapshot.muted ? "Muted" : "Vol"}
+                  {snapshot.muted || snapshot.volume <= 0 ? (
+                    <IconMute size={14} />
+                  ) : (
+                    <IconVolume size={14} />
+                  )}
                 </button>
                 {!miniMode && (
                   <>
@@ -4106,7 +4438,7 @@ export function PlayerOverlay({
                         void sendCommand({ type: "set_volume", volume: Number(e.target.value) })
                       }
                       aria-label="Volume"
-                      className="h-1 w-20 cursor-pointer accent-white"
+                      className="h-1 w-16 cursor-pointer accent-white sm:w-20"
                     />
                     <span className="w-8 text-right font-mono text-[10px] text-white/65">
                       {snapshot.muted ? "0%" : `${Math.round(snapshot.volume)}%`}
@@ -4117,186 +4449,104 @@ export function PlayerOverlay({
             </div>
 
             {!miniMode && (
-              <div className="flex flex-wrap items-center justify-end gap-1.5">
-              {episodesQueue.length > 0 && onReplaceTarget && (
+              <div className="flex shrink-0 items-center justify-end gap-1.5">
                 <button
                   type="button"
-                  onClick={() => {
-                    setDrawerSeason(effectiveSeason ?? drawerSeasons[0] ?? 1);
-                    togglePopover("episodes");
-                  }}
-                  className={`rounded-full px-3.5 py-1.5 text-xs font-medium transition ${
-                    activePopover === "episodes"
+                  onClick={() => togglePopover("audio")}
+                  className={`flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-medium transition ${
+                    activePopover === "audio"
                       ? "bg-white text-[#08090C]"
                       : "bg-white/[0.08] text-white/85 hover:bg-white/[0.16]"
                   }`}
-                  title="Episodes Drawer (E)"
+                  title="Audio Tracks (A)"
                 >
-                  Episodes
+                  <IconAudio size={14} />
+                  <span>Audio</span>
                 </button>
-              )}
 
-              {(snapshot.chapters?.length ?? 0) > 0 && (
                 <button
                   type="button"
-                  onClick={() => togglePopover("chapters")}
-                  className={`rounded-full px-3.5 py-1.5 text-xs font-medium transition ${
-                    activePopover === "chapters"
+                  onClick={() => togglePopover("subtitles")}
+                  className={`flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-medium transition ${
+                    activePopover === "subtitles"
                       ? "bg-white text-[#08090C]"
                       : "bg-white/[0.08] text-white/85 hover:bg-white/[0.16]"
                   }`}
-                  title="Chapters (C)"
+                  title="Subtitles, Dual Sub & Delay (S)"
                 >
-                  Chapters
+                  <IconSubtitles size={14} />
+                  <span>Subtitles</span>
                 </button>
-              )}
 
-              <button
-                type="button"
-                onClick={() => togglePopover("audio")}
-                className={`rounded-full px-3.5 py-1.5 text-xs font-medium transition ${
-                  activePopover === "audio"
-                    ? "bg-white text-[#08090C]"
-                    : "bg-white/[0.08] text-white/85 hover:bg-white/[0.16]"
-                }`}
-                title="Audio Tracks (A)"
-              >
-                Audio
-              </button>
-
-              <button
-                type="button"
-                onClick={() => togglePopover("subtitles")}
-                className={`rounded-full px-3.5 py-1.5 text-xs font-medium transition ${
-                  activePopover === "subtitles"
-                    ? "bg-white text-[#08090C]"
-                    : "bg-white/[0.08] text-white/85 hover:bg-white/[0.16]"
-                }`}
-                title="Subtitles, Dual Sub & Delay (S)"
-              >
-                Subtitles
-              </button>
-
-              <button
-                type="button"
-                onClick={() => togglePopover("video")}
-                className={`rounded-full px-3.5 py-1.5 text-xs font-medium transition ${
-                  activePopover === "video"
-                    ? "bg-white text-[#08090C]"
-                    : "bg-white/[0.08] text-white/85 hover:bg-white/[0.16]"
-                }`}
-                title="Picture Adjustments (V)"
-              >
-                Picture
-              </button>
-
-              {nextEpisode && onReplaceTarget && (
-                <button
-                  type="button"
-                  disabled={nextEpStarting}
-                  onClick={() => void handlePlayNextEpisode()}
-                  className="rounded-full bg-white/[0.08] px-3.5 py-1.5 text-xs font-medium text-white/85 transition hover:bg-white/[0.16] disabled:opacity-50"
-                  title={`Next Episode: S${nextEpisode.seasonNumber ?? 0}E${nextEpisode.episodeNumber ?? 0} (Shift+N)`}
-                >
-                  {nextEpStarting
-                    ? `Loading S${nextEpisode.seasonNumber ?? 0}E${nextEpisode.episodeNumber ?? 0}...`
-                    : "Next Ep ⏭"}
-                </button>
-              )}
-
-              {onReplaceTarget && targetVideoId && (
-                <button
-                  type="button"
-                  onClick={() => togglePopover("sources")}
-                  className={`rounded-full px-3.5 py-1.5 text-xs font-medium transition ${
-                    activePopover === "sources"
-                      ? "bg-white text-[#08090C]"
-                      : "bg-white/[0.08] text-white/85 hover:bg-white/[0.16]"
-                  }`}
-                  title="Switch Source (Q)"
-                >
-                  Sources
-                </button>
-              )}
-
-              <button
-                type="button"
-                onClick={() => togglePopover("insight")}
-                className={`rounded-full px-3.5 py-1.5 text-xs font-medium transition ${
-                  activePopover === "insight"
-                    ? "bg-white text-[#08090C]"
-                    : "bg-white/[0.08] text-white/85 hover:bg-white/[0.16]"
-                }`}
-                title="InSight Cast & Info"
-              >
-                InSight
-              </button>
-
-              <button
-                type="button"
-                onClick={() => togglePopover("watch_party")}
-                className={`flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-medium transition ${
-                  activePopover === "watch_party"
-                    ? "bg-white text-[#08090C]"
-                    : watchPartyStatus.connected
-                      ? "bg-emerald-500/25 text-emerald-200 hover:bg-emerald-500/35"
-                      : "bg-white/[0.08] text-white/85 hover:bg-white/[0.16]"
-                }`}
-                title="Watch Party (W)"
-              >
-                <span>{watchPartyStatus.connected ? `Party · ${watchPartyStatus.peer_count}` : "Party"}</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => togglePopover("sleep")}
-                className={`flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-medium transition ${
-                  activePopover === "sleep"
-                    ? "bg-white text-[#08090C]"
-                    : sleepBadgeLabel
-                      ? "bg-[#0A84FF]/25 text-[#8CC8FF] hover:bg-[#0A84FF]/35"
-                      : "bg-white/[0.08] text-white/85 hover:bg-white/[0.16]"
-                }`}
-                title="Sleep Timer"
-              >
-                <span>Sleep</span>
-                {sleepBadgeLabel && (
-                  <span className="font-mono text-[10px] opacity-90">{sleepBadgeLabel}</span>
+                {episodesQueue.length > 0 && onReplaceTarget && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDrawerSeason(effectiveSeason ?? drawerSeasons[0] ?? 1);
+                      togglePopover("episodes");
+                    }}
+                    className={`flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-medium transition ${
+                      activePopover === "episodes"
+                        ? "bg-white text-[#08090C]"
+                        : "bg-white/[0.08] text-white/85 hover:bg-white/[0.16]"
+                    }`}
+                    title="Episodes Drawer (E)"
+                  >
+                    <IconEpisodes size={14} />
+                    <span>Episodes</span>
+                  </button>
                 )}
-              </button>
 
-              <button
-                type="button"
-                onClick={() => togglePopover("speed")}
-                className={`rounded-full px-3.5 py-1.5 text-xs font-medium transition ${
-                  activePopover === "speed"
-                    ? "bg-white text-[#08090C]"
-                    : "bg-white/[0.08] text-white/85 hover:bg-white/[0.16]"
-                }`}
-              >
-                {snapshot.speed}x
-              </button>
+                {onReplaceTarget && targetVideoId && (
+                  <button
+                    type="button"
+                    onClick={() => togglePopover("sources")}
+                    className={`flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-medium transition ${
+                      activePopover === "sources"
+                        ? "bg-white text-[#08090C]"
+                        : "bg-white/[0.08] text-white/85 hover:bg-white/[0.16]"
+                    }`}
+                    title="Switch Source (Q)"
+                  >
+                    <IconSources size={14} />
+                    <span>Sources</span>
+                  </button>
+                )}
 
-              <button
-                type="button"
-                onClick={() => togglePopover("aspect")}
-                className={`rounded-full px-3.5 py-1.5 text-xs font-medium transition ${
-                  activePopover === "aspect"
-                    ? "bg-white text-[#08090C]"
-                    : "bg-white/[0.08] text-white/85 hover:bg-white/[0.16]"
-                }`}
-              >
-                {formatAspectLabel(snapshot.aspect_mode)}
-              </button>
+                <button
+                  type="button"
+                  onClick={() => togglePopover("more")}
+                  className={`relative flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-medium transition ${
+                    activePopover === "more" || isSecondaryPopover(activePopover)
+                      ? "bg-white text-[#08090C]"
+                      : "bg-white/[0.08] text-white/85 hover:bg-white/[0.16]"
+                  }`}
+                  title="More controls (Picture, Speed, Aspect, Sleep, Watch Party, Chapters, InSight, Stats, PiP, Screenshot)"
+                  aria-label="More controls"
+                >
+                  <IconMore size={15} />
+                  <span>More</span>
+                  {(watchPartyStatus.connected || sleepBadgeLabel) &&
+                    activePopover !== "more" &&
+                    !isSecondaryPopover(activePopover) && (
+                      <span
+                        aria-hidden="true"
+                        className={`h-1.5 w-1.5 rounded-full ${
+                          watchPartyStatus.connected ? "bg-emerald-400" : "bg-[#0A84FF]"
+                        }`}
+                      />
+                    )}
+                </button>
 
-              <button
-                type="button"
-                onClick={() => void handleToggleFullscreen()}
-                className="rounded-full bg-white/[0.08] px-3.5 py-1.5 text-xs font-medium text-white/85 transition hover:bg-white/[0.16]"
-                title="Toggle Fullscreen (F)"
-              >
-                {isFullscreen ? "Exit Fullscreen" : "Fullscreen"}
-              </button>
+                <button
+                  type="button"
+                  onClick={() => void handleToggleFullscreen()}
+                  className="flex h-8 w-8 items-center justify-center rounded-full bg-white/[0.08] text-white/85 transition hover:bg-white/[0.16] hover:text-white"
+                  title={isFullscreen ? "Exit Fullscreen (F)" : "Fullscreen (F)"}
+                  aria-label={isFullscreen ? "Exit Fullscreen" : "Fullscreen"}
+                >
+                  {isFullscreen ? <IconExitFullscreen size={15} /> : <IconFullscreen size={15} />}
+                </button>
               </div>
             )}
           </div>
@@ -4313,13 +4563,23 @@ export function PlayerOverlay({
               </p>
               <h3 className="text-lg font-bold text-white">{target.title}</h3>
             </div>
-            <button
-              type="button"
-              onClick={() => setActivePopover(null)}
-              className="rounded-full bg-white/10 px-3.5 py-1 text-xs text-white hover:bg-white hover:text-[#08090C]"
-            >
-              Close
-            </button>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setActivePopover("more")}
+                className="flex items-center gap-1 rounded-full bg-white/10 px-3 py-1 text-xs text-white/85 transition hover:bg-white/20"
+              >
+                <IconChevronLeft size={13} />
+                <span>More</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setActivePopover(null)}
+                className="rounded-full bg-white/10 px-3.5 py-1 text-xs text-white hover:bg-white hover:text-[#08090C]"
+              >
+                Close
+              </button>
+            </div>
           </div>
           {target.plot && (
             <p className="mb-4 max-w-3xl text-xs leading-relaxed text-white/75">{target.plot}</p>

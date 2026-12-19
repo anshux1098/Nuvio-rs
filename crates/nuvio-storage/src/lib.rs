@@ -39,8 +39,9 @@ pub use profiles::{
     PRIMARY_PROFILE_INDEX,
 };
 pub use settings::{
-    ContentTrackPref, PlayerSettings, PlayerSettingsPayload, SettingsRepository, SubtitleMode,
-    TrackPreference, TrackPreferencePayload, TraktAccountState, UpsertContentTrackPref,
+    set_secret_cipher, ContentTrackPref, PlayerSettings, PlayerSettingsPayload, SecretCipher,
+    SettingsRepository, SubtitleMode, TrackPreference, TrackPreferencePayload, TraktAccountState,
+    UpsertContentTrackPref,
 };
 pub use watch_progress::{
     build_progress_key, compute_completion, should_store_progress, MarkWatchedInput,

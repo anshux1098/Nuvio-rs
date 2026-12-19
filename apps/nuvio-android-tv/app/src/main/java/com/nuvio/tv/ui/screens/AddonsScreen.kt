@@ -31,12 +31,13 @@ import com.nuvio.tv.ui.theme.NuvioColors
 fun AddonsScreen(app: NuvioAppState) {
     val addons by app.addons.collectAsState()
     var manifestUrlInput by remember { mutableStateOf("") }
+    var showManualUrl by remember { mutableStateOf(false) }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(NuvioColors.BgRoot)
-            .padding(horizontal = 24.dp, vertical = 18.dp),
+            .padding(start = 24.dp, end = 48.dp, top = 27.dp, bottom = 27.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
         Text("Stremio Addons", fontSize = 28.sp, fontWeight = FontWeight.Bold, color = NuvioColors.TextPrimary)
@@ -46,39 +47,54 @@ fun AddonsScreen(app: NuvioAppState) {
             horizontalArrangement = Arrangement.spacedBy(12.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            OutlinedTextField(
-                value = manifestUrlInput,
-                onValueChange = { manifestUrlInput = it },
-                placeholder = { Text("https://.../manifest.json or stremio://...", color = NuvioColors.TextMuted) },
-                singleLine = true,
-                shape = RoundedCornerShape(12.dp),
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedBorderColor = NuvioColors.Accent,
-                    unfocusedBorderColor = NuvioColors.BorderSubtle,
-                    focusedTextColor = NuvioColors.TextPrimary,
-                    unfocusedTextColor = NuvioColors.TextPrimary,
-                    focusedContainerColor = NuvioColors.BgCard,
-                    unfocusedContainerColor = NuvioColors.BgCard,
-                ),
-                modifier = Modifier.weight(1f),
-            )
-            TvActionButton(
-                text = "Install",
-                primary = true,
-                leadingIcon = { Icon(Icons.Default.Add, null) },
-                onClick = {
-                    val trimmed = manifestUrlInput.trim()
-                    if (trimmed.isNotEmpty()) {
-                        app.installAddon(trimmed)
-                        manifestUrlInput = ""
-                    }
-                },
-            )
             TvActionButton(
                 text = "QR Pair from Phone",
+                primary = true,
                 leadingIcon = { Icon(Icons.Default.QrCode2, null) },
                 onClick = { app.startQrPairing("Install Addon via Phone Browser") },
             )
+            TvActionButton(
+                text = if (showManualUrl) "Hide Manual URL" else "+ Manual URL",
+                onClick = { showManualUrl = !showManualUrl },
+            )
+        }
+
+        if (showManualUrl) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                OutlinedTextField(
+                    value = manifestUrlInput,
+                    onValueChange = { manifestUrlInput = it },
+                    placeholder = { Text("https://.../manifest.json or stremio://...", color = NuvioColors.TextMuted) },
+                    singleLine = true,
+                    shape = RoundedCornerShape(12.dp),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = NuvioColors.Accent,
+                        unfocusedBorderColor = NuvioColors.BorderSubtle,
+                        focusedTextColor = NuvioColors.TextPrimary,
+                        unfocusedTextColor = NuvioColors.TextPrimary,
+                        focusedContainerColor = NuvioColors.BgCard,
+                        unfocusedContainerColor = NuvioColors.BgCard,
+                    ),
+                    modifier = Modifier.weight(1f),
+                )
+                TvActionButton(
+                    text = "Install",
+                    primary = true,
+                    leadingIcon = { Icon(Icons.Default.Add, null) },
+                    onClick = {
+                        val trimmed = manifestUrlInput.trim()
+                        if (trimmed.isNotEmpty()) {
+                            app.installAddon(trimmed)
+                            manifestUrlInput = ""
+                            showManualUrl = false
+                        }
+                    },
+                )
+            }
         }
 
         LazyColumn(

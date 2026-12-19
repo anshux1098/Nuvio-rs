@@ -43,7 +43,7 @@ fun DownloadsScreen(app: NuvioAppState) {
         modifier = Modifier
             .fillMaxSize()
             .background(NuvioColors.BgRoot)
-            .padding(horizontal = 24.dp, vertical = 18.dp),
+            .padding(start = 24.dp, end = 48.dp, top = 27.dp, bottom = 27.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
         Row(

@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -116,7 +116,17 @@ export function App() {
   const globalToastTimerRef = useRef<number | null>(null);
   const playerTargetRef = useRef<PlayerLaunchTarget | null>(null);
   const savedScrollTopRef = useRef<number>(0);
+  const tabScrollPositionsRef = useRef<Record<string, number>>({});
+  const currentRouteKeyRef = useRef<string>("tab:home");
+  const restoringScrollRef = useRef<boolean>(false);
   const resumeInFlightRef = useRef<boolean>(false);
+
+  const [visitedBrowseTabs, setVisitedBrowseTabs] = useState<{
+    profileIndex: number;
+    home: boolean;
+    discover: boolean;
+    library: boolean;
+  }>({ profileIndex: 1, home: true, discover: false, library: false });
 
   const launchPlayerTarget = useCallback((next: PlayerLaunchTarget) => {
     const prev = playerTargetRef.current;
@@ -233,14 +243,53 @@ export function App() {
     };
   }, []);
 
-  // Reset scroll state on route/tab switch
+  const activeProfileIndex = bootstrap?.active_profile.profile_index ?? null;
+
+  // Track which browse tabs have been visited for the active profile so they stay mounted once opened.
   useEffect(() => {
+    if (activeProfileIndex === null) return;
+    setVisitedBrowseTabs((prev) => {
+      const base =
+        prev.profileIndex === activeProfileIndex
+          ? prev
+          : { profileIndex: activeProfileIndex, home: false, discover: false, library: false };
+      if (detailRoute) return base;
+      if (activeTab === "home" && !base.home) return { ...base, home: true };
+      if (activeTab === "discover" && !base.discover) return { ...base, discover: true };
+      if ((activeTab === "library" || activeTab === "calendar") && !base.library) {
+        return { ...base, library: true };
+      }
+      return base;
+    });
+  }, [activeProfileIndex, activeTab, detailRoute]);
+
+  // Clear saved per-tab scroll offsets on profile switch.
+  useEffect(() => {
+    if (activeProfileIndex === null) return;
+    tabScrollPositionsRef.current = {};
+  }, [activeProfileIndex]);
+
+  // Preserve & restore per-tab scroll position (reset to top on DetailView).
+  useLayoutEffect(() => {
     const el = scrollContainerRef.current;
-    if (el) {
-      el.scrollTop = 0;
-      setScrolled(false);
-    }
-  }, [activeTab, detailRoute]);
+    const nextKey = detailRoute
+      ? `detail:${detailRoute.mediaType}:${detailRoute.id}`
+      : `tab:${activeTab}`;
+    currentRouteKeyRef.current = nextKey;
+    if (!el) return;
+
+    const targetTop = detailRoute ? 0 : (tabScrollPositionsRef.current[nextKey] ?? 0);
+    restoringScrollRef.current = true;
+    el.scrollTop = targetTop;
+    setScrolled(targetTop > 24);
+    const raf = requestAnimationFrame(() => {
+      restoringScrollRef.current = false;
+    });
+    return () => {
+      cancelAnimationFrame(raf);
+      restoringScrollRef.current = false;
+    };
+  }, [activeProfileIndex, activeTab, detailRoute]);
 
   // Global keyboard shortcuts while browsing (ignored when PlayerOverlay is open)
   useEffect(() => {
@@ -506,6 +555,19 @@ export function App() {
       setBootstrap(next);
     } catch (err) {
       setBootError(typeof err === "string" ? err : "Failed to create profile");
+    }
+  };
+
+  const handleDeleteProfile = async (profileIndex: number) => {
+    try {
+      const next = await invoke<BootstrapPayload>("profile_delete", { profileIndex });
+      setBootstrap(next);
+      setDetailRoute(null);
+      tabScrollPositionsRef.current = {};
+    } catch (err) {
+      const message = typeof err === "string" ? err : "Failed to delete profile";
+      setBootError(message);
+      throw err;
     }
   };
 
@@ -792,7 +854,13 @@ export function App() {
 
         <main
           ref={scrollContainerRef}
-          onScroll={(e) => setScrolled(e.currentTarget.scrollTop > 24)}
+          onScroll={(e) => {
+            const top = e.currentTarget.scrollTop;
+            if (!restoringScrollRef.current) {
+              tabScrollPositionsRef.current[currentRouteKeyRef.current] = top;
+            }
+            setScrolled(top > 24);
+          }}
           className="flex-1 overflow-y-auto"
         >
           {bootError && (
@@ -840,121 +908,154 @@ export function App() {
               Retry
             </button>
           </div>
-        ) : detailRoute ? (
-          <DetailView
-            mediaType={detailRoute.mediaType}
-            contentId={detailRoute.id}
-            libraryItems={bootstrap.library_items}
-            continueWatching={bootstrap.continue_watching}
-            watchedKeys={bootstrap.watched_keys ?? []}
-            settings={bootstrap.settings}
-            p2pEnabled={bootstrap.settings.p2p_enabled}
-            blurUnwatchedEpisodes={bootstrap.settings.blur_unwatched_episodes}
-            onBack={() => setDetailRoute(null)}
-            onOpenDetail={(mediaType, id) => setDetailRoute({ mediaType, id })}
-            onLibraryChanged={() => void refreshBootstrap()}
-            onProgressChanged={() => void refreshBootstrap()}
-            onPlayTarget={(target) => launchPlayerTarget(target)}
-          />
-        ) : activeTab === "home" ? (
-          <HomeView
-            addons={bootstrap.addons}
-            continueWatching={bootstrap.continue_watching}
-            libraryItems={bootstrap.library_items}
-            watchedKeys={bootstrap.watched_keys ?? []}
-            settings={bootstrap.settings}
-            onOpenDetail={(mediaType, id) => setDetailRoute({ mediaType, id })}
-            onResumeProgress={(entry) => void handleResumeProgress(entry)}
-            onLibraryChanged={() => void refreshBootstrap()}
-            onProgressChanged={() => void refreshBootstrap()}
-            onSettingsChanged={(next) =>
-              setBootstrap((prev) => (prev ? { ...prev, settings: next } : prev))
-            }
-            onRetry={() => void refreshBootstrap(true)}
-            onOpenAddons={() => {
-              setDetailRoute(null);
-              setActiveTab("addons");
-            }}
-            onFeaturedItemsChange={setFeaturedItems}
-          />
-        ) : activeTab === "discover" ? (
-          <DiscoverView
-            addons={bootstrap.addons}
-            profileIndex={bootstrap.active_profile.profile_index}
-            settings={bootstrap.settings}
-            onSettingsChanged={(next) =>
-              setBootstrap((prev) => (prev ? { ...prev, settings: next } : prev))
-            }
-            onOpenDetail={(mediaType, id) => setDetailRoute({ mediaType, id })}
-            onOpenAddons={() => {
-              setDetailRoute(null);
-              setActiveTab("addons");
-            }}
-          />
-        ) : activeTab === "calendar" ? (
-          <LibraryView
-            items={bootstrap.library_items}
-            watchedKeys={bootstrap.watched_keys ?? []}
-            initialSubTab="calendar"
-            onSubTabChange={(sub) => setActiveTab(sub === "calendar" ? "calendar" : "library")}
-            onOpenDetail={(mediaType, id) => setDetailRoute({ mediaType, id })}
-            onLibraryChanged={() => void refreshBootstrap()}
-            onPlayTarget={(target) => launchPlayerTarget(target)}
-          />
-        ) : activeTab === "search" ? (
-          <SearchView
-            onOpenDetail={(mediaType, id) => setDetailRoute({ mediaType, id })}
-          />
-        ) : activeTab === "library" ? (
-          <LibraryView
-            items={bootstrap.library_items}
-            watchedKeys={bootstrap.watched_keys ?? []}
-            initialSubTab="watchlist"
-            onSubTabChange={(sub) => setActiveTab(sub === "calendar" ? "calendar" : "library")}
-            onOpenDetail={(mediaType, id) => setDetailRoute({ mediaType, id })}
-            onLibraryChanged={() => void refreshBootstrap()}
-            onPlayTarget={(target) => launchPlayerTarget(target)}
-          />
-        ) : activeTab === "downloads" ? (
-          <DownloadsView
-            continueWatching={bootstrap.continue_watching}
-            onPlayTarget={(target) => launchPlayerTarget(target)}
-          />
-        ) : activeTab === "addons" ? (
-          <AddonsView
-            addons={bootstrap.addons}
-            usesPrimaryAddons={bootstrap.active_profile.uses_primary_addons}
-            settings={bootstrap.settings}
-            pendingDeepLinkUrl={pendingDeepLinkUrl}
-            onClearPendingDeepLink={() => setPendingDeepLinkUrl(null)}
-            onAddonsChanged={() => void refreshBootstrap()}
-            onSettingsChanged={(next) =>
-              setBootstrap((prev) => (prev ? { ...prev, settings: next } : prev))
-            }
-          />
         ) : (
-          <Suspense
-            fallback={
-              <div className="mx-auto max-w-5xl px-10 pt-20">
-                <div className="h-64 animate-pulse rounded-2xl bg-white/[0.04]" />
+          <>
+            {detailRoute && (
+              <DetailView
+                mediaType={detailRoute.mediaType}
+                contentId={detailRoute.id}
+                libraryItems={bootstrap.library_items}
+                continueWatching={bootstrap.continue_watching}
+                watchedKeys={bootstrap.watched_keys ?? []}
+                settings={bootstrap.settings}
+                p2pEnabled={bootstrap.settings.p2p_enabled}
+                blurUnwatchedEpisodes={bootstrap.settings.blur_unwatched_episodes}
+                onBack={() => setDetailRoute(null)}
+                onOpenDetail={(mediaType, id) => setDetailRoute({ mediaType, id })}
+                onLibraryChanged={() => void refreshBootstrap()}
+                onProgressChanged={() => void refreshBootstrap()}
+                onPlayTarget={(target) => launchPlayerTarget(target)}
+              />
+            )}
+
+            {(activeTab === "home" ||
+              (visitedBrowseTabs.profileIndex === bootstrap.active_profile.profile_index &&
+                visitedBrowseTabs.home)) && (
+              <div className={!detailRoute && activeTab === "home" ? "" : "hidden"}>
+                <HomeView
+                  key={`home-p${bootstrap.active_profile.profile_index}`}
+                  addons={bootstrap.addons}
+                  continueWatching={bootstrap.continue_watching}
+                  libraryItems={bootstrap.library_items}
+                  watchedKeys={bootstrap.watched_keys ?? []}
+                  settings={bootstrap.settings}
+                  onOpenDetail={(mediaType, id) => setDetailRoute({ mediaType, id })}
+                  onResumeProgress={(entry) => void handleResumeProgress(entry)}
+                  onLibraryChanged={() => void refreshBootstrap()}
+                  onProgressChanged={() => void refreshBootstrap()}
+                  onSettingsChanged={(next) =>
+                    setBootstrap((prev) => (prev ? { ...prev, settings: next } : prev))
+                  }
+                  onRetry={() => void refreshBootstrap(true)}
+                  onOpenAddons={() => {
+                    setDetailRoute(null);
+                    setActiveTab("addons");
+                  }}
+                  onFeaturedItemsChange={setFeaturedItems}
+                />
               </div>
-            }
-          >
-            <SettingsView
-              initialSettings={bootstrap.settings}
-              initialSection={settingsInitialSection}
-              profiles={bootstrap.profiles}
-              activeProfile={bootstrap.active_profile}
-              onSettingsChanged={(next) =>
-                setBootstrap((prev) => (prev ? { ...prev, settings: next } : prev))
-              }
-              onTraktChanged={() => void refreshBootstrap()}
-              onSwitchProfile={(idx) => void handleProfileSwitch(idx)}
-              onCreateProfile={handleCreateProfile}
-              onBackupImported={(next) => setBootstrap(next)}
-              onLaunchTestPlayer={handleLaunchTestPlayer}
-            />
-          </Suspense>
+            )}
+
+            {(activeTab === "discover" ||
+              (visitedBrowseTabs.profileIndex === bootstrap.active_profile.profile_index &&
+                visitedBrowseTabs.discover)) && (
+              <div className={!detailRoute && activeTab === "discover" ? "" : "hidden"}>
+                <DiscoverView
+                  key={`discover-p${bootstrap.active_profile.profile_index}`}
+                  addons={bootstrap.addons}
+                  profileIndex={bootstrap.active_profile.profile_index}
+                  settings={bootstrap.settings}
+                  onSettingsChanged={(next) =>
+                    setBootstrap((prev) => (prev ? { ...prev, settings: next } : prev))
+                  }
+                  onOpenDetail={(mediaType, id) => setDetailRoute({ mediaType, id })}
+                  onOpenAddons={() => {
+                    setDetailRoute(null);
+                    setActiveTab("addons");
+                  }}
+                />
+              </div>
+            )}
+
+            {(activeTab === "library" ||
+              activeTab === "calendar" ||
+              (visitedBrowseTabs.profileIndex === bootstrap.active_profile.profile_index &&
+                visitedBrowseTabs.library)) && (
+              <div
+                className={
+                  !detailRoute && (activeTab === "library" || activeTab === "calendar")
+                    ? ""
+                    : "hidden"
+                }
+              >
+                <LibraryView
+                  key={`library-p${bootstrap.active_profile.profile_index}`}
+                  items={bootstrap.library_items}
+                  watchedKeys={bootstrap.watched_keys ?? []}
+                  initialSubTab={activeTab === "calendar" ? "calendar" : "watchlist"}
+                  onSubTabChange={(sub) =>
+                    setActiveTab(sub === "calendar" ? "calendar" : "library")
+                  }
+                  onOpenDetail={(mediaType, id) => setDetailRoute({ mediaType, id })}
+                  onLibraryChanged={() => void refreshBootstrap()}
+                  onPlayTarget={(target) => launchPlayerTarget(target)}
+                />
+              </div>
+            )}
+
+            {!detailRoute && activeTab === "search" && (
+              <SearchView
+                onOpenDetail={(mediaType, id) => setDetailRoute({ mediaType, id })}
+              />
+            )}
+
+            {!detailRoute && activeTab === "downloads" && (
+              <DownloadsView
+                continueWatching={bootstrap.continue_watching}
+                onPlayTarget={(target) => launchPlayerTarget(target)}
+              />
+            )}
+
+            {!detailRoute && activeTab === "addons" && (
+              <AddonsView
+                addons={bootstrap.addons}
+                usesPrimaryAddons={bootstrap.active_profile.uses_primary_addons}
+                settings={bootstrap.settings}
+                pendingDeepLinkUrl={pendingDeepLinkUrl}
+                onClearPendingDeepLink={() => setPendingDeepLinkUrl(null)}
+                onAddonsChanged={() => void refreshBootstrap()}
+                onSettingsChanged={(next) =>
+                  setBootstrap((prev) => (prev ? { ...prev, settings: next } : prev))
+                }
+              />
+            )}
+
+            {!detailRoute && activeTab === "settings" && (
+              <Suspense
+                fallback={
+                  <div className="mx-auto max-w-5xl px-10 pt-20">
+                    <div className="h-64 animate-pulse rounded-2xl bg-white/[0.04]" />
+                  </div>
+                }
+              >
+                <SettingsView
+                  initialSettings={bootstrap.settings}
+                  initialSection={settingsInitialSection}
+                  profiles={bootstrap.profiles}
+                  activeProfile={bootstrap.active_profile}
+                  onSettingsChanged={(next) =>
+                    setBootstrap((prev) => (prev ? { ...prev, settings: next } : prev))
+                  }
+                  onTraktChanged={() => void refreshBootstrap()}
+                  onSwitchProfile={(idx) => void handleProfileSwitch(idx)}
+                  onCreateProfile={handleCreateProfile}
+                  onDeleteProfile={handleDeleteProfile}
+                  onBackupImported={(next) => setBootstrap(next)}
+                  onLaunchTestPlayer={handleLaunchTestPlayer}
+                />
+              </Suspense>
+            )}
+          </>
         )}
       </main>
 

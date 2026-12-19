@@ -1,5 +1,10 @@
 package com.nuvio.tv.ui.screens
 
+import android.app.Activity
+import android.content.Intent
+import android.speech.RecognizerIntent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -9,6 +14,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -31,11 +37,26 @@ fun SearchScreen(app: NuvioAppState) {
     val state by app.search.collectAsState()
     var input by remember(state.query) { mutableStateOf(state.query) }
 
+    val voiceSearchLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            val spoken = result.data
+                ?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
+                ?.firstOrNull()
+                ?.trim()
+            if (!spoken.isNullOrBlank()) {
+                input = spoken
+                app.runSearch(spoken)
+            }
+        }
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(NuvioColors.BgRoot)
-            .padding(horizontal = 24.dp, vertical = 18.dp),
+            .padding(start = 24.dp, end = 48.dp, top = 27.dp, bottom = 27.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
         Text("Search Catalogs & Local Index", fontSize = 28.sp, fontWeight = FontWeight.Bold, color = NuvioColors.TextPrimary)
@@ -62,6 +83,18 @@ fun SearchScreen(app: NuvioAppState) {
                     unfocusedContainerColor = NuvioColors.BgCard,
                 ),
                 modifier = Modifier.weight(1f),
+            )
+            TvActionButton(
+                text = "Voice",
+                leadingIcon = { Icon(Icons.Default.Mic, null) },
+                onClick = {
+                    val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                        putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                        putExtra(RecognizerIntent.EXTRA_PROMPT, "Speak a title, actor, or genre...")
+                    }
+                    runCatching { voiceSearchLauncher.launch(intent) }
+                        .onFailure { app.showToast("No speech recognizer installed on this TV") }
+                },
             )
             TvActionButton(
                 text = if (state.loading) "Searching..." else "Search",

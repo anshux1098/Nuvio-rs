@@ -8,8 +8,8 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use axum::extract::State;
-use axum::http::StatusCode;
+use axum::extract::{Query, State};
+use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
@@ -17,6 +17,13 @@ use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::{mpsc, watch, Mutex};
 
 use crate::error::{EngineError, EngineResult};
+
+const TOKEN_HEADER: &str = "x-nuvio-token";
+
+#[derive(Debug, Default, Deserialize)]
+struct HandoffQuery {
+    token: Option<String>,
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -53,6 +60,7 @@ pub struct HandoffReceiverInfo {
 struct HandoffServerState {
     tx: mpsc::UnboundedSender<HandoffPayload>,
     latest: Arc<Mutex<Option<HandoffPayload>>>,
+    token: String,
 }
 
 struct RunningReceiver {
@@ -83,8 +91,9 @@ impl HandoffManager {
         let lan_ip = discover_lan_ip()
             .await
             .unwrap_or_else(|| "127.0.0.1".to_string());
+        let token = crate::p2p::generate_session_id();
         let info = HandoffReceiverInfo {
-            receive_url: format!("http://{lan_ip}:{}/handoff", addr.port()),
+            receive_url: format!("http://{lan_ip}:{}/handoff?token={token}", addr.port()),
             port: addr.port(),
         };
 
@@ -92,6 +101,7 @@ impl HandoffManager {
         let state = HandoffServerState {
             tx: event_tx,
             latest: Arc::new(Mutex::new(None)),
+            token,
         };
 
         let router = Router::new()
@@ -206,12 +216,17 @@ pub async fn send_handoff_payload(
     } else {
         format!("http://{trimmed}")
     };
-    let clean = with_scheme.trim_end_matches('/');
-    let normalized = if clean.ends_with("/handoff") {
-        clean.to_string()
+    let mut parsed = url::Url::parse(&with_scheme)
+        .map_err(|e| EngineError::Resolution(format!("invalid handoff target URL: {e}")))?;
+    let trimmed_path = parsed.path().trim_end_matches('/').to_string();
+    if trimmed_path.is_empty() {
+        parsed.set_path("/handoff");
+    } else if !trimmed_path.ends_with("/handoff") {
+        parsed.set_path(&format!("{trimmed_path}/handoff"));
     } else {
-        format!("{clean}/handoff")
-    };
+        parsed.set_path(&trimmed_path);
+    }
+    let normalized = parsed.to_string();
 
     if payload.sent_at_ms == 0 {
         payload.sent_at_ms = SystemTime::now()
@@ -241,10 +256,46 @@ pub async fn send_handoff_payload(
     Ok(())
 }
 
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn is_authorized(query: &HandoffQuery, headers: &HeaderMap, expected: &str) -> bool {
+    let candidate = query
+        .token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            headers
+                .get(TOKEN_HEADER)
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or("");
+    constant_time_eq(candidate, expected)
+}
+
 async fn handle_handoff_post(
     State(state): State<HandoffServerState>,
+    Query(query): Query<HandoffQuery>,
+    headers: HeaderMap,
     Json(mut payload): Json<HandoffPayload>,
 ) -> StatusCode {
+    if !is_authorized(&query, &headers, &state.token) {
+        tracing::warn!("Rejected unauthorized incoming handoff POST");
+        return StatusCode::UNAUTHORIZED;
+    }
     if payload.url.trim().is_empty() || is_disallowed_handoff_media_url(&payload.url) {
         tracing::warn!("Rejected incoming handoff payload with disallowed or invalid URL");
         return StatusCode::BAD_REQUEST;
@@ -262,8 +313,13 @@ async fn handle_handoff_post(
 
 async fn handle_handoff_latest(
     State(state): State<HandoffServerState>,
-) -> Json<Option<HandoffPayload>> {
-    Json(state.latest.lock().await.clone())
+    Query(query): Query<HandoffQuery>,
+    headers: HeaderMap,
+) -> Result<Json<Option<HandoffPayload>>, StatusCode> {
+    if !is_authorized(&query, &headers, &state.token) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    Ok(Json(state.latest.lock().await.clone()))
 }
 
 async fn discover_lan_ip() -> Option<String> {
@@ -305,10 +361,41 @@ mod tests {
             sent_at_ms: 0,
         };
 
-        let loopback = format!("http://127.0.0.1:{}/handoff", info.port);
+        let parsed = url::Url::parse(&info.receive_url).expect("valid receive_url");
+        let token = parsed
+            .query_pairs()
+            .find(|(k, _)| k == "token")
+            .map(|(_, v)| v.into_owned())
+            .expect("receive_url should include ?token=");
+
+        let unauth_loopback = format!("http://127.0.0.1:{}/handoff", info.port);
+        assert!(
+            send_handoff_payload(&unauth_loopback, payload.clone())
+                .await
+                .is_err(),
+            "handoff POST without token should be rejected"
+        );
+
+        let client = reqwest_013::Client::new();
+        let unauth_latest = client
+            .get(format!("http://127.0.0.1:{}/handoff/latest", info.port))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth_latest.status(), reqwest_013::StatusCode::UNAUTHORIZED);
+
+        let loopback = format!("http://127.0.0.1:{}/handoff?token={token}", info.port);
         send_handoff_payload(&loopback, payload.clone())
             .await
             .expect("handoff POST should succeed");
+
+        let ok_latest = client
+            .get(format!("http://127.0.0.1:{}/handoff/latest", info.port))
+            .header("X-Nuvio-Token", &token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_latest.status(), reqwest_013::StatusCode::OK);
 
         let received = tokio::time::timeout(Duration::from_secs(3), rx.recv())
             .await

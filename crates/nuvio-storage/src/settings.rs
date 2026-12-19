@@ -1,6 +1,7 @@
 //! Per-profile JSON settings (`player_settings`, `trakt_account`) and per-content `track_preferences`.
 
 use std::collections::BTreeMap;
+use std::sync::{Arc, OnceLock, RwLock};
 
 use nuvio_player::{
     clamp_subtitle_delay, AspectMode, GraphicsProfile, HwdecMode, SubtitleStyle,
@@ -16,6 +17,38 @@ const PLAYER_SETTINGS_NAMESPACE: &str = "player_settings";
 pub(crate) const TYPED_PLAYER_SETTINGS_NAMESPACE: &str = "player_settings_typed";
 const TRAKT_ACCOUNT_NAMESPACE: &str = "trakt_account";
 const DPAPI_V1_PREFIX: &str = "dpapi:v1:";
+
+/// Platform-supplied encryption hook for sensitive credentials persisted in SQLite
+/// (e.g., Android Keystore via JNI on Android).
+pub trait SecretCipher: Send + Sync {
+    /// Encrypts `plaintext` into a self-describing storage string (e.g., with a version prefix).
+    fn protect(&self, plaintext: &str) -> StorageResult<String>;
+    /// Attempts to decrypt `stored`. Returns `Ok(Some(plaintext))` if this cipher owns the
+    /// format, `Ok(None)` if unrecognized (e.g., legacy plaintext to migrate), or `Err` on failure.
+    fn unprotect(&self, stored: &str) -> StorageResult<Option<String>>;
+}
+
+fn secret_cipher_slot() -> &'static RwLock<Option<Arc<dyn SecretCipher>>> {
+    static CIPHER: OnceLock<RwLock<Option<Arc<dyn SecretCipher>>>> = OnceLock::new();
+    CIPHER.get_or_init(|| RwLock::new(None))
+}
+
+/// Installs a platform-specific [`SecretCipher`] used to protect stored Trakt tokens.
+///
+/// When unset, Windows defaults to DPAPI (`dpapi:v1:`) and other platforms pass through
+/// plaintext so existing callers and tests remain unchanged.
+pub fn set_secret_cipher(cipher: Arc<dyn SecretCipher>) {
+    if let Ok(mut guard) = secret_cipher_slot().write() {
+        *guard = Some(cipher);
+    }
+}
+
+fn current_secret_cipher() -> Option<Arc<dyn SecretCipher>> {
+    secret_cipher_slot()
+        .read()
+        .ok()
+        .and_then(|guard| guard.clone())
+}
 
 fn encode_hex_lower(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -174,9 +207,15 @@ mod dpapi {
     }
 }
 
-fn protect_secret_field(value: &str) -> StorageResult<String> {
+fn protect_secret_field_with(
+    value: &str,
+    cipher: Option<&dyn SecretCipher>,
+) -> StorageResult<String> {
     if value.is_empty() || value.starts_with(DPAPI_V1_PREFIX) {
         return Ok(value.to_string());
+    }
+    if let Some(c) = cipher {
+        return c.protect(value);
     }
     #[cfg(target_os = "windows")]
     {
@@ -190,7 +229,10 @@ fn protect_secret_field(value: &str) -> StorageResult<String> {
     }
 }
 
-fn unprotect_secret_field(value: &str) -> StorageResult<(String, bool)> {
+fn unprotect_secret_field_with(
+    value: &str,
+    cipher: Option<&dyn SecretCipher>,
+) -> StorageResult<(String, bool)> {
     if value.is_empty() {
         return Ok((String::new(), false));
     }
@@ -198,10 +240,10 @@ fn unprotect_secret_field(value: &str) -> StorageResult<(String, bool)> {
         if hex_body.trim().is_empty() {
             return Ok((String::new(), false));
         }
-        let cipher = decode_hex(hex_body)?;
+        let cipher_bytes = decode_hex(hex_body)?;
         #[cfg(target_os = "windows")]
         {
-            let plain_bytes = dpapi::unprotect(&cipher)?;
+            let plain_bytes = dpapi::unprotect(&cipher_bytes)?;
             let plain = String::from_utf8(plain_bytes).map_err(|e| {
                 StorageError::InvalidInput(format!("decrypted DPAPI secret is not UTF-8: {e}"))
             })?;
@@ -209,14 +251,31 @@ fn unprotect_secret_field(value: &str) -> StorageResult<(String, bool)> {
         }
         #[cfg(not(target_os = "windows"))]
         {
-            let _ = cipher;
+            let _ = cipher_bytes;
             return Err(StorageError::InvalidInput(
                 "DPAPI-encrypted secret cannot be decrypted on non-Windows host".into(),
             ));
         }
     }
+    if let Some(c) = cipher {
+        if let Some(plain) = c.unprotect(value)? {
+            return Ok((plain, false));
+        }
+        // Unrecognized format (e.g., legacy plaintext): return value and flag migration.
+        return Ok((value.to_string(), true));
+    }
     // Legacy plaintext stored in nuvio.db: return value and flag for transparent DPAPI migration.
     Ok((value.to_string(), cfg!(target_os = "windows")))
+}
+
+fn protect_secret_field(value: &str) -> StorageResult<String> {
+    let cipher = current_secret_cipher();
+    protect_secret_field_with(value, cipher.as_deref())
+}
+
+fn unprotect_secret_field(value: &str) -> StorageResult<(String, bool)> {
+    let cipher = current_secret_cipher();
+    unprotect_secret_field_with(value, cipher.as_deref())
 }
 
 fn protect_trakt_account(account: &TraktAccountState) -> StorageResult<TraktAccountState> {
@@ -909,5 +968,39 @@ impl SettingsRepository {
                 Ok(())
             })
             .await
+    }
+}
+
+#[cfg(test)]
+mod secret_cipher_tests {
+    use super::*;
+
+    struct PrefixTestCipher;
+
+    impl SecretCipher for PrefixTestCipher {
+        fn protect(&self, plaintext: &str) -> StorageResult<String> {
+            Ok(format!("test:v1:{plaintext}"))
+        }
+
+        fn unprotect(&self, stored: &str) -> StorageResult<Option<String>> {
+            Ok(stored.strip_prefix("test:v1:").map(ToString::to_string))
+        }
+    }
+
+    #[test]
+    fn custom_secret_cipher_protects_unprotects_and_flags_legacy_migration() {
+        let cipher = PrefixTestCipher;
+        let protected = protect_secret_field_with("secret-token", Some(&cipher)).unwrap();
+        assert_eq!(protected, "test:v1:secret-token");
+
+        let (plain, needs_migration) =
+            unprotect_secret_field_with(&protected, Some(&cipher)).unwrap();
+        assert_eq!(plain, "secret-token");
+        assert!(!needs_migration);
+
+        let (legacy, needs_mig) =
+            unprotect_secret_field_with("legacy-plain", Some(&cipher)).unwrap();
+        assert_eq!(legacy, "legacy-plain");
+        assert!(needs_mig);
     }
 }

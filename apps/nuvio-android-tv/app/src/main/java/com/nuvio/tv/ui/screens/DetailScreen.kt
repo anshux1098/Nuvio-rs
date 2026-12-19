@@ -17,6 +17,7 @@ import androidx.compose.material.icons.filled.BookmarkBorder
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -207,11 +208,22 @@ fun DetailScreen(app: NuvioAppState) {
 
         if (state.loadingMeta) {
             item {
-                Text(
-                    text = "Loading metadata...",
-                    color = NuvioColors.TextSecondary,
+                Row(
                     modifier = Modifier.padding(horizontal = 28.dp),
-                )
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        strokeWidth = 2.dp,
+                        color = NuvioColors.Accent,
+                    )
+                    Text(
+                        text = "Loading metadata...",
+                        color = NuvioColors.TextSecondary,
+                        fontSize = 14.sp,
+                    )
+                }
             }
         }
 

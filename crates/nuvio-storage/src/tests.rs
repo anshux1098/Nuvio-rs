@@ -1245,3 +1245,89 @@ async fn offline_downloads_lifecycle_and_recovery() {
     assert!(deleted.is_some());
     assert!(repo.list(1).await.unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn batch_mark_watched_and_library_upsert_are_atomic_and_complete() {
+    let db = StorageDatabase::open_in_memory().await.unwrap();
+    let wp = WatchProgressRepository::new(db.clone());
+    let lib = LibraryRepository::new(db);
+
+    let watched_count = wp
+        .mark_watched_batch(
+            1,
+            vec![
+                crate::MarkWatchedInput {
+                    content_id: "tt0133093".into(),
+                    content_type: "movie".into(),
+                    video_id: "tt0133093".into(),
+                    title: "The Matrix".into(),
+                    poster: None,
+                    backdrop: None,
+                    season_number: None,
+                    episode_number: None,
+                    episode_title: None,
+                    duration_ms: None,
+                },
+                crate::MarkWatchedInput {
+                    content_id: "tt0903747".into(),
+                    content_type: "series".into(),
+                    video_id: "tt0903747:1:1".into(),
+                    title: "Breaking Bad".into(),
+                    poster: None,
+                    backdrop: None,
+                    season_number: Some(1),
+                    episode_number: Some(1),
+                    episode_title: None,
+                    duration_ms: None,
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(watched_count, 2);
+    let keys = wp.list_watched_keys(1).await.unwrap();
+    assert!(keys.contains(&"tt0133093".to_string()));
+    assert!(keys.contains(&"tt0903747_s1e1".to_string()));
+    assert_eq!(wp.mark_watched_batch(1, vec![]).await.unwrap(), 0);
+
+    let lib_count = lib
+        .upsert_items_batch(
+            1,
+            vec![
+                LibraryItemInput {
+                    content_id: "tt1375666".into(),
+                    content_type: "movie".into(),
+                    name: "Inception".into(),
+                    poster: None,
+                    banner: None,
+                    logo: None,
+                    description: None,
+                    release_info: Some("2010".into()),
+                    imdb_rating: None,
+                    genres: vec!["Sci-Fi".into()],
+                    addon_base_url: None,
+                    saved_at_epoch_ms: None,
+                },
+                LibraryItemInput {
+                    content_id: "tt0944947".into(),
+                    content_type: "series".into(),
+                    name: "Game of Thrones".into(),
+                    poster: None,
+                    banner: None,
+                    logo: None,
+                    description: None,
+                    release_info: Some("2011".into()),
+                    imdb_rating: None,
+                    genres: vec!["Drama".into()],
+                    addon_base_url: None,
+                    saved_at_epoch_ms: None,
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(lib_count, 2);
+    let items = lib.list_items(1).await.unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(lib.upsert_items_batch(1, vec![]).await.unwrap(), 0);
+}

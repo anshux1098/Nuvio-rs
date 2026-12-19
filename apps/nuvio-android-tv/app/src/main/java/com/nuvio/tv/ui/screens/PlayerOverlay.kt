@@ -32,11 +32,16 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -322,6 +327,45 @@ fun PlayerScreen(
             },
             modifier = Modifier.fillMaxSize(),
         )
+
+        // Live Primary Addon Subtitle Overlay (zero stream teardown / re-buffer)
+        snap.primaryAddonSubText?.takeIf { it.isNotBlank() }?.let { subText ->
+            val subStyle = settings.subtitleStyle
+            val textColor = remember(subStyle.textColor) {
+                Color(runCatching { AndroidColor.parseColor(subStyle.textColor) }.getOrDefault(AndroidColor.WHITE))
+            }
+            val bgColor = remember(subStyle.backgroundColor) {
+                val parsed = runCatching { AndroidColor.parseColor(subStyle.backgroundColor) }.getOrDefault(AndroidColor.TRANSPARENT)
+                Color(parsed)
+            }
+            val outlineColor = remember(subStyle.outlineColor) {
+                Color(runCatching { AndroidColor.parseColor(subStyle.outlineColor) }.getOrDefault(AndroidColor.BLACK))
+            }
+            val screenHeightDp = LocalConfiguration.current.screenHeightDp.coerceAtLeast(360)
+            val bottomPadDp = (screenHeightDp * (subStyle.bottomOffset.coerceIn(2, 40) / 100f)).dp
+            val boxModifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(start = 64.dp, end = 64.dp, bottom = bottomPadDp)
+                .clip(RoundedCornerShape(8.dp))
+                .then(if (bgColor.alpha > 0f) Modifier.background(bgColor) else Modifier)
+                .padding(horizontal = 14.dp, vertical = 6.dp)
+            Box(modifier = boxModifier) {
+                Text(
+                    text = subText,
+                    fontSize = subStyle.fontSize.sp,
+                    fontWeight = if (subStyle.bold) FontWeight.Bold else FontWeight.Medium,
+                    color = textColor,
+                    textAlign = TextAlign.Center,
+                    style = TextStyle(
+                        shadow = Shadow(
+                            color = outlineColor,
+                            offset = Offset(1.5f, 1.5f),
+                            blurRadius = (subStyle.outlineWidth.coerceAtLeast(1f) * 1.5f),
+                        ),
+                    ),
+                )
+            }
+        }
 
         // Dual Secondary Subtitle Banner at Top
         snap.secondarySubText?.takeIf { it.isNotBlank() }?.let { secText ->

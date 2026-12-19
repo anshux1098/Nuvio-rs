@@ -1664,11 +1664,14 @@ impl MobileCoreState {
                 let dl_dir = self.downloads_dir.read().await.clone();
                 let path = PathBuf::from(rec.file_path);
                 if is_path_within_dir(&path, &dl_dir) {
-                    for _ in 0..8 {
-                        match tokio::fs::remove_file(&path).await {
-                            Ok(()) => break,
-                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
-                            Err(_) => tokio::time::sleep(Duration::from_millis(120)).await,
+                    let part_path = nuvio_engine::downloads::part_file_path(&path);
+                    for candidate in [&path, &part_path] {
+                        for _ in 0..8 {
+                            match tokio::fs::remove_file(candidate).await {
+                                Ok(()) => break,
+                                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                                Err(_) => tokio::time::sleep(Duration::from_millis(120)).await,
+                            }
                         }
                     }
                 } else {
@@ -2422,8 +2425,9 @@ impl MobileCoreState {
 
         let mut remote_movies_set = HashSet::new();
         let mut remote_eps_set = HashSet::new();
-        let mut pulled_watched_movies = 0usize;
-        let mut pulled_watched_episodes = 0usize;
+        let mut watched_batch: Vec<MarkWatchedInput> = Vec::new();
+        let mut pending_watched_movies = 0usize;
+        let mut pending_watched_episodes = 0usize;
 
         for wm in &remote_movies {
             let Some(imdb) = wm.movie.ids.imdb.as_deref().map(str::trim).filter(|s| !s.is_empty())
@@ -2431,31 +2435,24 @@ impl MobileCoreState {
                 continue;
             };
             remote_movies_set.insert(imdb.to_string());
-            if local_watched.insert(imdb.to_string())
-                && wp_repo
-                    .mark_watched(
-                        profile_index,
-                        MarkWatchedInput {
-                            content_id: imdb.to_string(),
-                            content_type: "movie".to_string(),
-                            video_id: imdb.to_string(),
-                            title: if wm.movie.title.trim().is_empty() {
-                                imdb.to_string()
-                            } else {
-                                wm.movie.title.clone()
-                            },
-                            poster: None,
-                            backdrop: None,
-                            season_number: None,
-                            episode_number: None,
-                            episode_title: None,
-                            duration_ms: None,
-                        },
-                    )
-                    .await
-                    .is_ok()
-            {
-                pulled_watched_movies += 1;
+            if local_watched.insert(imdb.to_string()) {
+                watched_batch.push(MarkWatchedInput {
+                    content_id: imdb.to_string(),
+                    content_type: "movie".to_string(),
+                    video_id: imdb.to_string(),
+                    title: if wm.movie.title.trim().is_empty() {
+                        imdb.to_string()
+                    } else {
+                        wm.movie.title.clone()
+                    },
+                    poster: None,
+                    backdrop: None,
+                    season_number: None,
+                    episode_number: None,
+                    episode_title: None,
+                    duration_ms: None,
+                });
+                pending_watched_movies += 1;
             }
         }
         for ws in &remote_shows {
@@ -2472,31 +2469,34 @@ impl MobileCoreState {
                 for ep in &s.episodes {
                     let key = format!("{imdb}_s{}e{}", s.number, ep.number);
                     remote_eps_set.insert(key.clone());
-                    if local_watched.insert(key)
-                        && wp_repo
-                            .mark_watched(
-                                profile_index,
-                                MarkWatchedInput {
-                                    content_id: imdb.to_string(),
-                                    content_type: "series".to_string(),
-                                    video_id: format!("{imdb}:{}:{}", s.number, ep.number),
-                                    title: title.clone(),
-                                    poster: None,
-                                    backdrop: None,
-                                    season_number: Some(s.number),
-                                    episode_number: Some(ep.number),
-                                    episode_title: None,
-                                    duration_ms: None,
-                                },
-                            )
-                            .await
-                            .is_ok()
-                    {
-                        pulled_watched_episodes += 1;
+                    if local_watched.insert(key) {
+                        watched_batch.push(MarkWatchedInput {
+                            content_id: imdb.to_string(),
+                            content_type: "series".to_string(),
+                            video_id: format!("{imdb}:{}:{}", s.number, ep.number),
+                            title: title.clone(),
+                            poster: None,
+                            backdrop: None,
+                            season_number: Some(s.number),
+                            episode_number: Some(ep.number),
+                            episode_title: None,
+                            duration_ms: None,
+                        });
+                        pending_watched_episodes += 1;
                     }
                 }
             }
         }
+
+        let (pulled_watched_movies, pulled_watched_episodes) = if watched_batch.is_empty() {
+            (0usize, 0usize)
+        } else {
+            wp_repo
+                .mark_watched_batch(profile_index, watched_batch)
+                .await
+                .map_err(|e| e.to_string())?;
+            (pending_watched_movies, pending_watched_episodes)
+        };
 
         let mut push_movies = Vec::new();
         let mut push_shows: BTreeMap<String, Vec<TraktSyncEpisodeTarget>> = BTreeMap::new();
@@ -2543,7 +2543,7 @@ impl MobileCoreState {
         }
 
         let mut remote_wl_keys = HashSet::new();
-        let mut pulled_watchlist = 0usize;
+        let mut watchlist_batch: Vec<LibraryItemInput> = Vec::new();
         for (ct, items) in [
             ("movie", remote_wl_movies.iter().filter_map(|i| i.movie.as_ref()).collect::<Vec<_>>()),
             ("series", remote_wl_shows.iter().filter_map(|i| i.show.as_ref()).collect::<Vec<_>>()),
@@ -2555,36 +2555,36 @@ impl MobileCoreState {
                 };
                 let key = format!("{ct}:{imdb}");
                 remote_wl_keys.insert(key.clone());
-                if !local_lib_keys.contains(&key)
-                    && lib_repo
-                        .upsert_item(
-                            profile_index,
-                            LibraryItemInput {
-                                content_id: imdb.to_string(),
-                                content_type: ct.to_string(),
-                                name: if m.title.trim().is_empty() {
-                                    imdb.to_string()
-                                } else {
-                                    m.title.clone()
-                                },
-                                poster: None,
-                                banner: None,
-                                logo: None,
-                                description: None,
-                                release_info: m.year.map(|y| y.to_string()),
-                                imdb_rating: None,
-                                genres: Vec::new(),
-                                addon_base_url: None,
-                                saved_at_epoch_ms: None,
-                            },
-                        )
-                        .await
-                        .is_ok()
-                {
-                    pulled_watchlist += 1;
+                if !local_lib_keys.contains(&key) {
+                    watchlist_batch.push(LibraryItemInput {
+                        content_id: imdb.to_string(),
+                        content_type: ct.to_string(),
+                        name: if m.title.trim().is_empty() {
+                            imdb.to_string()
+                        } else {
+                            m.title.clone()
+                        },
+                        poster: None,
+                        banner: None,
+                        logo: None,
+                        description: None,
+                        release_info: m.year.map(|y| y.to_string()),
+                        imdb_rating: None,
+                        genres: Vec::new(),
+                        addon_base_url: None,
+                        saved_at_epoch_ms: None,
+                    });
                 }
             }
         }
+        let pulled_watchlist = if watchlist_batch.is_empty() {
+            0usize
+        } else {
+            lib_repo
+                .upsert_items_batch(profile_index, watchlist_batch)
+                .await
+                .map_err(|e| e.to_string())?
+        };
         let mut wl_movies = Vec::new();
         let mut wl_shows = Vec::new();
         for item in &local_library {

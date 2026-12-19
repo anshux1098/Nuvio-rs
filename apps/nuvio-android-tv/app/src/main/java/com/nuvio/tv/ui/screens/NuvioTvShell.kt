@@ -12,6 +12,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -45,6 +46,7 @@ fun NuvioTvShell(app: NuvioAppState) {
     val pairInfo by app.pairServerInfo.collectAsState()
     val lastPair by app.lastPairInput.collectAsState()
 
+    val saveableStateHolder = rememberSaveableStateHolder()
     var railFocused by remember { mutableStateOf(false) }
     val railWidth by animateDpAsState(
         targetValue = if (railFocused) 214.dp else 72.dp,
@@ -86,15 +88,17 @@ fun NuvioTvShell(app: NuvioAppState) {
                         .fillMaxSize()
                         .padding(start = 72.dp),
                 ) {
-                    when (tab) {
-                        NavTab.HOME -> HomeScreen(app)
-                        NavTab.DISCOVER -> DiscoverScreen(app)
-                        NavTab.CALENDAR -> CalendarScreen(app)
-                        NavTab.SEARCH -> SearchScreen(app)
-                        NavTab.LIBRARY -> LibraryScreen(app)
-                        NavTab.DOWNLOADS -> DownloadsScreen(app)
-                        NavTab.ADDONS -> AddonsScreen(app)
-                        NavTab.SETTINGS -> SettingsScreen(app)
+                    saveableStateHolder.SaveableStateProvider(tab.name) {
+                        when (tab) {
+                            NavTab.HOME -> HomeScreen(app)
+                            NavTab.DISCOVER -> DiscoverScreen(app)
+                            NavTab.CALENDAR -> CalendarScreen(app)
+                            NavTab.SEARCH -> SearchScreen(app)
+                            NavTab.LIBRARY -> LibraryScreen(app)
+                            NavTab.DOWNLOADS -> DownloadsScreen(app)
+                            NavTab.ADDONS -> AddonsScreen(app)
+                            NavTab.SETTINGS -> SettingsScreen(app)
+                        }
                     }
                 }
 
