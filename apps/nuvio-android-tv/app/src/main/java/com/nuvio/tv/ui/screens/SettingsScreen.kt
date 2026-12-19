@@ -17,6 +17,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -34,6 +35,30 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+private enum class TvSettingsTab(val label: String, val hint: String) {
+    GENERAL("General", "Playback & browsing"),
+    SUBTITLES("Subtitles & Audio", "Languages & text size"),
+    ACCOUNTS("Accounts & Profiles", "Profiles & Trakt"),
+    ABOUT("About & Updates", "Version & storage"),
+    ADVANCED("Advanced", "Troubleshooting & TV tuning"),
+}
+
+private val TV_LANGUAGE_PRESETS = listOf(
+    null to "Auto",
+    "eng" to "English",
+    "spa" to "Spanish",
+    "fre" to "French",
+    "ger" to "German",
+    "ita" to "Italian",
+    "por" to "Portuguese",
+    "jpn" to "Japanese",
+    "kor" to "Korean",
+    "hin" to "Hindi",
+    "rus" to "Russian",
+    "ara" to "Arabic",
+    "chi" to "Chinese",
+)
+
 @Composable
 fun SettingsScreen(app: NuvioAppState) {
     val context = LocalContext.current
@@ -48,16 +73,18 @@ fun SettingsScreen(app: NuvioAppState) {
     val cacheStats by app.torrentCacheStats.collectAsState()
     val dlSnap by app.downloads.collectAsState()
     val updateInfo by app.updateInfo.collectAsState()
+    val hoInfo by app.handoffInfo.collectAsState()
 
+    var activeTab by remember { mutableStateOf(TvSettingsTab.GENERAL) }
+    var showCustomTraktKeys by remember { mutableStateOf(false) }
+    var showAddProfile by remember { mutableStateOf(false) }
     var newProfileName by remember { mutableStateOf("") }
     var sharePrimaryAddons by remember { mutableStateOf(true) }
-    var audioLang by remember(settings.preferredAudioLang) { mutableStateOf(settings.preferredAudioLang ?: "eng") }
-    var subLang by remember(settings.preferredSubtitleLang) { mutableStateOf(settings.preferredSubtitleLang ?: "eng") }
     var customPkg by remember(settings.externalPlayerPath) { mutableStateOf(settings.externalPlayerPath.orEmpty()) }
     var traktClientId by remember { mutableStateOf("") }
     var traktClientSecret by remember { mutableStateOf("") }
-    var wpRelay by remember(settings.watchPartyRelayUrl) { mutableStateOf(settings.watchPartyRelayUrl.orEmpty()) }
     var wpNick by remember(settings.watchPartyNickname) { mutableStateOf(settings.watchPartyNickname.orEmpty()) }
+    var wpRelay by remember(settings.watchPartyRelayUrl) { mutableStateOf(settings.watchPartyRelayUrl.orEmpty()) }
 
     val exportBackupLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/json")
@@ -93,429 +120,607 @@ fun SettingsScreen(app: NuvioAppState) {
         }
     }
 
-    LazyColumn(
+    val dlDir = dlSnap.downloadsDir
+    var freeSpaceLabel by remember(dlDir) { mutableStateOf("checking...") }
+    LaunchedEffect(dlDir) {
+        freeSpaceLabel = withContext(Dispatchers.IO) { app.getFreeSpaceLabel(dlDir) }
+    }
+
+    Row(
         modifier = Modifier
             .fillMaxSize()
             .background(NuvioColors.BgRoot)
-            .padding(horizontal = 24.dp, vertical = 18.dp),
-        verticalArrangement = Arrangement.spacedBy(18.dp),
-        contentPadding = PaddingValues(bottom = 44.dp),
+            .padding(start = 24.dp, end = 48.dp, top = 27.dp, bottom = 27.dp),
+        horizontalArrangement = Arrangement.spacedBy(24.dp),
     ) {
-        item {
-            Text("Settings", fontSize = 28.sp, fontWeight = FontWeight.Bold, color = NuvioColors.TextPrimary)
+        // Left Category Rail
+        Column(
+            modifier = Modifier.width(210.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Text(
+                text = "Settings",
+                fontSize = 26.sp,
+                fontWeight = FontWeight.Bold,
+                color = NuvioColors.TextPrimary,
+                modifier = Modifier.padding(bottom = 4.dp),
+            )
+            Text(
+                text = "Profile: ${activeProfile.name}",
+                fontSize = 12.sp,
+                color = NuvioColors.TextSecondary,
+                modifier = Modifier.padding(bottom = 8.dp),
+            )
+            TvSettingsTab.entries.forEach { tab ->
+                val selected = activeTab == tab
+                TvChip(
+                    label = if (selected) "● ${tab.label}" else tab.label,
+                    selected = selected,
+                    onClick = { activeTab = tab },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
         }
 
-        // 1. Profiles
-        item(key = "sec_profiles") {
-            SettingsCard("Profiles (Up to 6)") {
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
-                    items(profiles, key = { it.profileIndex }) { p ->
-                        TvChip(
-                            label = if (p.profileIndex == activeProfile.profileIndex) "${p.name} (Active)" else p.name,
-                            selected = p.profileIndex == activeProfile.profileIndex,
-                            onClick = { app.switchProfile(p.profileIndex) },
-                        )
-                    }
-                }
-                if (activeProfile.profileIndex != 1) {
-                    TvActionButton(
-                        text = "Delete Active Profile (${activeProfile.name})",
-                        danger = true,
-                        onClick = { app.deleteProfile(activeProfile.profileIndex) },
-                    )
-                }
-                if (profiles.size < 6) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
-                        TvTextField(
-                            value = newProfileName,
-                            onValueChange = { newProfileName = it },
-                            placeholder = "New profile name",
-                            modifier = Modifier.weight(1f),
-                        )
-                        TvChip(
-                            label = if (sharePrimaryAddons) "Share Primary Addons: ON" else "Share Primary Addons: OFF",
-                            selected = sharePrimaryAddons,
-                            onClick = { sharePrimaryAddons = !sharePrimaryAddons },
-                        )
-                        TvActionButton(
-                            text = "Create Profile",
-                            primary = true,
-                            onClick = {
-                                val name = newProfileName.trim()
-                                if (name.isNotEmpty()) {
-                                    app.createProfile(name, sharePrimaryAddons)
-                                    newProfileName = ""
+        // Right Content Pane
+        LazyColumn(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxHeight(),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+            contentPadding = PaddingValues(bottom = 36.dp),
+        ) {
+            when (activeTab) {
+                TvSettingsTab.GENERAL -> {
+                    item(key = "gen_playback") {
+                        SettingsCard("Playback", "Simple defaults that work great on any TV.") {
+                            TvChip(
+                                label = "Auto-Pick Best Stream: ${if (settings.autoSelectEnabled) "ON" else "OFF"}",
+                                selected = settings.autoSelectEnabled,
+                                onClick = { app.saveSettings(settings.copy(autoSelectEnabled = !settings.autoSelectEnabled)) },
+                            )
+                            if (settings.autoSelectEnabled) {
+                                Text("Max Quality", fontSize = 13.sp, color = NuvioColors.TextSecondary)
+                                LazyRow(
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    contentPadding = PaddingValues(vertical = 4.dp),
+                                ) {
+                                    items(
+                                        listOf("any" to "Best", "2160p" to "4K", "1080p" to "1080p", "720p" to "720p"),
+                                        key = { it.first },
+                                    ) { (value, label) ->
+                                        TvChip(
+                                            label = label,
+                                            selected = settings.autoSelectMaxResolution == value,
+                                            onClick = { app.saveSettings(settings.copy(autoSelectMaxResolution = value)) },
+                                        )
+                                    }
                                 }
-                            },
-                        )
-                    }
-                }
-            }
-        }
-
-        // 2. TV Stream Optimization & Playback
-        item(key = "sec_tv_playback") {
-            SettingsCard("TV Playback & Hardware Acceleration") {
-                Text("Streaming Buffer Profile", fontSize = 14.sp, color = NuvioColors.TextSecondary)
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    items(TvBufferProfile.entries, key = { it.id }) { profile ->
-                        TvChip(
-                            label = profile.label,
-                            selected = tvPrefs.bufferProfileId == profile.id,
-                            onClick = { app.updateTvPrefs { it.copy(bufferProfileId = profile.id) } },
-                        )
-                    }
-                }
-
-                Text("Auto Frame Rate (HDMI 24Hz / 23.976Hz Match)", fontSize = 14.sp, color = NuvioColors.TextSecondary)
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    items(AutoFrameRateMode.entries, key = { it.id }) { mode ->
-                        TvChip(
-                            label = mode.label,
-                            selected = tvPrefs.autoFrameRateModeId == mode.id,
-                            onClick = { app.updateTvPrefs { it.copy(autoFrameRateModeId = mode.id) } },
-                        )
-                    }
-                }
-
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    item {
-                        TvChip(
-                            label = "DV Profile 7 -> HEVC Fallback: ${if (settings.mapDv7ToHevc) "ON" else "OFF"}",
-                            selected = settings.mapDv7ToHevc,
-                            onClick = { app.saveSettings(settings.copy(mapDv7ToHevc = !settings.mapDv7ToHevc)) },
-                        )
-                    }
-                    item {
-                        TvChip(
-                            label = "Hardware Tunneled Mode: ${if (tvPrefs.tunnelingEnabled) "ON" else "OFF"}",
-                            selected = tvPrefs.tunnelingEnabled,
-                            onClick = { app.updateTvPrefs { it.copy(tunnelingEnabled = !it.tunnelingEnabled) } },
-                        )
-                    }
-                    item {
-                        TvChip(
-                            label = "Blur Unwatched Spoilers: ${if (settings.blurUnwatchedEpisodes) "ON" else "OFF"}",
-                            selected = settings.blurUnwatchedEpisodes,
-                            onClick = { app.saveSettings(settings.copy(blurUnwatchedEpisodes = !settings.blurUnwatchedEpisodes)) },
-                        )
-                    }
-                }
-
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    item {
-                        TvChip(
-                            label = "Auto-Skip Intro/Recap: ${if (settings.skipIntroEnabled) "ON" else "OFF"}",
-                            selected = settings.skipIntroEnabled,
-                            onClick = { app.saveSettings(settings.copy(skipIntroEnabled = !settings.skipIntroEnabled)) },
-                        )
-                    }
-                    items(listOf("fit", "zoom", "stretch"), key = { it }) { mode ->
-                        TvChip(
-                            label = "Aspect: ${mode.uppercase()}",
-                            selected = settings.defaultAspectMode == mode,
-                            onClick = { app.saveSettings(settings.copy(defaultAspectMode = mode)) },
-                        )
-                    }
-                }
-
-                Text("Apple TV Experience & Preview Timing", fontSize = 14.sp, color = NuvioColors.TextSecondary)
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    items(
-                        listOf("fast" to "Preview: Fast (0.5s/3s)", "cinema" to "Preview: Cinema (10s/30s)", "off" to "Preview: Off"),
-                        key = { it.first },
-                    ) { (id, label) ->
-                        TvChip(
-                            label = label,
-                            selected = settings.hoverPreviewMode == id,
-                            onClick = { app.saveSettings(settings.copy(hoverPreviewMode = id)) },
-                        )
-                    }
-                }
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    item {
-                        TvChip(
-                            label = "Smart Rewind Subtitles (15s): ${if (settings.smartRewindSubtitles) "ON" else "OFF"}",
-                            selected = settings.smartRewindSubtitles,
-                            onClick = { app.saveSettings(settings.copy(smartRewindSubtitles = !settings.smartRewindSubtitles)) },
-                        )
-                    }
-                    item {
-                        TvChip(
-                            label = "Instant-Play Curtain: ${if (settings.instantPlayMode) "ON" else "OFF"}",
-                            selected = settings.instantPlayMode,
-                            onClick = { app.saveSettings(settings.copy(instantPlayMode = !settings.instantPlayMode)) },
-                        )
-                    }
-                    item {
-                        TvChip(
-                            label = "Ambient Glow Tint: ${if (settings.ambientTintEnabled) "ON" else "OFF"}",
-                            selected = settings.ambientTintEnabled,
-                            onClick = { app.saveSettings(settings.copy(ambientTintEnabled = !settings.ambientTintEnabled)) },
-                        )
-                    }
-                }
-                val hoInfo by app.handoffInfo.collectAsState()
-                Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        text = hoInfo?.let { "LAN Handoff Listening: ${it.receiveUrl}" }
-                            ?: "LAN Handoff Receiver: Off (start to receive streams from Nuvio Desktop)",
-                        fontSize = 13.sp,
-                        color = NuvioColors.TextSecondary,
-                        modifier = Modifier.weight(1f),
-                    )
-                    TvActionButton(
-                        text = if (hoInfo != null) "Stop Handoff" else "Start Handoff Receiver",
-                        primary = hoInfo == null,
-                        onClick = { app.toggleHandoffReceiver() },
-                    )
-                }
-            }
-        }
-
-        // 3. Stream Auto-Select & P2P Engine
-        item(key = "sec_autoselect") {
-            SettingsCard("Stream Auto-Select & P2P Engine") {
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    item {
-                        TvChip(
-                            label = "Auto-Select Best Stream: ${if (settings.autoSelectEnabled) "ON" else "OFF"}",
-                            selected = settings.autoSelectEnabled,
-                            onClick = { app.saveSettings(settings.copy(autoSelectEnabled = !settings.autoSelectEnabled)) },
-                        )
-                    }
-                    item {
-                        TvChip(
-                            label = "Prefer Cached: ${if (settings.autoSelectPreferCached) "ON" else "OFF"}",
-                            selected = settings.autoSelectPreferCached,
-                            onClick = { app.saveSettings(settings.copy(autoSelectPreferCached = !settings.autoSelectPreferCached)) },
-                        )
-                    }
-                    item {
-                        TvChip(
-                            label = "Exclude DV: ${if (settings.autoSelectExcludeDv) "ON" else "OFF"}",
-                            selected = settings.autoSelectExcludeDv,
-                            onClick = { app.saveSettings(settings.copy(autoSelectExcludeDv = !settings.autoSelectExcludeDv)) },
-                        )
-                    }
-                    item {
-                        TvChip(
-                            label = "P2P Torrents: ${if (settings.p2pEnabled) "ON" else "OFF"}",
-                            selected = settings.p2pEnabled,
-                            onClick = { app.saveSettings(settings.copy(p2pEnabled = !settings.p2pEnabled)) },
-                        )
-                    }
-                }
-
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    listOf("2160p", "1080p", "720p").forEach { res ->
-                        TvChip(
-                            label = "Max Res: $res",
-                            selected = settings.autoSelectMaxResolution == res,
-                            onClick = { app.saveSettings(settings.copy(autoSelectMaxResolution = res)) },
-                        )
-                    }
-                }
-
-                Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        text = "P2P Cache: ${formatBytes(cacheStats.sizeBytes).ifBlank { "0 MB" }} (${cacheStats.cacheDir})",
-                        fontSize = 13.sp,
-                        color = NuvioColors.TextSecondary,
-                        modifier = Modifier.weight(1f),
-                    )
-                    TvActionButton(
-                        text = "Clear P2P Cache",
-                        danger = true,
-                        onClick = { app.clearTorrentCache() },
-                    )
-                }
-            }
-        }
-
-        // 4. External Player & Subtitles
-        item(key = "sec_subs_external") {
-            SettingsCard("Languages, Subtitles & External Player") {
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
-                    TvTextField(audioLang, { audioLang = it }, "Audio Lang (eng)", Modifier.width(170.dp))
-                    TvTextField(subLang, { subLang = it }, "Sub Lang (eng)", Modifier.width(170.dp))
-                    TvActionButton(
-                        text = "Save Languages",
-                        primary = true,
-                        onClick = {
-                            app.saveSettings(
-                                settings.copy(
-                                    preferredAudioLang = audioLang.trim().ifBlank { null },
-                                    preferredSubtitleLang = subLang.trim().ifBlank { null },
+                                TvChip(
+                                    label = "Fast-Start Loading Screen: ${if (settings.instantPlayMode) "ON" else "OFF"}",
+                                    selected = settings.instantPlayMode,
+                                    onClick = { app.saveSettings(settings.copy(instantPlayMode = !settings.instantPlayMode)) },
                                 )
+                            }
+                            TvChip(
+                                label = "Skip Intros & Credits: ${if (settings.skipIntroEnabled) "ON" else "OFF"}",
+                                selected = settings.skipIntroEnabled,
+                                onClick = { app.saveSettings(settings.copy(skipIntroEnabled = !settings.skipIntroEnabled)) },
                             )
-                            app.showToast("Saved track language defaults")
-                        },
-                    )
-                    TvChip(
-                        label = "Strip SDH: ${if (settings.subtitleStyle.stripSdh) "ON" else "OFF"}",
-                        selected = settings.subtitleStyle.stripSdh,
-                        onClick = {
-                            app.saveSettings(
-                                settings.copy(
-                                    subtitleStyle = settings.subtitleStyle.copy(stripSdh = !settings.subtitleStyle.stripSdh)
+                            TvChip(
+                                label = "Hide Episode Spoilers: ${if (settings.blurUnwatchedEpisodes) "ON" else "OFF"}",
+                                selected = settings.blurUnwatchedEpisodes,
+                                onClick = { app.saveSettings(settings.copy(blurUnwatchedEpisodes = !settings.blurUnwatchedEpisodes)) },
+                            )
+                        }
+                    }
+
+                    item(key = "gen_home") {
+                        SettingsCard("Home & Browsing", "Choose how fast previews appear while scrolling.") {
+                            LazyRow(
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                contentPadding = PaddingValues(vertical = 4.dp),
+                            ) {
+                                items(
+                                    listOf("fast" to "Previews: Fast", "cinema" to "Previews: Slow", "off" to "Previews: Off"),
+                                    key = { it.first },
+                                ) { (id, label) ->
+                                    TvChip(
+                                        label = label,
+                                        selected = settings.hoverPreviewMode == id,
+                                        onClick = { app.saveSettings(settings.copy(hoverPreviewMode = id)) },
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                TvSettingsTab.SUBTITLES -> {
+                    item(key = "sub_audio_lang") {
+                        SettingsCard("Audio Language", "Preferred spoken language when available.") {
+                            LazyRow(
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                contentPadding = PaddingValues(vertical = 4.dp),
+                            ) {
+                                items(TV_LANGUAGE_PRESETS, key = { "a_${it.first ?: "auto"}" }) { (code, label) ->
+                                    TvChip(
+                                        label = label,
+                                        selected = (settings.preferredAudioLang?.takeIf { it.isNotBlank() } == code),
+                                        onClick = { app.saveSettings(settings.copy(preferredAudioLang = code)) },
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    item(key = "sub_lang") {
+                        SettingsCard("Subtitle Language", "Preferred subtitle language when available.") {
+                            LazyRow(
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                contentPadding = PaddingValues(vertical = 4.dp),
+                            ) {
+                                items(TV_LANGUAGE_PRESETS, key = { "s_${it.first ?: "auto"}" }) { (code, label) ->
+                                    TvChip(
+                                        label = label,
+                                        selected = (settings.preferredSubtitleLang?.takeIf { it.isNotBlank() } == code),
+                                        onClick = { app.saveSettings(settings.copy(preferredSubtitleLang = code)) },
+                                    )
+                                }
+                            }
+                            TvChip(
+                                label = "Smart Rewind Subtitles (15s): ${if (settings.smartRewindSubtitles) "ON" else "OFF"}",
+                                selected = settings.smartRewindSubtitles,
+                                onClick = { app.saveSettings(settings.copy(smartRewindSubtitles = !settings.smartRewindSubtitles)) },
+                            )
+                        }
+                    }
+
+                    item(key = "sub_style") {
+                        SettingsCard("Text Style", "Adjust how subtitles look on your TV screen.") {
+                            LazyRow(
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                contentPadding = PaddingValues(vertical = 4.dp),
+                            ) {
+                                items(
+                                    listOf(18f to "Small", 22f to "Medium", 26f to "Large", 32f to "XL"),
+                                    key = { it.first },
+                                ) { (sz, label) ->
+                                    TvChip(
+                                        label = label,
+                                        selected = settings.subtitleStyle.fontSize == sz,
+                                        onClick = {
+                                            app.saveSettings(
+                                                settings.copy(subtitleStyle = settings.subtitleStyle.copy(fontSize = sz))
+                                            )
+                                        },
+                                    )
+                                }
+                            }
+                            TvChip(
+                                label = "Bold Text: ${if (settings.subtitleStyle.bold) "ON" else "OFF"}",
+                                selected = settings.subtitleStyle.bold,
+                                onClick = {
+                                    app.saveSettings(
+                                        settings.copy(subtitleStyle = settings.subtitleStyle.copy(bold = !settings.subtitleStyle.bold))
+                                    )
+                                },
+                            )
+                        }
+                    }
+                }
+
+                TvSettingsTab.ACCOUNTS -> {
+                    item(key = "acc_profiles") {
+                        SettingsCard("Profiles (Up to 6)", "Separate watch history, library, and subtitle settings.") {
+                            LazyRow(
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                contentPadding = PaddingValues(vertical = 4.dp),
+                            ) {
+                                items(profiles, key = { it.profileIndex }) { p ->
+                                    TvChip(
+                                        label = if (p.profileIndex == activeProfile.profileIndex) "${p.name} (Active)" else p.name,
+                                        selected = p.profileIndex == activeProfile.profileIndex,
+                                        onClick = { app.switchProfile(p.profileIndex) },
+                                    )
+                                }
+                            }
+                            LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                if (profiles.size < 6) {
+                                    item {
+                                        TvActionButton(
+                                            text = if (showAddProfile) "Cancel" else "+ New Profile",
+                                            onClick = { showAddProfile = !showAddProfile },
+                                        )
+                                    }
+                                }
+                                if (activeProfile.profileIndex != 1) {
+                                    item {
+                                        TvActionButton(
+                                            text = "Delete ${activeProfile.name}",
+                                            danger = true,
+                                            onClick = { app.deleteProfile(activeProfile.profileIndex) },
+                                        )
+                                    }
+                                }
+                            }
+                            if (showAddProfile && profiles.size < 6) {
+                                TvTextField(
+                                    value = newProfileName,
+                                    onValueChange = { newProfileName = it },
+                                    placeholder = "Profile name",
+                                    modifier = Modifier.fillMaxWidth(),
                                 )
+                                LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    item {
+                                        TvChip(
+                                            label = "Share Main Addons: ${if (sharePrimaryAddons) "ON" else "OFF"}",
+                                            selected = sharePrimaryAddons,
+                                            onClick = { sharePrimaryAddons = !sharePrimaryAddons },
+                                        )
+                                    }
+                                    item {
+                                        TvActionButton(
+                                            text = "Create Profile",
+                                            primary = true,
+                                            onClick = {
+                                                val name = newProfileName.trim()
+                                                if (name.isNotEmpty()) {
+                                                    app.createProfile(name, sharePrimaryAddons)
+                                                    newProfileName = ""
+                                                    showAddProfile = false
+                                                }
+                                            },
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    item(key = "acc_trakt") {
+                        SettingsCard("Trakt Sync", "Sync your watched movies, episodes, and watchlist.") {
+                            Text(
+                                text = if (traktConnected) "Connected to Trakt" else "Not connected",
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (traktConnected) NuvioColors.Success else NuvioColors.TextSecondary,
                             )
-                        },
-                    )
-                }
-
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    listOf(18f, 22f, 26f, 32f).forEach { sz ->
-                        TvChip(
-                            label = "Sub ${sz.toInt()}sp",
-                            selected = settings.subtitleStyle.fontSize == sz,
-                            onClick = {
-                                app.saveSettings(settings.copy(subtitleStyle = settings.subtitleStyle.copy(fontSize = sz)))
-                            },
-                        )
+                            if (!traktConnected) {
+                                LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    item {
+                                        TvActionButton(
+                                            text = "Connect Trakt",
+                                            primary = true,
+                                            onClick = {
+                                                app.startTraktDeviceAuth(traktClientId.trim(), traktClientSecret.trim())
+                                            },
+                                        )
+                                    }
+                                    item {
+                                        TvActionButton(
+                                            text = if (showCustomTraktKeys) "Hide API Keys" else "Custom API Keys",
+                                            onClick = { showCustomTraktKeys = !showCustomTraktKeys },
+                                        )
+                                    }
+                                }
+                                if (showCustomTraktKeys) {
+                                    TvTextField(traktClientId, { traktClientId = it }, "Optional Trakt Client ID", Modifier.fillMaxWidth())
+                                    TvTextField(traktClientSecret, { traktClientSecret = it }, "Optional Trakt Client Secret", Modifier.fillMaxWidth())
+                                }
+                                traktDevice?.let { code ->
+                                    Text(
+                                        text = "Visit ${code.verificationUrl} on your phone and enter: ${code.userCode}",
+                                        fontSize = 17.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = NuvioColors.Accent,
+                                    )
+                                }
+                                traktPollMsg?.let { Text(text = it, fontSize = 13.sp, color = NuvioColors.AccentWarm) }
+                            } else {
+                                LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                    item { TvActionButton(text = "Sync Now", primary = true, onClick = { app.syncTraktNow() }) }
+                                    item { TvActionButton(text = "Disconnect", danger = true, onClick = { app.disconnectTrakt() }) }
+                                }
+                                traktReport?.let { rep ->
+                                    Text(
+                                        text = "Last sync: pulled ${rep.pulledWatchedMovies}m/${rep.pulledWatchedEpisodes}e, pushed ${rep.pushedWatchedMovies}m/${rep.pushedWatchedEpisodes}e",
+                                        fontSize = 12.sp,
+                                        color = NuvioColors.TextSecondary,
+                                    )
+                                }
+                            }
+                        }
                     }
-                    TvChip(
-                        label = "Bold: ${if (settings.subtitleStyle.bold) "ON" else "OFF"}",
-                        selected = settings.subtitleStyle.bold,
-                        onClick = {
-                            app.saveSettings(settings.copy(subtitleStyle = settings.subtitleStyle.copy(bold = !settings.subtitleStyle.bold)))
-                        },
-                    )
-                }
 
-                Text("External Player Preset", fontSize = 14.sp, color = NuvioColors.TextSecondary)
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    items(listOf("none", "vlc", "kodi", "just_player", "mx_player", "nova"), key = { it }) { preset ->
-                        TvChip(
-                            label = preset.uppercase(),
-                            selected = settings.externalPlayerPreset == preset,
-                            onClick = { app.saveSettings(settings.copy(externalPlayerPreset = preset)) },
-                        )
+                    item(key = "acc_wp") {
+                        SettingsCard("Watch Party Name", "Shown to friends when watching together.") {
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                TvTextField(wpNick, { wpNick = it }, "Display name", Modifier.weight(1f))
+                                TvActionButton(
+                                    text = "Save",
+                                    primary = true,
+                                    onClick = {
+                                        app.saveSettings(settings.copy(watchPartyNickname = wpNick.trim().ifBlank { null }))
+                                        app.showToast("Saved Watch Party name")
+                                    },
+                                )
+                            }
+                        }
                     }
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
-                    TvTextField(customPkg, { customPkg = it }, "Optional Android Package (e.g. org.videolan.vlc)", Modifier.weight(1f))
-                    TvActionButton(
-                        text = "Save Package",
-                        onClick = {
-                            app.saveSettings(settings.copy(externalPlayerPath = customPkg.trim().ifBlank { null }))
-                            app.showToast("Saved external package")
-                        },
-                    )
-                }
-            }
-        }
 
-        // 5. Storage & Backup
-        item(key = "sec_storage_backup") {
-            SettingsCard("Storage & JSON Backup") {
-                val dlDir = dlSnap.downloadsDir
-                var freeSpaceLabel by remember(dlDir) { mutableStateOf("checking...") }
-                LaunchedEffect(dlDir) {
-                    freeSpaceLabel = withContext(Dispatchers.IO) { app.getFreeSpaceLabel(dlDir) }
-                }
-                Text(
-                    text = "Downloads Directory: $dlDir ($freeSpaceLabel)",
-                    fontSize = 13.sp,
-                    color = NuvioColors.TextSecondary,
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    TvActionButton(
-                        text = "Export Backup JSON",
-                        primary = true,
-                        onClick = { exportBackupLauncher.launch("nuvio-tv-backup.json") },
-                    )
-                    TvActionButton(
-                        text = "Import Backup JSON",
-                        onClick = { importBackupLauncher.launch(arrayOf("application/json", "*/*")) },
-                    )
-                }
-            }
-        }
-
-        // 6. Trakt.tv Sync
-        item(key = "sec_trakt") {
-            SettingsCard("Trakt.tv Two-Way Sync & Scrobbling") {
-                Text(
-                    text = if (traktConnected) "Connected to Trakt.tv" else "Not connected",
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = if (traktConnected) NuvioColors.Success else NuvioColors.TextSecondary,
-                )
-                if (!traktConnected) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        TvTextField(traktClientId, { traktClientId = it }, "Trakt Client ID (optional if built-in)", Modifier.weight(1f))
-                        TvTextField(traktClientSecret, { traktClientSecret = it }, "Trakt Client Secret", Modifier.weight(1f))
-                        TvActionButton(
-                            text = "Start Device Pairing",
-                            primary = true,
-                            onClick = {
-                                app.startTraktDeviceAuth(traktClientId.trim(), traktClientSecret.trim())
-                            },
-                        )
+                TvSettingsTab.ABOUT -> {
+                    item(key = "about_version") {
+                        SettingsCard("Nuvio Android TV", "Media player shell — bring your own addons & local files.") {
+                            Text(
+                                text = "Version ${BuildConfig.VERSION_NAME}",
+                                fontSize = 18.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = NuvioColors.TextPrimary,
+                            )
+                            LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                item {
+                                    TvActionButton(
+                                        text = "Check for Updates",
+                                        primary = true,
+                                        onClick = { app.checkTvUpdates() },
+                                    )
+                                }
+                                updateInfo?.takeIf { it.updateAvailable }?.let { upd ->
+                                    item {
+                                        TvActionButton(
+                                            text = "Get v${upd.latestVersion}",
+                                            onClick = {
+                                                val targetUrl = upd.apkDownloadUrl ?: upd.releaseUrl
+                                                runCatching {
+                                                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(targetUrl)))
+                                                }.onFailure {
+                                                    app.showToast("No browser available to open release")
+                                                }
+                                            },
+                                        )
+                                    }
+                                }
+                            }
+                        }
                     }
-                    traktDevice?.let { code ->
+
+                    item(key = "about_storage") {
+                        SettingsCard("Storage", "Temporary files and free space on this TV.") {
+                            Text(
+                                text = "Available space: $freeSpaceLabel",
+                                fontSize = 14.sp,
+                                color = NuvioColors.TextPrimary,
+                            )
+                            Text(
+                                text = "Temporary streaming cache: ${formatBytes(cacheStats.sizeBytes).ifBlank { "0 MB" }}",
+                                fontSize = 13.sp,
+                                color = NuvioColors.TextSecondary,
+                            )
+                            TvActionButton(
+                                text = "Clear Cache",
+                                danger = true,
+                                onClick = { app.clearTorrentCache() },
+                            )
+                        }
+                    }
+                }
+
+                TvSettingsTab.ADVANCED -> {
+                    item(key = "adv_note") {
                         Text(
-                            text = "Open ${code.verificationUrl} on your phone/PC and enter code: ${code.userCode}",
-                            fontSize = 18.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = NuvioColors.Accent,
+                            text = "For troubleshooting and power users. Default values work best on most TVs.",
+                            fontSize = 13.sp,
+                            color = NuvioColors.AccentWarm,
+                            modifier = Modifier.padding(horizontal = 4.dp),
                         )
                     }
-                    traktPollMsg?.let { Text(text = it, fontSize = 13.sp, color = NuvioColors.AccentWarm) }
-                } else {
-                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        TvActionButton(text = "Sync Trakt Now", primary = true, onClick = { app.syncTraktNow() })
-                        TvActionButton(text = "Disconnect Trakt", danger = true, onClick = { app.disconnectTrakt() })
-                    }
-                    traktReport?.let { rep ->
-                        Text(
-                            text = "Last sync: pulled ${rep.pulledWatchedMovies}m/${rep.pulledWatchedEpisodes}e, pushed ${rep.pushedWatchedMovies}m/${rep.pushedWatchedEpisodes}e",
-                            fontSize = 12.sp,
-                            color = NuvioColors.TextSecondary,
-                        )
-                    }
-                }
-            }
-        }
 
-        // 7. Watch Party & Updates
-        item(key = "sec_wp_updates") {
-            SettingsCard("Watch Party & App Updates") {
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
-                    TvTextField(wpNick, { wpNick = it }, "Watch Party Nickname", Modifier.width(220.dp))
-                    TvTextField(wpRelay, { wpRelay = it }, "Optional Relay URL", Modifier.weight(1f))
-                    TvActionButton(
-                        text = "Save Defaults",
-                        onClick = {
-                            app.saveSettings(
-                                settings.copy(
-                                    watchPartyNickname = wpNick.trim().ifBlank { null },
-                                    watchPartyRelayUrl = wpRelay.trim().ifBlank { null },
-                                )
+                    item(key = "adv_video") {
+                        SettingsCard("Video & Hardware Tuning") {
+                            Text("Buffer Profile", fontSize = 13.sp, color = NuvioColors.TextSecondary)
+                            LazyRow(
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                contentPadding = PaddingValues(vertical = 4.dp),
+                            ) {
+                                items(TvBufferProfile.entries, key = { it.id }) { profile ->
+                                    TvChip(
+                                        label = profile.label,
+                                        selected = tvPrefs.bufferProfileId == profile.id,
+                                        onClick = { app.updateTvPrefs { it.copy(bufferProfileId = profile.id) } },
+                                    )
+                                }
+                            }
+                            Text("Auto Frame Rate (HDMI Refresh Match)", fontSize = 13.sp, color = NuvioColors.TextSecondary)
+                            LazyRow(
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                contentPadding = PaddingValues(vertical = 4.dp),
+                            ) {
+                                items(AutoFrameRateMode.entries, key = { it.id }) { mode ->
+                                    TvChip(
+                                        label = mode.label,
+                                        selected = tvPrefs.autoFrameRateModeId == mode.id,
+                                        onClick = { app.updateTvPrefs { it.copy(autoFrameRateModeId = mode.id) } },
+                                    )
+                                }
+                            }
+                            LazyRow(
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                contentPadding = PaddingValues(vertical = 4.dp),
+                            ) {
+                                item {
+                                    TvChip(
+                                        label = "DV Profile 7 Fallback: ${if (settings.mapDv7ToHevc) "ON" else "OFF"}",
+                                        selected = settings.mapDv7ToHevc,
+                                        onClick = { app.saveSettings(settings.copy(mapDv7ToHevc = !settings.mapDv7ToHevc)) },
+                                    )
+                                }
+                                item {
+                                    TvChip(
+                                        label = "Tunneled Playback: ${if (tvPrefs.tunnelingEnabled) "ON" else "OFF"}",
+                                        selected = tvPrefs.tunnelingEnabled,
+                                        onClick = { app.updateTvPrefs { it.copy(tunnelingEnabled = !it.tunnelingEnabled) } },
+                                    )
+                                }
+                                item {
+                                    TvChip(
+                                        label = "Ambient Glow: ${if (settings.ambientTintEnabled) "ON" else "OFF"}",
+                                        selected = settings.ambientTintEnabled,
+                                        onClick = { app.saveSettings(settings.copy(ambientTintEnabled = !settings.ambientTintEnabled)) },
+                                    )
+                                }
+                            }
+                            LazyRow(
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                contentPadding = PaddingValues(vertical = 4.dp),
+                            ) {
+                                items(listOf("fit", "zoom", "stretch"), key = { it }) { mode ->
+                                    TvChip(
+                                        label = "Aspect: ${mode.uppercase()}",
+                                        selected = settings.defaultAspectMode == mode,
+                                        onClick = { app.saveSettings(settings.copy(defaultAspectMode = mode)) },
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    item(key = "adv_streams") {
+                        SettingsCard("Stream Rules & P2P Engine") {
+                            LazyRow(
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                contentPadding = PaddingValues(vertical = 4.dp),
+                            ) {
+                                item {
+                                    TvChip(
+                                        label = "Prefer Cached: ${if (settings.autoSelectPreferCached) "ON" else "OFF"}",
+                                        selected = settings.autoSelectPreferCached,
+                                        onClick = { app.saveSettings(settings.copy(autoSelectPreferCached = !settings.autoSelectPreferCached)) },
+                                    )
+                                }
+                                item {
+                                    TvChip(
+                                        label = "Exclude DV: ${if (settings.autoSelectExcludeDv) "ON" else "OFF"}",
+                                        selected = settings.autoSelectExcludeDv,
+                                        onClick = { app.saveSettings(settings.copy(autoSelectExcludeDv = !settings.autoSelectExcludeDv)) },
+                                    )
+                                }
+                                item {
+                                    TvChip(
+                                        label = "Exclude HDR: ${if (settings.autoSelectExcludeHdr) "ON" else "OFF"}",
+                                        selected = settings.autoSelectExcludeHdr,
+                                        onClick = { app.saveSettings(settings.copy(autoSelectExcludeHdr = !settings.autoSelectExcludeHdr)) },
+                                    )
+                                }
+                                item {
+                                    TvChip(
+                                        label = "P2P Torrents: ${if (settings.p2pEnabled) "ON" else "OFF"}",
+                                        selected = settings.p2pEnabled,
+                                        onClick = { app.saveSettings(settings.copy(p2pEnabled = !settings.p2pEnabled)) },
+                                    )
+                                }
+                            }
+                            TvChip(
+                                label = "Hide Sound Descriptions (SDH): ${if (settings.subtitleStyle.stripSdh) "ON" else "OFF"}",
+                                selected = settings.subtitleStyle.stripSdh,
+                                onClick = {
+                                    app.saveSettings(
+                                        settings.copy(
+                                            subtitleStyle = settings.subtitleStyle.copy(stripSdh = !settings.subtitleStyle.stripSdh)
+                                        )
+                                    )
+                                },
                             )
-                            app.showToast("Saved Watch Party defaults")
-                        },
-                    )
-                }
+                        }
+                    }
 
-                Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        text = "Nuvio Android TV v${BuildConfig.VERSION_NAME}",
-                        fontSize = 14.sp,
-                        color = NuvioColors.TextPrimary,
-                        modifier = Modifier.weight(1f),
-                    )
-                    TvActionButton(text = "Check for APK Updates", primary = true, onClick = { app.checkTvUpdates() })
-                    updateInfo?.takeIf { it.updateAvailable }?.let { upd ->
-                        TvActionButton(
-                            text = "Open Release v${upd.latestVersion}",
-                            onClick = {
-                                val targetUrl = upd.apkDownloadUrl ?: upd.releaseUrl
-                                runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(targetUrl))) }
-                            },
-                        )
+                    item(key = "adv_connections") {
+                        SettingsCard("Connections & External Player") {
+                            Text(
+                                text = hoInfo?.let { "LAN Handoff Listening: ${it.receiveUrl}" }
+                                    ?: "LAN Handoff Receiver: Off",
+                                fontSize = 13.sp,
+                                color = NuvioColors.TextSecondary,
+                            )
+                            TvActionButton(
+                                text = if (hoInfo != null) "Stop Receiver" else "Start Receiver",
+                                primary = hoInfo == null,
+                                onClick = { app.toggleHandoffReceiver() },
+                            )
+                            Text("External Player", fontSize = 13.sp, color = NuvioColors.TextSecondary)
+                            LazyRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                contentPadding = PaddingValues(vertical = 4.dp),
+                            ) {
+                                items(
+                                    listOf("none", "vlc", "kodi", "just_player", "mx_player", "mx_pro", "nova"),
+                                    key = { it },
+                                ) { preset ->
+                                    TvChip(
+                                        label = preset.replace('_', ' ').uppercase(),
+                                        selected = settings.externalPlayerPreset == preset,
+                                        onClick = { app.saveSettings(settings.copy(externalPlayerPreset = preset)) },
+                                    )
+                                }
+                            }
+                            if (settings.externalPlayerPreset != "none" || !settings.externalPlayerPath.isNullOrBlank()) {
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    TvTextField(customPkg, { customPkg = it }, "Custom package (optional)", Modifier.weight(1f))
+                                    TvActionButton(
+                                        text = "Save",
+                                        onClick = {
+                                            app.saveSettings(settings.copy(externalPlayerPath = customPkg.trim().ifBlank { null }))
+                                            app.showToast("Saved external player package")
+                                        },
+                                    )
+                                }
+                            }
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                TvTextField(wpRelay, { wpRelay = it }, "Optional Watch Party relay URL", Modifier.weight(1f))
+                                TvActionButton(
+                                    text = "Save",
+                                    onClick = {
+                                        app.saveSettings(settings.copy(watchPartyRelayUrl = wpRelay.trim().ifBlank { null }))
+                                        app.showToast("Saved relay URL")
+                                    },
+                                )
+                            }
+                        }
+                    }
+
+                    item(key = "adv_backup") {
+                        SettingsCard("Backup (.json)") {
+                            LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                item {
+                                    TvActionButton(
+                                        text = "Export Backup",
+                                        onClick = {
+                                            runCatching { exportBackupLauncher.launch("nuvio-tv-backup.json") }
+                                                .onFailure { app.showToast("No file picker available on this TV") }
+                                        },
+                                    )
+                                }
+                                item {
+                                    TvActionButton(
+                                        text = "Import Backup",
+                                        onClick = {
+                                            runCatching { importBackupLauncher.launch(arrayOf("application/json", "*/*")) }
+                                                .onFailure { app.showToast("No file picker available on this TV") }
+                                        },
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -524,17 +729,26 @@ fun SettingsScreen(app: NuvioAppState) {
 }
 
 @Composable
-private fun SettingsCard(title: String, content: @Composable ColumnScope.() -> Unit) {
+private fun SettingsCard(
+    title: String,
+    subtitle: String? = null,
+    content: @Composable ColumnScope.() -> Unit,
+) {
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
+            .clip(RoundedCornerShape(16.dp))
             .background(NuvioColors.BgCard)
-            .border(1.dp, NuvioColors.BorderSubtle, RoundedCornerShape(14.dp))
+            .border(1.dp, NuvioColors.BorderSubtle, RoundedCornerShape(16.dp))
             .padding(18.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Text(text = title, fontSize = 18.sp, fontWeight = FontWeight.Bold, color = NuvioColors.Accent)
+        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(text = title, fontSize = 18.sp, fontWeight = FontWeight.Bold, color = NuvioColors.TextPrimary)
+            subtitle?.let {
+                Text(text = it, fontSize = 12.sp, color = NuvioColors.TextSecondary)
+            }
+        }
         content()
     }
 }
