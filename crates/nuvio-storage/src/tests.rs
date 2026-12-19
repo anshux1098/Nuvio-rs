@@ -871,6 +871,53 @@ async fn json_backup_roundtrip_excludes_trakt_secrets() {
         .await
         .unwrap();
 
+    let lib_repo = LibraryRepository::new(db.clone());
+    let wp_repo = WatchProgressRepository::new(db.clone());
+
+    let saved_library_item = lib_repo
+        .upsert_item(
+            2,
+            LibraryItemInput {
+                content_id: "tt1375666".into(),
+                content_type: "movie".into(),
+                name: "Inception".into(),
+                poster: Some("https://img.example/inception.jpg".into()),
+                banner: None,
+                logo: None,
+                description: Some("Dream heist".into()),
+                release_info: Some("2010".into()),
+                imdb_rating: Some("8.8".into()),
+                genres: vec!["Sci-Fi".into(), "Thriller".into()],
+                addon_base_url: Some("https://v3-cinemeta.strem.io".into()),
+                saved_at_epoch_ms: Some(1_700_000_000_000),
+            },
+        )
+        .await
+        .unwrap();
+
+    let saved_progress = wp_repo
+        .upsert_progress(
+            2,
+            UpsertWatchProgress {
+                content_id: "tt0944947".into(),
+                content_type: "series".into(),
+                video_id: "tt0944947:1:3".into(),
+                title: "Game of Thrones".into(),
+                poster: Some("https://img.example/got.jpg".into()),
+                backdrop: Some("https://img.example/got-ep3.jpg".into()),
+                season_number: Some(1),
+                episode_number: Some(3),
+                episode_title: Some("Lord Snow".into()),
+                position_ms: 900_000,
+                duration_ms: 3_600_000,
+                is_ended: false,
+                last_updated_epoch_ms: Some(1_700_000_123_000),
+            },
+        )
+        .await
+        .unwrap()
+        .expect("saved progress");
+
     let exported = crate::export_backup(&db).await.expect("export backup");
     let json = serde_json::to_string_pretty(&exported).expect("serialize backup");
 
@@ -881,7 +928,8 @@ async fn json_backup_roundtrip_excludes_trakt_secrets() {
     assert!(!json.contains("trakt_cid"));
     assert!(!json.contains("trakt_account"));
 
-    // Restore into a fresh DB and verify profiles, addons, catalog visibility, and settings round-trip.
+    // Restore into a fresh DB and verify profiles, addons, catalog visibility, settings,
+    // library items, and watch progress round-trip.
     let restored_db = StorageDatabase::open_in_memory()
         .await
         .expect("open fresh db");
@@ -912,6 +960,63 @@ async fn json_backup_roundtrip_excludes_trakt_secrets() {
         .await
         .unwrap();
     assert_eq!(restored_settings, saved_settings);
+
+    let restored_library = LibraryRepository::new(restored_db.clone())
+        .list_items(2)
+        .await
+        .unwrap();
+    assert_eq!(restored_library, vec![saved_library_item]);
+
+    let restored_progress = WatchProgressRepository::new(restored_db.clone())
+        .list_all_progress(2)
+        .await
+        .unwrap();
+    assert_eq!(restored_progress, vec![saved_progress]);
+
+    // Legacy backups lacking `library_items` / `watch_progress` must still import cleanly
+    // without wiping existing library or watch history.
+    let legacy_json = r##"{
+        "version": 1,
+        "exported_at_epoch_ms": 1700000000000,
+        "profiles": [
+            {
+                "profile_index": 2,
+                "name": "Cinema",
+                "avatar_color_hex": "#0A84FF",
+                "avatar_id": null,
+                "avatar_url": null,
+                "uses_primary_addons": false,
+                "pin_enabled": false,
+                "is_active": true,
+                "addons": [],
+                "settings": {}
+            }
+        ]
+    }"##;
+    let legacy_payload: crate::NuvioBackupPayload =
+        serde_json::from_str(legacy_json).expect("parse legacy backup");
+    assert_eq!(
+        crate::import_backup(&restored_db, &legacy_payload)
+            .await
+            .expect("import legacy backup"),
+        1
+    );
+    assert_eq!(
+        LibraryRepository::new(restored_db.clone())
+            .list_items(2)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        WatchProgressRepository::new(restored_db.clone())
+            .list_all_progress(2)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
 
     // Also verify re-importing into the original DB preserves existing Trakt tokens untouched.
     crate::import_backup(&db, &parsed)
@@ -1330,4 +1435,49 @@ async fn batch_mark_watched_and_library_upsert_are_atomic_and_complete() {
     let items = lib.list_items(1).await.unwrap();
     assert_eq!(items.len(), 2);
     assert_eq!(lib.upsert_items_batch(1, vec![]).await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn addon_manifest_cache_roundtrip_and_overwrite() {
+    let db = StorageDatabase::open_in_memory().await.expect("open memory db");
+    let addons = AddonRepository::new(db);
+
+    assert!(addons
+        .get_cached_manifest("https://example.test/manifest.json")
+        .await
+        .unwrap()
+        .is_none());
+
+    let manifest_v1 = r#"{"id":"org.test.addon","version":"1.0.0","name":"Test Addon"}"#;
+    addons
+        .upsert_cached_manifest("stremio://example.test", manifest_v1, 1_700_000_000_000)
+        .await
+        .unwrap();
+
+    let hit_v1 = addons
+        .get_cached_manifest("https://example.test/manifest.json")
+        .await
+        .unwrap()
+        .expect("cached manifest v1");
+    assert_eq!(hit_v1.manifest_url, "https://example.test/manifest.json");
+    assert_eq!(hit_v1.manifest_json, manifest_v1);
+    assert_eq!(hit_v1.updated_at_epoch_ms, 1_700_000_000_000);
+
+    let manifest_v2 = r#"{"id":"org.test.addon","version":"2.0.0","name":"Test Addon v2"}"#;
+    addons
+        .upsert_cached_manifest(
+            "https://example.test/manifest.json",
+            manifest_v2,
+            1_700_000_999_000,
+        )
+        .await
+        .unwrap();
+
+    let hit_v2 = addons
+        .get_cached_manifest("https://example.test/manifest.json")
+        .await
+        .unwrap()
+        .expect("cached manifest v2");
+    assert_eq!(hit_v2.manifest_json, manifest_v2);
+    assert_eq!(hit_v2.updated_at_epoch_ms, 1_700_000_999_000);
 }

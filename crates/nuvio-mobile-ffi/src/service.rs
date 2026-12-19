@@ -45,6 +45,7 @@ use url::Url;
 use crate::pair_server::{PairInputPayload, PairServerController};
 
 const DEFAULT_CINEMETA_URL: &str = "https://v3-cinemeta.strem.io/manifest.json";
+const MANIFEST_STALE_AFTER_MS: i64 = 6 * 60 * 60 * 1000;
 const META_CATALOG_CACHE_TTL: Duration = Duration::from_secs(600);
 const MAX_CACHE_ENTRIES: usize = 200;
 const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
@@ -191,6 +192,13 @@ fn now_epoch_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn now_epoch_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
 }
 
@@ -542,7 +550,7 @@ pub struct MobileCoreState {
     pub introdb_client: IntroDbClient,
     pub aniskip_client: AniSkipClient,
     pub trakt_service: Arc<TraktScrobbleService>,
-    pub manifest_cache: RwLock<HashMap<String, Manifest>>,
+    pub manifest_cache: Arc<RwLock<HashMap<String, Manifest>>>,
     pub meta_cache: RwLock<HashMap<String, (Instant, MetaResponse)>>,
     pub catalog_cache: RwLock<HashMap<String, (Instant, CatalogResponse)>>,
     pub bootstrap_lock: Mutex<()>,
@@ -601,7 +609,7 @@ impl MobileCoreState {
             introdb_client: IntroDbClient::new(),
             aniskip_client: AniSkipClient::new(),
             trakt_service: Arc::new(TraktScrobbleService::new(TraktClient::new())),
-            manifest_cache: RwLock::new(HashMap::new()),
+            manifest_cache: Arc::new(RwLock::new(HashMap::new())),
             meta_cache: RwLock::new(HashMap::new()),
             catalog_cache: RwLock::new(HashMap::new()),
             bootstrap_lock: Mutex::new(()),
@@ -791,11 +799,26 @@ impl MobileCoreState {
         if let Some(cached) = self.manifest_cache.read().await.get(manifest_url).cloned() {
             return Ok(cached);
         }
+        let addon_repo = AddonRepository::new(self.db.clone());
+        if let Ok(Some(row)) = addon_repo.get_cached_manifest(manifest_url).await {
+            if let Ok(manifest) = serde_json::from_str::<Manifest>(&row.manifest_json) {
+                self.manifest_cache
+                    .write()
+                    .await
+                    .insert(manifest_url.to_string(), manifest.clone());
+                return Ok(manifest);
+            }
+        }
         let manifest = self
             .addon_client
             .fetch_manifest(manifest_url, false)
             .await
             .map_err(|e| e.to_string())?;
+        if let Ok(manifest_json) = serde_json::to_string(&manifest) {
+            let _ = addon_repo
+                .upsert_cached_manifest(manifest_url, &manifest_json, now_epoch_ms())
+                .await;
+        }
         self.manifest_cache
             .write()
             .await
@@ -804,7 +827,8 @@ impl MobileCoreState {
     }
 
     async fn resolve_addon_targets(&self, profile_index: i32) -> Result<Vec<AddonTarget>, String> {
-        let installed = AddonRepository::new(self.db.clone())
+        let addon_repo = AddonRepository::new(self.db.clone());
+        let installed = addon_repo
             .list_addons(profile_index)
             .await
             .map_err(|e| e.to_string())?;
@@ -816,12 +840,30 @@ impl MobileCoreState {
             let sort_order = addon.sort_order;
             let cached = cached_snapshot.get(&url).cloned();
             let client = self.addon_client.clone();
+            let repo = addon_repo.clone();
             join_set.spawn(async move {
-                let manifest = if let Some(m) = cached {
-                    Some(m)
+                let (manifest, fetched_fresh) = if let Some(m) = cached {
+                    (Some(m), false)
+                } else if let Some(m) = repo
+                    .get_cached_manifest(&url)
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|row| serde_json::from_str::<Manifest>(&row.manifest_json).ok())
+                {
+                    (Some(m), false)
                 } else {
-                    client.fetch_manifest(&url, false).await.ok()
+                    (client.fetch_manifest(&url, false).await.ok(), true)
                 };
+                if fetched_fresh {
+                    if let Some(ref m) = manifest {
+                        if let Ok(manifest_json) = serde_json::to_string(m) {
+                            let _ = repo
+                                .upsert_cached_manifest(&url, &manifest_json, now_epoch_ms())
+                                .await;
+                        }
+                    }
+                }
                 (sort_order, url, manifest)
             });
         }
@@ -898,6 +940,7 @@ impl MobileCoreState {
             installed.push(seeded);
         }
 
+        let now_ms = now_epoch_ms();
         let cached_manifests = if force_refresh {
             HashMap::new()
         } else {
@@ -905,25 +948,55 @@ impl MobileCoreState {
         };
         let mut manifest_tasks = JoinSet::new();
         for (idx, entry) in installed.iter().cloned().enumerate() {
-            let cached = cached_manifests.get(&entry.manifest_url).cloned();
+            let mem_cached = cached_manifests.get(&entry.manifest_url).cloned();
             let client = self.addon_client.clone();
+            let repo = addon_repo.clone();
             manifest_tasks.spawn(async move {
-                let res = if let Some(manifest) = cached {
-                    Ok(manifest)
-                } else {
-                    client
-                        .fetch_manifest(&entry.manifest_url, force_refresh)
+                if !force_refresh {
+                    let sqlite_row = repo
+                        .get_cached_manifest(&entry.manifest_url)
                         .await
-                        .map_err(|e| e.to_string())
-                };
-                (idx, entry, res)
+                        .ok()
+                        .flatten();
+                    let is_stale = sqlite_row.as_ref().is_some_and(|row| {
+                        now_ms.saturating_sub(row.updated_at_epoch_ms) > MANIFEST_STALE_AFTER_MS
+                    });
+
+                    if let Some(manifest) = mem_cached {
+                        return (idx, entry, Ok(manifest), is_stale, false);
+                    }
+                    if let Some(row) = sqlite_row {
+                        if let Ok(manifest) = serde_json::from_str::<Manifest>(&row.manifest_json) {
+                            return (idx, entry, Ok(manifest), is_stale, false);
+                        }
+                    }
+                }
+                let res = client
+                    .fetch_manifest(&entry.manifest_url, force_refresh)
+                    .await
+                    .map_err(|e| e.to_string());
+                (idx, entry, res, false, true)
             });
         }
         let mut ordered: Vec<Option<AddonWithManifest>> = vec![None; installed.len()];
+        let mut stale_urls: Vec<String> = Vec::new();
         while let Some(joined) = manifest_tasks.join_next().await {
-            if let Ok((idx, addon, res)) = joined {
+            if let Ok((idx, addon, res, is_stale, fetched_fresh)) = joined {
                 let item = match res {
                     Ok(manifest) => {
+                        if fetched_fresh {
+                            if let Ok(manifest_json) = serde_json::to_string(&manifest) {
+                                let _ = addon_repo
+                                    .upsert_cached_manifest(
+                                        &addon.manifest_url,
+                                        &manifest_json,
+                                        now_epoch_ms(),
+                                    )
+                                    .await;
+                            }
+                        } else if is_stale {
+                            stale_urls.push(addon.manifest_url.clone());
+                        }
                         self.manifest_cache
                             .write()
                             .await
@@ -936,6 +1009,24 @@ impl MobileCoreState {
                     ordered[idx] = Some(item);
                 }
             }
+        }
+        if !stale_urls.is_empty() {
+            let client = self.addon_client.clone();
+            let db = self.db.clone();
+            let mem_cache = Arc::clone(&self.manifest_cache);
+            tokio::spawn(async move {
+                let repo = AddonRepository::new(db);
+                for url in stale_urls {
+                    if let Ok(manifest) = client.fetch_manifest(&url, true).await {
+                        if let Ok(manifest_json) = serde_json::to_string(&manifest) {
+                            let _ = repo
+                                .upsert_cached_manifest(&url, &manifest_json, now_epoch_ms())
+                                .await;
+                        }
+                        mem_cache.write().await.insert(url, manifest);
+                    }
+                }
+            });
         }
 
         let continue_watching = wp_repo
@@ -1072,6 +1163,11 @@ impl MobileCoreState {
                     )
                     .await
                     .map_err(|e| e.to_string())?;
+                if let Ok(manifest_json) = serde_json::to_string(&manifest) {
+                    let _ = repo
+                        .upsert_cached_manifest(&manifest_url, &manifest_json, now_epoch_ms())
+                        .await;
+                }
                 self.manifest_cache
                     .write()
                     .await

@@ -123,6 +123,17 @@ fn configure_and_migrate(conn: &mut Connection, enable_wal: bool) -> StorageResu
         migrate_v5(conn)?;
     }
 
+    // Idempotent addon manifest cache table for stale-while-revalidate cold-start bootstrap.
+    conn.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS addon_manifest_cache (
+            manifest_url TEXT PRIMARY KEY,
+            manifest_json TEXT NOT NULL,
+            updated_at_epoch_ms INTEGER NOT NULL
+        );
+        ",
+    )?;
+
     Ok(())
 }
 

@@ -10,6 +10,7 @@ import com.nuvio.tv.bridge.AndroidKeyStoreSecretCipher
 import com.nuvio.tv.bridge.NuvioRustService
 import com.nuvio.tv.model.*
 import com.nuvio.tv.service.NuvioMediaService
+import com.nuvio.tv.tvhome.WatchNextPublisher
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import kotlinx.serialization.json.*
@@ -296,6 +297,7 @@ class NuvioAppState(
         profiles.value = boot.profiles
         addons.value = boot.addons
         continueWatching.value = boot.continueWatching
+        syncWatchNextChannel(boot.continueWatching)
         watchedKeys.value = boot.watchedKeys.toSet()
         libraryItems.value = boot.libraryItems
         settings.value = boot.settings
@@ -303,6 +305,12 @@ class NuvioAppState(
         syncDiscoverDefaults(boot.settings, boot.addons)
         loadHomeCatalogs(boot.addons, boot.settings)
         if (currentTab.value == NavTab.CALENDAR) loadCalendar()
+    }
+
+    private fun syncWatchNextChannel(entries: List<WatchProgressEntry>) {
+        scope.launch(Dispatchers.IO) {
+            WatchNextPublisher.syncContinueWatching(appContext, entries)
+        }
     }
 
     private fun syncDiscoverDefaults(s: PlayerSettings, addonList: List<AddonWithManifest>) {
@@ -1066,6 +1074,7 @@ class NuvioAppState(
             profiles.value = boot.profiles
             addons.value = boot.addons
             continueWatching.value = boot.continueWatching
+            syncWatchNextChannel(boot.continueWatching)
             watchedKeys.value = boot.watchedKeys.toSet()
             libraryItems.value = boot.libraryItems
             settings.value = boot.settings

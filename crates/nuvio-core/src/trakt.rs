@@ -714,34 +714,51 @@ impl TraktClient {
         access_token: &str,
         payload: &TraktWatchlistPush,
     ) -> CoreResult<Value> {
-        let movies: Vec<Value> = payload
-            .movies
-            .iter()
-            .map(|id| id.trim())
-            .filter(|id| !id.is_empty())
-            .map(|id| json!({ "ids": { "imdb": id } }))
-            .collect();
-        let shows: Vec<Value> = payload
-            .shows
-            .iter()
-            .map(|id| id.trim())
-            .filter(|id| !id.is_empty())
-            .map(|id| json!({ "ids": { "imdb": id } }))
-            .collect();
-
-        if movies.is_empty() && shows.is_empty() {
+        let (body, is_empty) = build_watchlist_payload_json(payload);
+        if is_empty {
             return Ok(json!({ "added": { "movies": 0, "shows": 0 } }));
         }
 
         let url = format!("{}/sync/watchlist", self.base_url);
-        self.authed_post_json(
-            &url,
-            client_id,
-            access_token,
-            &json!({ "movies": movies, "shows": shows }),
-        )
-        .await
+        self.authed_post_json(&url, client_id, access_token, &body)
+            .await
     }
+
+    /// Removes movies and/or shows from the user's Trakt watchlist (`POST /sync/watchlist/remove`).
+    pub async fn remove_watchlist(
+        &self,
+        client_id: &str,
+        access_token: &str,
+        payload: &TraktWatchlistPush,
+    ) -> CoreResult<Value> {
+        let (body, is_empty) = build_watchlist_payload_json(payload);
+        if is_empty {
+            return Ok(json!({ "deleted": { "movies": 0, "shows": 0 } }));
+        }
+
+        let url = format!("{}/sync/watchlist/remove", self.base_url);
+        self.authed_post_json(&url, client_id, access_token, &body)
+            .await
+    }
+}
+
+fn build_watchlist_payload_json(payload: &TraktWatchlistPush) -> (Value, bool) {
+    let movies: Vec<Value> = payload
+        .movies
+        .iter()
+        .map(|id| id.trim())
+        .filter(|id| !id.is_empty())
+        .map(|id| json!({ "ids": { "imdb": id } }))
+        .collect();
+    let shows: Vec<Value> = payload
+        .shows
+        .iter()
+        .map(|id| id.trim())
+        .filter(|id| !id.is_empty())
+        .map(|id| json!({ "ids": { "imdb": id } }))
+        .collect();
+    let is_empty = movies.is_empty() && shows.is_empty();
+    (json!({ "movies": movies, "shows": shows }), is_empty)
 }
 
 /// Token bundle passed into `TraktScrobbleService` for refresh + scrobble orchestration.
@@ -961,6 +978,59 @@ impl TraktScrobbleService {
             refreshed_tokens,
         })
     }
+
+    /// Removes movies and/or shows from the user's Trakt watchlist, refreshing expired tokens
+    /// or retrying once on HTTP 401 when a refresh token is available.
+    pub async fn remove_watchlist_with_refresh(
+        &self,
+        client_id: &str,
+        client_secret: &str,
+        tokens: &TraktSessionTokens,
+        payload: &TraktWatchlistPush,
+        now_sec: i64,
+    ) -> CoreResult<(Value, Option<TraktSessionTokens>)> {
+        let (mut active_access, mut refreshed_tokens) = self
+            .ensure_valid_access_token(client_id, client_secret, tokens, now_sec)
+            .await?;
+
+        let send_res = self
+            .client
+            .remove_watchlist(client_id, &active_access, payload)
+            .await;
+
+        if let Err(CoreError::HttpStatus { status: 401, .. }) = send_res {
+            if refreshed_tokens.is_none() && !tokens.refresh_token.trim().is_empty() {
+                match self
+                    .force_refresh_access_token(
+                        client_id,
+                        client_secret,
+                        &tokens.refresh_token,
+                        now_sec,
+                    )
+                    .await
+                {
+                    Ok(new_tokens) => {
+                        active_access = new_tokens.access_token.clone();
+                        refreshed_tokens = Some(new_tokens);
+                        let resp = self
+                            .client
+                            .remove_watchlist(client_id, &active_access, payload)
+                            .await?;
+                        return Ok((resp, refreshed_tokens));
+                    }
+                    Err(refresh_err) => {
+                        tracing::warn!(
+                            error = %refresh_err,
+                            "Trakt token refresh after HTTP 401 failed during watchlist removal"
+                        );
+                    }
+                }
+            }
+        }
+
+        let resp = send_res?;
+        Ok((resp, refreshed_tokens))
+    }
 }
 
 #[cfg(test)]
@@ -980,8 +1050,8 @@ mod tests {
 
     use super::{
         ScrobbleDeduplicator, TraktClient, TraktHistoryPush, TraktScrobbleAction,
-        TraktScrobbleItem, TraktSyncEpisodeTarget, TraktSyncShowTarget, TraktTokenPollResult,
-        TraktWatchlistPush,
+        TraktScrobbleItem, TraktScrobbleService, TraktSessionTokens, TraktSyncEpisodeTarget,
+        TraktSyncShowTarget, TraktTokenPollResult, TraktWatchlistPush,
     };
 
     #[derive(Default)]
@@ -994,6 +1064,7 @@ mod tests {
         last_api_version: Mutex<Option<String>>,
         last_history_push: Mutex<Option<Value>>,
         last_watchlist_push: Mutex<Option<Value>>,
+        last_watchlist_remove: Mutex<Option<Value>>,
     }
 
     async fn spawn_mock_trakt() -> (String, Arc<MockTraktState>) {
@@ -1002,6 +1073,7 @@ mod tests {
         let s_scrobble = Arc::clone(&state);
         let s_history_push = Arc::clone(&state);
         let s_watchlist_push = Arc::clone(&state);
+        let s_watchlist_remove = Arc::clone(&state);
 
         let app = Router::new()
             .route(
@@ -1145,6 +1217,20 @@ mod tests {
                     async move {
                         *s.last_watchlist_push.lock().await = Some(body);
                         Json(json!({ "added": { "movies": 1, "shows": 1 } }))
+                    }
+                }),
+            )
+            .route(
+                "/sync/watchlist/remove",
+                post(move |headers: HeaderMap, Json(body): Json<Value>| {
+                    let s = Arc::clone(&s_watchlist_remove);
+                    async move {
+                        *s.last_auth_header.lock().await = headers
+                            .get("authorization")
+                            .and_then(|v| v.to_str().ok())
+                            .map(ToOwned::to_owned);
+                        *s.last_watchlist_remove.lock().await = Some(body);
+                        Json(json!({ "deleted": { "movies": 1, "shows": 1 } }))
                     }
                 }),
             );
@@ -1310,5 +1396,58 @@ mod tests {
         let pushed_wl = state.last_watchlist_push.lock().await.clone().unwrap();
         assert_eq!(pushed_wl["movies"][0]["ids"]["imdb"], "tt1375666");
         assert_eq!(pushed_wl["shows"][0]["ids"]["imdb"], "tt11280740");
+
+        let empty_remove = client
+            .remove_watchlist("cid", "tok", &TraktWatchlistPush::default())
+            .await
+            .unwrap();
+        assert_eq!(empty_remove["deleted"]["movies"], 0);
+        assert_eq!(empty_remove["deleted"]["shows"], 0);
+        assert!(state.last_watchlist_remove.lock().await.is_none());
+
+        let remove_resp = client
+            .remove_watchlist(
+                "cid",
+                "tok",
+                &TraktWatchlistPush {
+                    movies: vec!["tt1375666".into()],
+                    shows: vec!["tt11280740".into()],
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(remove_resp["deleted"]["movies"], 1);
+        assert_eq!(remove_resp["deleted"]["shows"], 1);
+        let removed_wl = state.last_watchlist_remove.lock().await.clone().unwrap();
+        assert_eq!(removed_wl["movies"][0]["ids"]["imdb"], "tt1375666");
+        assert_eq!(removed_wl["shows"][0]["ids"]["imdb"], "tt11280740");
+
+        let service = TraktScrobbleService::new(client);
+        let (svc_resp, refreshed) = service
+            .remove_watchlist_with_refresh(
+                "cid",
+                "sec",
+                &TraktSessionTokens {
+                    access_token: "expired_tok".into(),
+                    refresh_token: "ref_xyz".into(),
+                    expires_at_epoch_sec: 1_700_000_000,
+                },
+                &TraktWatchlistPush {
+                    movies: vec!["tt0133093".into()],
+                    shows: vec![],
+                },
+                1_700_000_000,
+            )
+            .await
+            .unwrap();
+        assert_eq!(svc_resp["deleted"]["movies"], 1);
+        assert_eq!(
+            refreshed.as_ref().map(|t| t.access_token.as_str()),
+            Some("tok_refreshed")
+        );
+        assert_eq!(
+            state.last_auth_header.lock().await.as_deref(),
+            Some("Bearer tok_refreshed")
+        );
     }
 }

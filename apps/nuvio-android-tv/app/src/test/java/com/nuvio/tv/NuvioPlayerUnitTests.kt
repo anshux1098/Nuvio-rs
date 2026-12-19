@@ -1,10 +1,13 @@
 package com.nuvio.tv
 
+import com.nuvio.tv.model.SkipSegment
 import com.nuvio.tv.player.DelayAudioProcessor
 import com.nuvio.tv.player.DolbyVisionSafeCodecSelector
 import com.nuvio.tv.player.SecondarySubtitleHelper
+import com.nuvio.tv.player.TimelineSegmentHelper
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayInputStream
@@ -61,5 +64,45 @@ class NuvioPlayerUnitTests {
         assertEquals(2_000L, processor.getDelayMs())
         processor.setDelayMs(-5_000L)
         assertEquals(-2_000L, processor.getDelayMs())
+    }
+
+    @Test
+    fun timelineSegmentHelperClampsAndFiltersSegments() {
+        val segments = listOf(
+            SkipSegment(kind = "intro", startSec = -10.0, endSec = 30.0),
+            SkipSegment(kind = "recap", startSec = 50.0, endSec = 50.0),
+            SkipSegment(kind = "outro", startSec = 80.0, endSec = 140.0),
+            SkipSegment(kind = "credits", startSec = 90.0, endSec = 60.0),
+            SkipSegment(kind = "post_credits", startSec = Double.NaN, endSec = 95.0),
+        )
+
+        assertTrue(TimelineSegmentHelper.normalizeSegments(segments, 0L).isEmpty())
+        assertTrue(TimelineSegmentHelper.normalizeSegments(emptyList(), 100_000L).isEmpty())
+
+        val normalized = TimelineSegmentHelper.normalizeSegments(segments, 100_000L)
+        assertEquals(2, normalized.size)
+        assertEquals("Intro", normalized[0].label)
+        assertEquals(0.0f, normalized[0].startFrac, 0.0001f)
+        assertEquals(0.3f, normalized[0].endFrac, 0.0001f)
+        assertEquals("Outro", normalized[1].label)
+        assertEquals(0.8f, normalized[1].startFrac, 0.0001f)
+        assertEquals(1.0f, normalized[1].endFrac, 0.0001f)
+
+        assertEquals("Recap", TimelineSegmentHelper.formatLabel("recap"))
+        assertEquals("Credits", TimelineSegmentHelper.formatLabel("credits"))
+        assertEquals("Post-Credits", TimelineSegmentHelper.formatLabel("post_credits"))
+    }
+
+    @Test
+    fun timelineSegmentHelperFindsActiveSegmentAtPosition() {
+        val segments = listOf(
+            SkipSegment(kind = "intro", startSec = 10.0, endSec = 45.0),
+            SkipSegment(kind = "outro", startSec = 100.0, endSec = 130.0),
+        )
+        assertNull(TimelineSegmentHelper.findSegmentAt(segments, 9_999L))
+        assertEquals("intro", TimelineSegmentHelper.findSegmentAt(segments, 10_000L)?.kind)
+        assertEquals("intro", TimelineSegmentHelper.findSegmentAt(segments, 44_999L)?.kind)
+        assertNull(TimelineSegmentHelper.findSegmentAt(segments, 45_000L))
+        assertEquals("outro", TimelineSegmentHelper.findSegmentAt(segments, 110_000L)?.kind)
     }
 }

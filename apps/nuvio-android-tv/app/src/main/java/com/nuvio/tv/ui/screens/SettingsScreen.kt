@@ -4,6 +4,7 @@ import android.content.Intent
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
@@ -31,6 +32,7 @@ import com.nuvio.tv.ui.components.TvActionButton
 import com.nuvio.tv.ui.components.TvChip
 import com.nuvio.tv.ui.components.formatBytes
 import com.nuvio.tv.ui.theme.NuvioColors
+import com.nuvio.tv.util.QrCodeGenerator
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -409,12 +411,58 @@ fun SettingsScreen(app: NuvioAppState) {
                                     TvTextField(traktClientSecret, { traktClientSecret = it }, "Optional Trakt Client Secret", Modifier.fillMaxWidth())
                                 }
                                 traktDevice?.let { code ->
-                                    Text(
-                                        text = "Visit ${code.verificationUrl} on your phone and enter: ${code.userCode}",
-                                        fontSize = 17.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = NuvioColors.Accent,
-                                    )
+                                    val qrBitmap = remember(code.verificationUrl) {
+                                        QrCodeGenerator.generateImageBitmap(code.verificationUrl, 280)
+                                    }
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .background(NuvioColors.BgSurface)
+                                            .border(1.dp, NuvioColors.BorderSubtle, RoundedCornerShape(12.dp))
+                                            .padding(14.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(18.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        if (qrBitmap != null) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(140.dp)
+                                                    .clip(RoundedCornerShape(10.dp))
+                                                    .background(Color.White)
+                                                    .padding(6.dp),
+                                                contentAlignment = Alignment.Center,
+                                            ) {
+                                                Image(
+                                                    bitmap = qrBitmap,
+                                                    contentDescription = "Trakt verification QR code",
+                                                    modifier = Modifier.fillMaxSize(),
+                                                )
+                                            }
+                                        }
+                                        Column(
+                                            modifier = Modifier.weight(1f),
+                                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                                        ) {
+                                            Text(
+                                                text = "Scan QR or visit ${code.verificationUrl}",
+                                                fontSize = 14.sp,
+                                                color = NuvioColors.TextSecondary,
+                                            )
+                                            Text(
+                                                text = code.userCode,
+                                                fontSize = 28.sp,
+                                                fontWeight = FontWeight.Black,
+                                                letterSpacing = 2.sp,
+                                                color = NuvioColors.Accent,
+                                            )
+                                            Text(
+                                                text = "Enter this code on your phone to authorize Trakt sync.",
+                                                fontSize = 12.sp,
+                                                color = NuvioColors.TextMuted,
+                                            )
+                                        }
+                                    }
                                 }
                                 traktPollMsg?.let { Text(text = it, fontSize = 13.sp, color = NuvioColors.AccentWarm) }
                             } else {

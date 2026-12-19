@@ -17,7 +17,7 @@ pub mod watch_progress;
 #[cfg(test)]
 mod tests;
 
-pub use addons::{AddonRepository, InstalledAddon, InstalledAddonInput};
+pub use addons::{AddonRepository, CachedAddonManifest, InstalledAddon, InstalledAddonInput};
 pub use backup::{
     export_backup, import_backup, BackupProfileEntry, NuvioBackupPayload, NUVIO_BACKUP_VERSION,
 };

@@ -65,6 +65,8 @@ class NuvioExoPlayerEngine(
     private var traktPaused = false
     private var appliedAfrForCurrentItem = false
     private var sleepDeadlineElapsedMs: Long = 0L
+    private var isMuted: Boolean = false
+    private var preMuteVolume: Float = 1.0f
     private var preSmartRewindTrackParams: TrackSelectionParameters? = null
     private var preAddonSubTrackParams: TrackSelectionParameters? = null
     private var primaryAddonCues: List<DualSubCue> = emptyList()
@@ -634,6 +636,21 @@ class NuvioExoPlayerEngine(
         broadcastWatchPartySync()
     }
 
+    fun setMuted(muted: Boolean) {
+        if (isMuted == muted) return
+        val exo = player
+        if (muted) {
+            if (exo != null) {
+                preMuteVolume = exo.volume.coerceIn(0f, 1f)
+            }
+            isMuted = true
+            exo?.volume = 0f
+        } else {
+            isMuted = false
+            exo?.volume = preMuteVolume.coerceIn(0f, 1f)
+        }
+    }
+
     fun setAspectMode(mode: String) {
         snapshot.value = snapshot.value.copy(aspectMode = mode)
     }
@@ -1054,6 +1071,9 @@ class NuvioExoPlayerEngine(
         smartRewindSubJob?.cancel()
         primaryAddonSubJob?.cancel()
         scope.cancel()
+        if (isMuted) {
+            setMuted(false)
+        }
         DisplayFrameRateHelper.restoreDefaultMode(activity)
         runCatching { context.unregisterReceiver(noisyReceiver) }
         abandonAudioFocus()

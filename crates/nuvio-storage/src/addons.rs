@@ -25,6 +25,14 @@ pub struct InstalledAddonInput {
     pub sort_order: i32,
 }
 
+/// Cached Stremio addon manifest JSON and its last-updated epoch timestamp.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CachedAddonManifest {
+    pub manifest_url: String,
+    pub manifest_json: String,
+    pub updated_at_epoch_ms: i64,
+}
+
 /// Async repository for per-profile installed Stremio addons.
 #[derive(Debug, Clone)]
 pub struct AddonRepository {
@@ -263,6 +271,68 @@ impl AddonRepository {
                     )?;
                 }
                 tx.commit()?;
+                Ok(())
+            })
+            .await
+    }
+
+    /// Retrieves a cached addon manifest JSON payload by normalized manifest URL.
+    pub async fn get_cached_manifest(
+        &self,
+        manifest_url: &str,
+    ) -> StorageResult<Option<CachedAddonManifest>> {
+        let normalized = normalize_manifest_url(manifest_url)
+            .map_err(|e| StorageError::InvalidInput(e.to_string()))?
+            .to_string();
+
+        self.db
+            .with_conn(move |conn| {
+                conn.query_row(
+                    "
+                    SELECT manifest_url, manifest_json, updated_at_epoch_ms
+                    FROM addon_manifest_cache
+                    WHERE manifest_url = ?1
+                    ",
+                    params![normalized],
+                    |row| {
+                        Ok(CachedAddonManifest {
+                            manifest_url: row.get(0)?,
+                            manifest_json: row.get(1)?,
+                            updated_at_epoch_ms: row.get(2)?,
+                        })
+                    },
+                )
+                .optional()
+                .map_err(Into::into)
+            })
+            .await
+    }
+
+    /// Inserts or replaces a cached addon manifest JSON payload in SQLite.
+    pub async fn upsert_cached_manifest(
+        &self,
+        manifest_url: &str,
+        manifest_json: &str,
+        updated_at_epoch_ms: i64,
+    ) -> StorageResult<()> {
+        let normalized = normalize_manifest_url(manifest_url)
+            .map_err(|e| StorageError::InvalidInput(e.to_string()))?
+            .to_string();
+        let json = manifest_json.to_string();
+
+        self.db
+            .with_conn(move |conn| {
+                conn.execute(
+                    "
+                    INSERT INTO addon_manifest_cache (
+                        manifest_url, manifest_json, updated_at_epoch_ms
+                    ) VALUES (?1, ?2, ?3)
+                    ON CONFLICT(manifest_url) DO UPDATE SET
+                        manifest_json = excluded.manifest_json,
+                        updated_at_epoch_ms = excluded.updated_at_epoch_ms
+                    ",
+                    params![normalized, json, updated_at_epoch_ms],
+                )?;
                 Ok(())
             })
             .await

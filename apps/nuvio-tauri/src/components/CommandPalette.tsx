@@ -455,7 +455,21 @@ export function CommandPalette({
         </div>
 
         <div className="flex items-center justify-between border-t border-white/[0.08] px-4 py-2 text-[10px] text-white/45">
-          <span>↑↓ Navigate · ↵ Select</span>
+          <div className="flex items-center gap-2.5">
+            <span>↑↓ Navigate</span>
+            <span className="flex items-center gap-1">
+              <kbd className="rounded bg-white/[0.08] px-1.5 py-0.5 font-mono text-[9px] text-white/65">
+                Enter
+              </kbd>
+              <span>Open</span>
+            </span>
+            <span className="flex items-center gap-1">
+              <kbd className="rounded bg-white/[0.08] px-1.5 py-0.5 font-mono text-[9px] text-white/65">
+                Esc
+              </kbd>
+              <span>Close</span>
+            </span>
+          </div>
           <span>Ctrl+K to toggle</span>
         </div>
       </div>

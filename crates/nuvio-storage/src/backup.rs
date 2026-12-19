@@ -11,12 +11,14 @@ use serde::{Deserialize, Serialize};
 use crate::addons::{AddonRepository, InstalledAddonInput};
 use crate::db::{now_epoch_ms, StorageDatabase};
 use crate::error::{StorageError, StorageResult};
+use crate::library::{build_library_key, LibraryItem, LibraryRepository};
 use crate::profiles::{ProfileRepository, MAX_PROFILES, PRIMARY_PROFILE_INDEX};
 use crate::settings::{PlayerSettings, SettingsRepository, TYPED_PLAYER_SETTINGS_NAMESPACE};
+use crate::watch_progress::{build_progress_key, WatchProgressEntry, WatchProgressRepository};
 
 pub const NUVIO_BACKUP_VERSION: u32 = 1;
 
-/// Non-secret profile backup entry including owned addons and non-secret player/catalog settings.
+/// Non-secret profile backup entry including owned addons, non-secret settings, library, and watch progress.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BackupProfileEntry {
     pub profile_index: i32,
@@ -31,6 +33,10 @@ pub struct BackupProfileEntry {
     pub addons: Vec<InstalledAddonInput>,
     #[serde(default)]
     pub settings: PlayerSettings,
+    #[serde(default)]
+    pub library_items: Vec<LibraryItem>,
+    #[serde(default)]
+    pub watch_progress: Vec<WatchProgressEntry>,
 }
 
 /// Top-level versioned backup JSON document (strictly excludes Trakt secrets/tokens).
@@ -42,11 +48,14 @@ pub struct NuvioBackupPayload {
 }
 
 /// Exports profiles, installed addons (with `sort_order`), catalog visibility/order preferences,
-/// and non-secret playback/subtitle settings. Explicitly excludes Trakt tokens and secrets.
+/// non-secret playback/subtitle settings, saved library items, and watch progress history.
+/// Explicitly excludes Trakt tokens and secrets.
 pub async fn export_backup(db: &StorageDatabase) -> StorageResult<NuvioBackupPayload> {
     let profile_repo = ProfileRepository::new(db.clone());
     let addon_repo = AddonRepository::new(db.clone());
     let settings_repo = SettingsRepository::new(db.clone());
+    let library_repo = LibraryRepository::new(db.clone());
+    let wp_repo = WatchProgressRepository::new(db.clone());
 
     let profiles = profile_repo.list_profiles().await?;
     let mut entries = Vec::with_capacity(profiles.len());
@@ -65,6 +74,8 @@ pub async fn export_backup(db: &StorageDatabase) -> StorageResult<NuvioBackupPay
         let settings = settings_repo
             .get_typed_player_settings(profile.profile_index)
             .await?;
+        let library_items = library_repo.list_items(profile.profile_index).await?;
+        let watch_progress = wp_repo.list_all_progress(profile.profile_index).await?;
 
         entries.push(BackupProfileEntry {
             profile_index: profile.profile_index,
@@ -77,6 +88,8 @@ pub async fn export_backup(db: &StorageDatabase) -> StorageResult<NuvioBackupPay
             is_active: profile.is_active,
             addons,
             settings,
+            library_items,
+            watch_progress,
         });
     }
 
@@ -120,6 +133,8 @@ pub async fn import_backup(
         pin_enabled: bool,
         addons: Vec<InstalledAddonInput>,
         settings_json: String,
+        library_items: Vec<(LibraryItem, String)>,
+        watch_progress: Vec<WatchProgressEntry>,
     }
 
     let mut prepared = Vec::with_capacity(payload.profiles.len());
@@ -180,6 +195,22 @@ pub async fn import_backup(
             active_profile_idx = entry.profile_index;
         }
 
+        let mut prepared_library = Vec::with_capacity(entry.library_items.len());
+        for item in &entry.library_items {
+            if item.content_id.trim().is_empty() {
+                continue;
+            }
+            let genres_json = serde_json::to_string(&item.genres)?;
+            prepared_library.push((item.clone(), genres_json));
+        }
+
+        let prepared_progress: Vec<WatchProgressEntry> = entry
+            .watch_progress
+            .iter()
+            .filter(|wp| !wp.content_id.trim().is_empty() && !wp.video_id.trim().is_empty())
+            .cloned()
+            .collect();
+
         prepared.push(PreparedProfile {
             profile_index: entry.profile_index,
             name,
@@ -190,6 +221,8 @@ pub async fn import_backup(
             pin_enabled: entry.pin_enabled,
             addons: normalized_addons,
             settings_json,
+            library_items: prepared_library,
+            watch_progress: prepared_progress,
         });
     }
 
@@ -289,6 +322,103 @@ pub async fn import_backup(
                     now,
                 ],
             )?;
+
+            for (item, genres_json) in &entry.library_items {
+                let content_type = item.content_type.trim().to_lowercase();
+                let content_id = item.content_id.trim();
+                let item_key = build_library_key(&content_type, content_id);
+                let saved_at = if item.saved_at_epoch_ms > 0 {
+                    item.saved_at_epoch_ms
+                } else {
+                    now
+                };
+                tx.execute(
+                    "
+                    INSERT INTO library_items (
+                        profile_id, item_key, content_id, content_type, name,
+                        poster, banner, logo, description, release_info, imdb_rating,
+                        genres_json, addon_base_url, saved_at_epoch_ms
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                    ON CONFLICT(profile_id, item_key) DO UPDATE SET
+                        name = excluded.name,
+                        poster = excluded.poster,
+                        banner = excluded.banner,
+                        logo = excluded.logo,
+                        description = excluded.description,
+                        release_info = excluded.release_info,
+                        imdb_rating = excluded.imdb_rating,
+                        genres_json = excluded.genres_json,
+                        addon_base_url = excluded.addon_base_url,
+                        saved_at_epoch_ms = excluded.saved_at_epoch_ms
+                    ",
+                    params![
+                        entry.profile_index,
+                        item_key,
+                        content_id,
+                        content_type,
+                        item.name,
+                        item.poster,
+                        item.banner,
+                        item.logo,
+                        item.description,
+                        item.release_info,
+                        item.imdb_rating,
+                        genres_json,
+                        item.addon_base_url,
+                        saved_at,
+                    ],
+                )?;
+            }
+
+            for wp in &entry.watch_progress {
+                let progress_key =
+                    build_progress_key(&wp.content_id, wp.season_number, wp.episode_number);
+                let updated_at = if wp.last_updated_epoch_ms > 0 {
+                    wp.last_updated_epoch_ms
+                } else {
+                    now
+                };
+                tx.execute(
+                    "
+                    INSERT INTO watch_progress (
+                        profile_id, progress_key, content_id, content_type, video_id,
+                        title, poster, backdrop, season_number, episode_number, episode_title,
+                        position_ms, duration_ms, progress_percent, is_completed,
+                        last_updated_epoch_ms
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+                    ON CONFLICT(profile_id, progress_key) DO UPDATE SET
+                        video_id = excluded.video_id,
+                        title = excluded.title,
+                        poster = excluded.poster,
+                        backdrop = excluded.backdrop,
+                        episode_title = excluded.episode_title,
+                        position_ms = excluded.position_ms,
+                        duration_ms = excluded.duration_ms,
+                        progress_percent = excluded.progress_percent,
+                        is_completed = excluded.is_completed,
+                        last_updated_epoch_ms = excluded.last_updated_epoch_ms
+                    ",
+                    params![
+                        entry.profile_index,
+                        progress_key,
+                        wp.content_id,
+                        wp.content_type,
+                        wp.video_id,
+                        wp.title,
+                        wp.poster,
+                        wp.backdrop,
+                        wp.season_number,
+                        wp.episode_number,
+                        wp.episode_title,
+                        wp.position_ms,
+                        wp.duration_ms,
+                        wp.progress_percent,
+                        wp.is_completed as i32,
+                        updated_at,
+                    ],
+                )?;
+            }
+
             restored_count += 1;
         }
 

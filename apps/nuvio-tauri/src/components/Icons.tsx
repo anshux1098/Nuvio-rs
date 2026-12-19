@@ -347,3 +347,18 @@ export function IconPin({ size = 16, className }: IconProps) {
     </svg>
   );
 }
+
+export function IconKeyboard({ size = 16, className }: IconProps) {
+  return (
+    <svg {...baseProps(size, className)}>
+      <rect x="2.5" y="5.5" width="19" height="13" rx="2.5" />
+      <path d="M6.5 9.5h.01" />
+      <path d="M10 9.5h.01" />
+      <path d="M14 9.5h.01" />
+      <path d="M17.5 9.5h.01" />
+      <path d="M6.5 13h.01" />
+      <path d="M17.5 13h.01" />
+      <path d="M8.5 15.5h7" />
+    </svg>
+  );
+}

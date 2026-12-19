@@ -56,6 +56,7 @@ import {
   IconForward,
   IconFullscreen,
   IconInfo,
+  IconKeyboard,
   IconMore,
   IconMute,
   IconNext,
@@ -169,6 +170,95 @@ function skipLabel(kind: SkipSegmentKind): string {
 function skipKey(seg: SkipSegment): string {
   return `${seg.kind}:${seg.start_sec}:${seg.end_sec}`;
 }
+
+function skipSegmentShortLabel(kind: SkipSegmentKind | string): string {
+  switch (kind) {
+    case "intro":
+      return "Intro";
+    case "recap":
+      return "Recap";
+    case "outro":
+      return "Outro";
+    case "credits":
+      return "Credits";
+    case "post_credits":
+      return "Post-Credits";
+    default:
+      return kind.replace(/_/g, " ");
+  }
+}
+
+function skipSegmentBarClass(kind: SkipSegmentKind | string): string {
+  switch (kind) {
+    case "intro":
+      return "bg-amber-400/80";
+    case "recap":
+      return "bg-sky-400/80";
+    case "outro":
+    case "credits":
+      return "bg-emerald-400/80";
+    case "post_credits":
+      return "bg-purple-400/80";
+    default:
+      return "bg-white/60";
+  }
+}
+
+function skipSegmentDotClass(kind: SkipSegmentKind | string): string {
+  switch (kind) {
+    case "intro":
+      return "bg-amber-400";
+    case "recap":
+      return "bg-sky-400";
+    case "outro":
+    case "credits":
+      return "bg-emerald-400";
+    case "post_credits":
+      return "bg-purple-400";
+    default:
+      return "bg-white/70";
+  }
+}
+
+function skipSegmentTextClass(kind: SkipSegmentKind | string): string {
+  switch (kind) {
+    case "intro":
+      return "text-amber-300";
+    case "recap":
+      return "text-sky-300";
+    case "outro":
+    case "credits":
+      return "text-emerald-300";
+    case "post_credits":
+      return "text-purple-300";
+    default:
+      return "text-white/80";
+  }
+}
+
+const PLAYER_SHORTCUTS: { keys: string; label: string }[] = [
+  { keys: "Space", label: "Play / Pause" },
+  { keys: "Hold Space", label: "2× speed while held" },
+  { keys: "← / →", label: "Seek -10s / +10s" },
+  { keys: "↑ / ↓", label: "Volume +5% / -5%" },
+  { keys: "M", label: "Mute / Unmute" },
+  { keys: "F", label: "Toggle fullscreen" },
+  { keys: "P", label: "Mini-Player (PiP)" },
+  { keys: "A", label: "Audio tracks" },
+  { keys: "S", label: "Subtitles & delay" },
+  { keys: "E", label: "Episodes drawer" },
+  { keys: "C", label: "Chapters menu" },
+  { keys: "Q", label: "Switch source" },
+  { keys: "G / H", label: "Subtitle delay -0.1s / +0.1s" },
+  { keys: "V", label: "Picture adjustments" },
+  { keys: "W", label: "Watch Party" },
+  { keys: "I", label: "Stats for Nerds" },
+  { keys: "F12", label: "Take screenshot" },
+  { keys: "Enter", label: "Skip active segment" },
+  { keys: "N", label: "Next episode (Shift+N anytime)" },
+  { keys: "?", label: "Toggle shortcuts" },
+  { keys: "Esc", label: "Close menu / Exit player" },
+];
 
 const INITIAL_SNAPSHOT: PlayerSnapshot = {
   position_sec: 0,
@@ -314,6 +404,8 @@ export function PlayerOverlay({
   const [statsEnabled, setStatsEnabled] = useState<boolean>(false);
   const [hudVisible, setHudVisible] = useState<boolean>(true);
   const [activePopover, setActivePopover] = useState<ActivePopover>(null);
+  const [showShortcuts, setShowShortcuts] = useState<boolean>(false);
+  const [hoverPreview, setHoverPreview] = useState<{ sec: number; pct: number } | null>(null);
   const [playerError, setPlayerError] = useState<PlayerErrorPayload | null>(null);
   const [scrubSec, setScrubSec] = useState<number | null>(null);
   const [addonSubtitles, setAddonSubtitles] = useState<AddonSubOption[]>([]);
@@ -390,6 +482,7 @@ export function PlayerOverlay({
   const watchPartyConnectedRef = useRef<boolean>(false);
   const suppressWpBroadcastUntilRef = useRef<number>(0);
   const activePopoverRef = useRef<ActivePopover>(null);
+  const showShortcutsRef = useRef<boolean>(false);
   const prefetchedStreamsRef = useRef<Map<string, AddonStreamGroup[]>>(new Map());
   const prefetchingVideoIdRef = useRef<string | null>(null);
   const fallbackInFlightRef = useRef<boolean>(false);
@@ -446,6 +539,7 @@ export function PlayerOverlay({
     setCancelledNextEpVideoId(null);
     setDismissedSkipKeys({});
     setSkipSegments([]);
+    setHoverPreview(null);
     autoPlayTriggeredForRef.current = null;
     fallbackInFlightRef.current = false;
   }, [targetUrl, targetVideoId]);
@@ -485,6 +579,10 @@ export function PlayerOverlay({
   useEffect(() => {
     activePopoverRef.current = activePopover;
   }, [activePopover]);
+
+  useEffect(() => {
+    showShortcutsRef.current = showShortcuts;
+  }, [showShortcuts]);
 
   const showToast = useCallback((msg: string) => {
     setToastMessage(msg);
@@ -656,7 +754,7 @@ export function PlayerOverlay({
       window.clearTimeout(idleTimerRef.current);
     }
     idleTimerRef.current = window.setTimeout(() => {
-      if (activePopoverRef.current === null) {
+      if (activePopoverRef.current === null && !showShortcutsRef.current) {
         setHudVisible(false);
       }
     }, HUD_IDLE_HIDE_MS);
@@ -2402,7 +2500,9 @@ export function PlayerOverlay({
           el.blur();
           return;
         }
-        if (activePopoverRef.current !== null) {
+        if (showShortcutsRef.current) {
+          setShowShortcuts(false);
+        } else if (activePopoverRef.current !== null) {
           setActivePopover(null);
         } else {
           void handleClose();
@@ -2410,6 +2510,14 @@ export function PlayerOverlay({
         return;
       }
       if (typing) return;
+      if (event.key === "?" || (event.shiftKey && event.code === "Slash")) {
+        event.preventDefault();
+        resetIdleTimer();
+        setActivePopover(null);
+        setShowShortcuts((prev) => !prev);
+        return;
+      }
+      if (showShortcutsRef.current) return;
       if (
         event.shiftKey &&
         (event.key === "n" || event.key === "N") &&
@@ -2532,7 +2640,7 @@ export function PlayerOverlay({
 
     const onKeyUp = (event: KeyboardEvent) => {
       const el = event.target as HTMLElement | null;
-      if (isTextEditable(el)) {
+      if (isTextEditable(el) || showShortcutsRef.current) {
         return;
       }
       if (event.code === "ArrowRight") {
@@ -2628,6 +2736,39 @@ export function PlayerOverlay({
   const maxDuration = snapshot.duration_sec > 0 ? snapshot.duration_sec : 1;
   const bufferedPct = Math.min(100, Math.max(0, (snapshot.buffered_sec / maxDuration) * 100));
   const playedPct = Math.min(100, Math.max(0, (effectivePosition / maxDuration) * 100));
+  const sortedChapters = [...(snapshot.chapters ?? [])]
+    .filter((ch) => Number.isFinite(ch.time_sec) && ch.time_sec >= 0 && ch.time_sec < maxDuration)
+    .sort((a, b) => a.time_sec - b.time_sec);
+  const visibleSkipMarkers = hasDuration
+    ? skipSegments
+        .map((seg) => {
+          const start = Math.max(0, Math.min(seg.start_sec, snapshot.duration_sec));
+          const end = Math.max(start, Math.min(seg.end_sec, snapshot.duration_sec));
+          return { seg, start, end };
+        })
+        .filter(({ start, end }) => Number.isFinite(start) && Number.isFinite(end) && end > start)
+    : [];
+  const hoveredSkipSegment =
+    hoverPreview && hasDuration
+      ? visibleSkipMarkers.find(
+          ({ start, end }) => hoverPreview.sec >= start && hoverPreview.sec < end
+        )?.seg ?? null
+      : null;
+  const hoveredChapter =
+    hoverPreview && hasDuration && sortedChapters.length > 0
+      ? (() => {
+          let active: (typeof sortedChapters)[number] | null = null;
+          for (const ch of sortedChapters) {
+            if (ch.time_sec <= hoverPreview.sec) {
+              active = ch;
+            } else {
+              break;
+            }
+          }
+          return active;
+        })()
+      : null;
+  const hoverTooltipLeftPct = hoverPreview ? Math.max(6, Math.min(94, hoverPreview.pct)) : 0;
 
   return (
     <div
@@ -4101,6 +4242,21 @@ export function PlayerOverlay({
                   </span>
                   <span className="font-mono text-[10px] text-white/50">F12</span>
                 </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActivePopover(null);
+                    setShowShortcuts(true);
+                  }}
+                  className="flex w-full items-center justify-between gap-3 rounded-xl px-2.5 py-2 text-left text-white/90 transition hover:bg-white/12"
+                >
+                  <span className="flex items-center gap-2.5 font-medium">
+                    <IconKeyboard size={14} className="text-white/75" />
+                    <span>Shortcuts</span>
+                  </span>
+                  <span className="font-mono text-[10px] text-white/50">?</span>
+                </button>
               </div>
             </div>
           )}
@@ -4298,7 +4454,49 @@ export function PlayerOverlay({
             <span className="w-12 text-right font-mono text-[11px] text-white/80">
               {formatTime(effectivePosition)}
             </span>
-            <div className="relative flex flex-1 items-center">
+            <div
+              className="relative flex flex-1 items-center"
+              onMouseMove={(e) => {
+                if (!hasDuration) return;
+                const rect = e.currentTarget.getBoundingClientRect();
+                if (rect.width <= 0) return;
+                const pct = Math.max(0, Math.min(100, ((e.clientX - rect.left) / rect.width) * 100));
+                const sec = (pct / 100) * snapshot.duration_sec;
+                setHoverPreview({ sec, pct });
+              }}
+              onMouseLeave={() => setHoverPreview(null)}
+            >
+              {hoverPreview && hasDuration && (
+                <div
+                  role="tooltip"
+                  className="pointer-events-none absolute bottom-full z-30 mb-3 -translate-x-1/2 rounded-xl border border-white/15 bg-[#0E1016]/90 px-2.5 py-1.5 text-center shadow-2xl backdrop-blur-xl"
+                  style={{ left: `${hoverTooltipLeftPct}%` }}
+                >
+                  <div className="font-mono text-[11px] font-semibold text-white tabular-nums">
+                    {formatTime(hoverPreview.sec)}
+                  </div>
+                  {hoveredSkipSegment && (
+                    <div
+                      className={`mt-0.5 flex items-center justify-center gap-1 whitespace-nowrap text-[10px] font-semibold ${skipSegmentTextClass(
+                        hoveredSkipSegment.kind
+                      )}`}
+                    >
+                      <span
+                        aria-hidden="true"
+                        className={`h-1.5 w-1.5 rounded-full ${skipSegmentDotClass(
+                          hoveredSkipSegment.kind
+                        )}`}
+                      />
+                      <span>{skipSegmentShortLabel(hoveredSkipSegment.kind)}</span>
+                    </div>
+                  )}
+                  {hoveredChapter?.title && (
+                    <div className="mt-0.5 max-w-[190px] truncate text-[10px] text-white/70">
+                      {hoveredChapter.title}
+                    </div>
+                  )}
+                </div>
+              )}
               <div className="pointer-events-none h-1 w-full overflow-hidden rounded-full bg-white/20">
                 <div
                   className="h-full bg-white/35 transition-all"
@@ -4310,16 +4508,37 @@ export function PlayerOverlay({
                 style={{ width: `${playedPct}%` }}
               />
               {hasDuration &&
-                (snapshot.chapters ?? [])
-                  .filter((ch) => ch.time_sec > 0 && ch.time_sec < maxDuration)
+                visibleSkipMarkers.map(({ seg, start, end }, idx) => (
+                  <span
+                    key={`${skipKey(seg)}-${idx}`}
+                    aria-hidden="true"
+                    className={`pointer-events-none absolute top-1/2 z-[8] h-1.5 -translate-y-1/2 rounded-[2px] ${skipSegmentBarClass(
+                      seg.kind
+                    )}`}
+                    style={{
+                      left: `${(start / snapshot.duration_sec) * 100}%`,
+                      width: `${((end - start) / snapshot.duration_sec) * 100}%`,
+                    }}
+                  />
+                ))}
+              {hasDuration &&
+                sortedChapters
+                  .filter((ch) => ch.time_sec > 0)
                   .map((ch, idx) => (
                     <span
                       key={`${ch.time_sec}-${idx}`}
                       aria-hidden="true"
-                      className="pointer-events-none absolute top-1/2 z-10 h-2.5 w-0.5 -translate-x-1/2 -translate-y-1/2 rounded-full bg-white/80"
-                      style={{ left: `${(ch.time_sec / maxDuration) * 100}%` }}
+                      className="pointer-events-none absolute top-1/2 z-10 h-2.5 w-0.5 -translate-x-1/2 -translate-y-1/2 rounded-full bg-white/85"
+                      style={{ left: `${(ch.time_sec / snapshot.duration_sec) * 100}%` }}
                     />
                   ))}
+              {hoverPreview && hasDuration && (
+                <span
+                  aria-hidden="true"
+                  className="pointer-events-none absolute top-1/2 z-10 h-3 w-px -translate-x-1/2 -translate-y-1/2 bg-white/65"
+                  style={{ left: `${hoverPreview.pct}%` }}
+                />
+              )}
               <input
                 type="range"
                 min={0}
@@ -4360,7 +4579,7 @@ export function PlayerOverlay({
                   broadcastWatchPartySync(snapshotRef.current, snapshotRef.current.paused, pos);
                 }}
                 aria-label="Seek position"
-                className="absolute inset-0 h-4 w-full cursor-pointer opacity-0"
+                className="absolute inset-0 z-20 h-4 w-full cursor-pointer opacity-0"
               />
             </div>
             <span className="w-12 font-mono text-[11px] text-white/55">
@@ -4521,7 +4740,7 @@ export function PlayerOverlay({
                       ? "bg-white text-[#08090C]"
                       : "bg-white/[0.08] text-white/85 hover:bg-white/[0.16]"
                   }`}
-                  title="More controls (Picture, Speed, Aspect, Sleep, Watch Party, Chapters, InSight, Stats, PiP, Screenshot)"
+                  title="More controls (Picture, Speed, Aspect, Sleep, Watch Party, Chapters, InSight, Stats, PiP, Screenshot, Shortcuts)"
                   aria-label="More controls"
                 >
                   <IconMore size={15} />
@@ -4612,6 +4831,53 @@ export function PlayerOverlay({
           ) : (
             <p className="text-xs text-white/55">No cast credits provided by metadata addon.</p>
           )}
+        </div>
+      )}
+      {/* Keyboard Shortcuts Cheat-Sheet Modal */}
+      {showShortcuts && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Keyboard Shortcuts"
+          onClick={() => setShowShortcuts(false)}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-6 backdrop-blur-sm"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="apple-glass w-full max-w-2xl rounded-2xl p-6 shadow-2xl"
+          >
+            <div className="mb-4 flex items-center justify-between border-b border-white/10 pb-3">
+              <div>
+                <h2 className="text-sm font-semibold text-white">Keyboard Shortcuts</h2>
+                <p className="mt-0.5 text-[11px] text-white/50">
+                  Press <kbd className="rounded bg-white/10 px-1 py-0.5 font-mono text-[10px] text-white/80">?</kbd> or{" "}
+                  <kbd className="rounded bg-white/10 px-1 py-0.5 font-mono text-[10px] text-white/80">Esc</kbd> to dismiss
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowShortcuts(false)}
+                className="rounded-full p-1.5 text-white/60 transition hover:bg-white/10 hover:text-white"
+                aria-label="Close shortcuts"
+              >
+                <IconClose size={15} />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 gap-x-8 gap-y-2 sm:grid-cols-2">
+              {PLAYER_SHORTCUTS.map((item) => (
+                <div
+                  key={item.keys}
+                  className="flex items-center justify-between gap-3 rounded-lg px-2 py-1.5 text-xs transition hover:bg-white/[0.05]"
+                >
+                  <span className="truncate text-white/75">{item.label}</span>
+                  <kbd className="shrink-0 rounded-md border border-white/15 bg-white/[0.08] px-2 py-0.5 font-mono text-[10px] font-medium text-white/90">
+                    {item.keys}
+                  </kbd>
+                </div>
+              ))}
+            </div>
+          </div>
         </div>
       )}
     </div>

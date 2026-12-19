@@ -19,11 +19,11 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.*
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.runtime.*
@@ -55,6 +55,7 @@ import androidx.tv.material3.Text
 import com.nuvio.tv.model.PlayerLaunchTarget
 import com.nuvio.tv.player.NuvioExoPlayerEngine
 import com.nuvio.tv.player.PlayerUiSnapshot
+import com.nuvio.tv.player.TimelineSegmentHelper
 import com.nuvio.tv.state.NuvioAppState
 import com.nuvio.tv.ui.components.TvActionButton
 import com.nuvio.tv.ui.components.TvChip
@@ -155,6 +156,12 @@ fun PlayerScreen(
     val bufferedFrac = if (snap.durationMs > 0L) {
         (snap.bufferedMs.toFloat() / snap.durationMs.toFloat()).coerceIn(0f, 1f)
     } else 0f
+    val normalizedSegments = remember(snap.skipSegments, snap.durationMs) {
+        TimelineSegmentHelper.normalizeSegments(snap.skipSegments, snap.durationMs)
+    }
+    val activeTimelineSegment = remember(snap.skipSegments, displayedPosMs) {
+        TimelineSegmentHelper.findSegmentAt(snap.skipSegments, displayedPosMs)
+    }
 
     val showNextEpisodePrompt = remember(snap.positionMs, snap.durationMs, engine.currentTarget.episodesQueue.size) {
         engine.currentTarget.episodesQueue.isNotEmpty() &&
@@ -180,6 +187,7 @@ fun PlayerScreen(
                     if (trickPlayRate != null) {
                         trickPlayRate = null
                         engine.setSpeed(preTrickPlaySpeed)
+                        engine.setMuted(false)
                         return@onPreviewKeyEvent true
                     }
                     return@onPreviewKeyEvent false
@@ -208,12 +216,14 @@ fun PlayerScreen(
                     }
                     KeyEvent.KEYCODE_DPAD_RIGHT,
                     KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> {
-                        if (!hudVisible && activeDrawer == PlayerDrawer.NONE) {
+                        val continuingTrickPlay = trickPlayRate != null && activeDrawer == PlayerDrawer.NONE
+                        if (continuingTrickPlay || (!hudVisible && activeDrawer == PlayerDrawer.NONE)) {
                             hudVisible = true
-                            if (native.repeatCount >= 2) {
+                            if (native.repeatCount >= 2 || continuingTrickPlay) {
                                 scrubPreviewMs = null
                                 if (trickPlayRate == null) {
                                     preTrickPlaySpeed = snap.speed
+                                    engine.setMuted(true)
                                 }
                                 val nextRate = when (trickPlayRate) {
                                     null -> 2.0f
@@ -233,7 +243,15 @@ fun PlayerScreen(
                             true
                         } else if (native.keyCode == KeyEvent.KEYCODE_MEDIA_FAST_FORWARD && activeDrawer == PlayerDrawer.NONE) {
                             hudVisible = true
-                            engine.seekRelative(10_000L)
+                            if (native.repeatCount >= 2) {
+                                scrubPreviewMs = null
+                                preTrickPlaySpeed = snap.speed
+                                engine.setMuted(true)
+                                trickPlayRate = 2.0f
+                                engine.setSpeed(2.0f)
+                            } else {
+                                engine.seekRelative(10_000L)
+                            }
                             true
                         } else false
                     }
@@ -505,7 +523,7 @@ fun PlayerScreen(
                                 .background(Color.White)
                                 .padding(horizontal = 14.dp, vertical = 4.dp),
                         ) {
-                            Text("⏩ ${rate.toInt()}x", fontSize = 13.sp, fontWeight = FontWeight.Black, color = NuvioColors.OnWhite)
+                            Text("⏩ ${rate.toInt()}x (Muted)", fontSize = 13.sp, fontWeight = FontWeight.Black, color = NuvioColors.OnWhite)
                         }
                     }
                     Text(
@@ -528,13 +546,27 @@ fun PlayerScreen(
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(
-                        text = formatDurationMs(displayedPosMs) + if (scrubPreviewMs != null) " (Seeking)" else "",
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = if (scrubPreviewMs != null) NuvioColors.Accent else NuvioColors.TextPrimary,
-                    )
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = formatDurationMs(displayedPosMs) + if (scrubPreviewMs != null) " (Seeking)" else "",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (scrubPreviewMs != null) NuvioColors.Accent else NuvioColors.TextPrimary,
+                        )
+                        activeTimelineSegment?.let { seg ->
+                            Text(
+                                text = "· ${TimelineSegmentHelper.formatLabel(seg.kind)}",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = segmentMarkerColor(seg.kind),
+                            )
+                        }
+                    }
                     Text(
                         text = formatDurationMs(snap.durationMs),
                         fontSize = 14.sp,
@@ -542,18 +574,70 @@ fun PlayerScreen(
                     )
                 }
 
-                Box(modifier = Modifier.fillMaxWidth().height(8.dp)) {
-                    LinearProgressIndicator(
-                        progress = { bufferedFrac },
-                        modifier = Modifier.fillMaxSize().clip(RoundedCornerShape(4.dp)),
-                        color = Color.White.copy(alpha = 0.25f),
-                        trackColor = Color.White.copy(alpha = 0.12f),
+                BoxWithConstraints(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(12.dp),
+                    contentAlignment = Alignment.CenterStart,
+                ) {
+                    val trackHeight = 8.dp
+                    val totalWidth = maxWidth
+                    // Base track
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(trackHeight)
+                            .clip(RoundedCornerShape(4.dp))
+                            .background(Color.White.copy(alpha = 0.14f)),
                     )
-                    LinearProgressIndicator(
-                        progress = { progressFrac },
-                        modifier = Modifier.fillMaxSize().clip(RoundedCornerShape(4.dp)),
-                        color = NuvioColors.Accent,
-                        trackColor = Color.Transparent,
+                    // Buffered region
+                    if (bufferedFrac > 0f) {
+                        Box(
+                            modifier = Modifier
+                                .width((totalWidth * bufferedFrac).coerceIn(0.dp, totalWidth))
+                                .height(trackHeight)
+                                .clip(RoundedCornerShape(4.dp))
+                                .background(Color.White.copy(alpha = 0.28f)),
+                        )
+                    }
+                    // Playback progress
+                    if (progressFrac > 0f) {
+                        Box(
+                            modifier = Modifier
+                                .width((totalWidth * progressFrac).coerceIn(0.dp, totalWidth))
+                                .height(trackHeight)
+                                .clip(RoundedCornerShape(4.dp))
+                                .background(NuvioColors.Accent),
+                        )
+                    }
+                    // Colored skip segment marker bands (intro / recap / outro / credits / post_credits)
+                    if (snap.durationMs > 0L && normalizedSegments.isNotEmpty()) {
+                        normalizedSegments.forEach { seg ->
+                            val startOffset = totalWidth * seg.startFrac
+                            val rawWidth = totalWidth * (seg.endFrac - seg.startFrac)
+                            val maxAvailable = (totalWidth - startOffset).coerceAtLeast(0.dp)
+                            val bandWidth = rawWidth.coerceAtLeast(3.dp).coerceAtMost(maxAvailable)
+                            if (bandWidth > 0.dp) {
+                                Box(
+                                    modifier = Modifier
+                                        .offset(x = startOffset)
+                                        .width(bandWidth)
+                                        .height(trackHeight)
+                                        .clip(RoundedCornerShape(3.dp))
+                                        .background(segmentMarkerColor(seg.kind).copy(alpha = 0.82f)),
+                                )
+                            }
+                        }
+                    }
+                    // Playhead dot so current position stays legible over segment bands
+                    val thumbSize = 12.dp
+                    val maxThumbOffset = (totalWidth - thumbSize).coerceAtLeast(0.dp)
+                    Box(
+                        modifier = Modifier
+                            .offset(x = (totalWidth * progressFrac - thumbSize / 2).coerceIn(0.dp, maxThumbOffset))
+                            .size(thumbSize)
+                            .clip(CircleShape)
+                            .background(Color.White),
                     )
                 }
 
@@ -609,6 +693,14 @@ fun PlayerScreen(
             )
         }
     }
+}
+
+private fun segmentMarkerColor(kind: String): Color = when (kind.lowercase(Locale.US)) {
+    "intro" -> Color(0xFFF59E0B)
+    "recap" -> Color(0xFF38BDF8)
+    "outro", "credits" -> Color(0xFF10B981)
+    "post_credits" -> Color(0xFFA855F7)
+    else -> Color(0xFFF59E0B)
 }
 
 @Composable

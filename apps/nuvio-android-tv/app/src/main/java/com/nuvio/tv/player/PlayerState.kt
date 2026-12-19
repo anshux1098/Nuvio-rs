@@ -3,6 +3,56 @@ package com.nuvio.tv.player
 import com.nuvio.tv.model.AddonSubtitleGroup
 import com.nuvio.tv.model.SkipSegment
 import com.nuvio.tv.model.TorrentStats
+import java.util.Locale
+
+data class NormalizedTimelineSegment(
+    val kind: String,
+    val label: String,
+    val startFrac: Float,
+    val endFrac: Float,
+)
+
+object TimelineSegmentHelper {
+    fun normalizeSegments(
+        segments: List<SkipSegment>,
+        durationMs: Long,
+    ): List<NormalizedTimelineSegment> {
+        if (durationMs <= 0L || segments.isEmpty()) return emptyList()
+        val durationSec = durationMs / 1000.0
+        if (durationSec <= 0.0 || !durationSec.isFinite()) return emptyList()
+        return segments.mapNotNull { seg ->
+            if (!seg.startSec.isFinite() || !seg.endSec.isFinite()) return@mapNotNull null
+            val startFrac = (seg.startSec / durationSec).toFloat().coerceIn(0f, 1f)
+            val endFrac = (seg.endSec / durationSec).toFloat().coerceIn(0f, 1f)
+            if (endFrac <= startFrac) return@mapNotNull null
+            NormalizedTimelineSegment(
+                kind = seg.kind,
+                label = formatLabel(seg.kind),
+                startFrac = startFrac,
+                endFrac = endFrac,
+            )
+        }
+    }
+
+    fun findSegmentAt(segments: List<SkipSegment>, positionMs: Long): SkipSegment? {
+        if (segments.isEmpty() || positionMs < 0L) return null
+        val posSec = positionMs / 1000.0
+        return segments.firstOrNull { posSec >= it.startSec && posSec < it.endSec }
+    }
+
+    fun formatLabel(kind: String): String = when (kind.lowercase(Locale.US)) {
+        "intro" -> "Intro"
+        "recap" -> "Recap"
+        "outro" -> "Outro"
+        "credits" -> "Credits"
+        "post_credits" -> "Post-Credits"
+        else -> kind.replace('_', ' ')
+            .split(' ')
+            .filter { it.isNotBlank() }
+            .joinToString(" ") { w -> w.replaceFirstChar { it.uppercase(Locale.US) } }
+            .ifBlank { "Segment" }
+    }
+}
 
 data class TvTrackInfo(
     val groupIndex: Int,
