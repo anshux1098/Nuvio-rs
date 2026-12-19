@@ -1,7 +1,8 @@
 //! Platform-agnostic async JSON-RPC service core backing Nuvio Android TV (and testable on Windows).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::net::IpAddr;
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -45,8 +46,127 @@ use crate::pair_server::{PairInputPayload, PairServerController};
 
 const DEFAULT_CINEMETA_URL: &str = "https://v3-cinemeta.strem.io/manifest.json";
 const META_CATALOG_CACHE_TTL: Duration = Duration::from_secs(600);
+const MAX_CACHE_ENTRIES: usize = 200;
 const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
 const DEFAULT_IMAGE_CACHE_MAX_BYTES: i64 = 200 * 1024 * 1024;
+const LOCAL_MEDIA_VIDEO_EXTENSIONS: &[&str] =
+    &[".mkv", ".mp4", ".webm", ".avi", ".mov", ".m4v", ".ts", ".m2ts"];
+
+fn is_disallowed_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                // CGNAT 100.64.0.0/10
+                || (v4.octets()[0] == 100 && (v4.octets()[1] & 0xC0) == 64)
+        }
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || v6.is_unique_local()
+                || v6.is_unicast_link_local()
+                || v6.to_ipv4_mapped().is_some_and(|v4| is_disallowed_ip(IpAddr::V4(v4)))
+        }
+    }
+}
+
+fn is_disallowed_host_literal(url: &Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return true;
+    };
+    let lower = host.trim().to_ascii_lowercase();
+    if lower == "localhost"
+        || lower.ends_with(".localhost")
+        || lower == "metadata.google.internal"
+        || lower.ends_with(".local")
+    {
+        return true;
+    }
+    let bare = lower
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(&lower);
+    if let Ok(ip) = bare.parse::<IpAddr>() {
+        return is_disallowed_ip(ip);
+    }
+    false
+}
+
+async fn validate_public_image_url(parsed: &Url) -> EngineResult<()> {
+    if (parsed.scheme() != "https" && parsed.scheme() != "http") || !parsed.has_host() {
+        return Err(EngineError::Resolution(
+            "image proxy only permits http(s) URLs".to_string(),
+        ));
+    }
+    if is_disallowed_host_literal(parsed) {
+        return Err(EngineError::Resolution(
+            "image proxy rejected private or local host".to_string(),
+        ));
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| EngineError::Resolution("image URL missing host".to_string()))?;
+    let port = parsed.port_or_known_default().unwrap_or(80);
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    if bare.parse::<IpAddr>().is_err() {
+        let addrs = tokio::net::lookup_host((bare, port))
+            .await
+            .map_err(|e| EngineError::Resolution(format!("image host DNS lookup failed: {e}")))?;
+        for addr in addrs {
+            if is_disallowed_ip(addr.ip()) {
+                return Err(EngineError::Resolution(
+                    "image proxy rejected host resolving to private or local IP".to_string(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn insert_bounded_ttl_cache<V>(
+    map: &mut HashMap<String, (Instant, V)>,
+    key: String,
+    value: V,
+    ttl: Duration,
+    max_entries: usize,
+) {
+    let now = Instant::now();
+    if map.len() >= max_entries {
+        map.retain(|_, (inserted_at, _)| inserted_at.elapsed() < ttl);
+    }
+    while map.len() >= max_entries {
+        let oldest_key = map
+            .iter()
+            .min_by_key(|(_, (inserted_at, _))| *inserted_at)
+            .map(|(k, _)| k.clone());
+        let Some(k) = oldest_key else {
+            break;
+        };
+        map.remove(&k);
+    }
+    map.insert(key, (now, value));
+}
+
+fn is_path_within_dir(path: &Path, base_dir: &Path) -> bool {
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return false;
+    }
+    if let (Ok(canon_base), Ok(canon_path)) =
+        (std::fs::canonicalize(base_dir), std::fs::canonicalize(path))
+    {
+        return canon_path.starts_with(&canon_base);
+    }
+    path.starts_with(base_dir)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -114,9 +234,22 @@ struct DiskImageCacheResolver {
 
 impl DiskImageCacheResolver {
     fn new(db: StorageDatabase, cache_dir: PathBuf, max_bytes: i64) -> Self {
+        let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 5 {
+                return attempt.error("too many image redirects");
+            }
+            let next_url = attempt.url();
+            if (next_url.scheme() != "http" && next_url.scheme() != "https")
+                || is_disallowed_host_literal(next_url)
+            {
+                return attempt.error("image redirect blocked");
+            }
+            attempt.follow()
+        });
         let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(15))
-            .redirect(reqwest::redirect::Policy::limited(5))
+            .redirect(redirect_policy)
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         Self {
@@ -135,14 +268,13 @@ impl ImageCacheResolver for DiskImageCacheResolver {
         let trimmed = url.trim();
         let parsed = Url::parse(trimmed)
             .map_err(|e| EngineError::Resolution(format!("invalid image URL: {e}")))?;
-        if parsed.scheme() != "https" && parsed.scheme() != "http" {
-            return Err(EngineError::Resolution(
-                "image proxy only permits http(s) URLs".to_string(),
-            ));
-        }
+        validate_public_image_url(&parsed).await?;
 
         let key_lock = {
             let mut map = self.in_flight.lock().await;
+            if map.len() > 256 {
+                map.retain(|_, v| v.strong_count() > 0);
+            }
             if let Some(existing) = map.get(trimmed).and_then(|w| w.upgrade()) {
                 existing
             } else {
@@ -163,7 +295,7 @@ impl ImageCacheResolver for DiskImageCacheResolver {
             }
         }
 
-        let resp = self
+        let mut resp = self
             .http
             .get(parsed)
             .send()
@@ -175,19 +307,56 @@ impl ImageCacheResolver for DiskImageCacheResolver {
                 resp.status().as_u16()
             )));
         }
+        // Re-check final URL after any redirects.
+        if is_disallowed_host_literal(resp.url()) {
+            return Err(EngineError::Resolution(
+                "image redirect target rejected".to_string(),
+            ));
+        }
+        if let Some(len) = resp.content_length() {
+            if len > MAX_IMAGE_BYTES as u64 {
+                return Err(EngineError::Resolution(
+                    "image exceeds 10 MiB cap".to_string(),
+                ));
+            }
+        }
         let mime_hint = resp
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .map(|s| s.split(';').next().unwrap_or("").trim().to_string());
-        let bytes = resp
-            .bytes()
+        if let Some(ref ct) = mime_hint {
+            let lower = ct.to_ascii_lowercase();
+            let is_image_ct = lower.starts_with("image/");
+            let is_octet =
+                lower == "application/octet-stream" || lower == "binary/octet-stream";
+            if !is_image_ct && !is_octet {
+                return Err(EngineError::Resolution(format!(
+                    "unexpected non-image content-type: {ct}"
+                )));
+            }
+        }
+        let initial_cap = resp
+            .content_length()
+            .and_then(|n| usize::try_from(n).ok())
+            .map(|n| n.min(MAX_IMAGE_BYTES))
+            .unwrap_or(0);
+        let mut vec_bytes = Vec::with_capacity(initial_cap);
+        while let Some(chunk) = resp
+            .chunk()
             .await
-            .map_err(|e| EngineError::Resolution(format!("image body read failed: {e}")))?;
-        if bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES {
+            .map_err(|e| EngineError::Resolution(format!("image body read failed: {e}")))?
+        {
+            if vec_bytes.len().saturating_add(chunk.len()) > MAX_IMAGE_BYTES {
+                return Err(EngineError::Resolution(
+                    "image payload exceeds 10 MiB cap".to_string(),
+                ));
+            }
+            vec_bytes.extend_from_slice(&chunk);
+        }
+        if vec_bytes.is_empty() {
             return Err(EngineError::Resolution("invalid image payload size".to_string()));
         }
-        let vec_bytes = bytes.to_vec();
         let lower_hint = mime_hint.as_deref().map(str::to_ascii_lowercase);
         if !matches!(lower_hint.as_deref(), Some(s) if s.starts_with("image/"))
             && !has_known_image_magic(&vec_bytes)
@@ -640,10 +809,12 @@ impl MobileCoreState {
             .await
             .map_err(|e| e.to_string())?;
         let enabled: Vec<_> = installed.into_iter().filter(|a| a.enabled).collect();
+        let cached_snapshot: HashMap<String, Manifest> = self.manifest_cache.read().await.clone();
         let mut join_set = JoinSet::new();
-        for (idx, addon) in enabled.into_iter().enumerate() {
+        for addon in enabled {
             let url = addon.manifest_url;
-            let cached = self.manifest_cache.read().await.get(&url).cloned();
+            let sort_order = addon.sort_order;
+            let cached = cached_snapshot.get(&url).cloned();
             let client = self.addon_client.clone();
             join_set.spawn(async move {
                 let manifest = if let Some(m) = cached {
@@ -651,26 +822,24 @@ impl MobileCoreState {
                 } else {
                     client.fetch_manifest(&url, false).await.ok()
                 };
-                (idx, url, manifest)
+                (sort_order, url, manifest)
             });
         }
-        let mut ordered: Vec<Option<(usize, String, Manifest)>> = Vec::new();
+        let mut resolved: Vec<(i32, String, Manifest)> = Vec::new();
         while let Some(res) = join_set.join_next().await {
-            if let Ok((idx, url, Some(manifest))) = res {
-                if ordered.len() <= idx {
-                    ordered.resize(idx + 1, None);
-                }
-                ordered[idx] = Some((idx, url, manifest));
+            if let Ok((sort_order, url, Some(manifest))) = res {
+                resolved.push((sort_order, url, manifest));
             }
         }
-        let mut out = Vec::new();
+        resolved.sort_by_key(|(sort_order, _, _)| *sort_order);
+        let mut out = Vec::with_capacity(resolved.len());
         let mut write_cache = self.manifest_cache.write().await;
-        for entry in ordered.into_iter().flatten() {
-            write_cache.insert(entry.1.clone(), entry.2.clone());
+        for (sort_order, url, manifest) in resolved {
+            write_cache.insert(url.clone(), manifest.clone());
             out.push(AddonTarget {
-                manifest_url: entry.1,
-                manifest: entry.2,
-                sort_order: entry.0 as i32,
+                manifest_url: url,
+                manifest,
+                sort_order,
             });
         }
         Ok(out)
@@ -729,14 +898,24 @@ impl MobileCoreState {
             installed.push(seeded);
         }
 
+        let cached_manifests = if force_refresh {
+            HashMap::new()
+        } else {
+            self.manifest_cache.read().await.clone()
+        };
         let mut manifest_tasks = JoinSet::new();
         for (idx, entry) in installed.iter().cloned().enumerate() {
+            let cached = cached_manifests.get(&entry.manifest_url).cloned();
             let client = self.addon_client.clone();
             manifest_tasks.spawn(async move {
-                let res = client
-                    .fetch_manifest(&entry.manifest_url, force_refresh)
-                    .await
-                    .map_err(|e| e.to_string());
+                let res = if let Some(manifest) = cached {
+                    Ok(manifest)
+                } else {
+                    client
+                        .fetch_manifest(&entry.manifest_url, force_refresh)
+                        .await
+                        .map_err(|e| e.to_string())
+                };
                 (idx, entry, res)
             });
         }
@@ -956,7 +1135,7 @@ impl MobileCoreState {
                 let supports_skip = cat
                     .map(|c| c.extra.iter().any(|e| e.name.eq_ignore_ascii_case("skip")))
                     .unwrap_or(false);
-                let supports_genre = cat
+                let _supports_genre = cat
                     .map(|c| c.extra.iter().any(|e| e.name.eq_ignore_ascii_case("genre")))
                     .unwrap_or(false);
                 let resp = self
@@ -969,14 +1148,20 @@ impl MobileCoreState {
                         genre.as_deref(),
                         skip,
                         supports_skip,
-                        supports_genre,
+                        false,
                     )
                     .await
                     .map_err(|e| e.to_string())?;
-                self.catalog_cache
-                    .write()
-                    .await
-                    .insert(cache_key, (Instant::now(), resp.clone()));
+                {
+                    let mut cache = self.catalog_cache.write().await;
+                    insert_bounded_ttl_cache(
+                        &mut cache,
+                        cache_key,
+                        resp.clone(),
+                        META_CATALOG_CACHE_TTL,
+                        MAX_CACHE_ENTRIES,
+                    );
+                }
                 to_json(resp)
             }
             "calendar_upcoming" => to_json(self.handle_calendar_upcoming().await?),
@@ -1015,10 +1200,16 @@ impl MobileCoreState {
                     .fetch_meta(&targets, &media_type, &id)
                     .await
                     .map_err(|e| e.to_string())?;
-                self.meta_cache
-                    .write()
-                    .await
-                    .insert(key, (Instant::now(), meta.clone()));
+                {
+                    let mut cache = self.meta_cache.write().await;
+                    insert_bounded_ttl_cache(
+                        &mut cache,
+                        key,
+                        meta.clone(),
+                        META_CATALOG_CACHE_TTL,
+                        MAX_CACHE_ENTRIES,
+                    );
+                }
                 to_json(meta)
             }
             "meta_related" => {
@@ -1271,12 +1462,25 @@ impl MobileCoreState {
             }
             "local_media_register_file" => {
                 let path_str = arg_str(&args, "path")?;
-                let path_buf = PathBuf::from(path_str.trim());
+                let trimmed = path_str.trim();
+                if trimmed.is_empty() {
+                    return Err("Empty local file path".to_string());
+                }
+                let path_buf = PathBuf::from(trimmed);
                 let file_name = path_buf
                     .file_name()
                     .and_then(|n| n.to_str())
                     .map(str::to_string)
                     .ok_or_else(|| "Invalid local file path".to_string())?;
+                let lower_name = file_name.to_ascii_lowercase();
+                if !LOCAL_MEDIA_VIDEO_EXTENSIONS
+                    .iter()
+                    .any(|ext| lower_name.ends_with(ext))
+                {
+                    return Err(format!(
+                        "Unsupported media extension for '{file_name}'. Drop a .mkv, .mp4, .webm, .mov, .m4v, .ts, or .avi file."
+                    ));
+                }
                 let source = LocalFileRangeSource::from_path(&path_buf)
                     .await
                     .map_err(|e| e.to_string())?;
@@ -1408,8 +1612,15 @@ impl MobileCoreState {
             }
             "downloads_pause" => {
                 let id = arg_str(&args, "id")?;
-                let was_active = self.download_engine.pause(&id).await;
+                let profile_index = self.active_profile_index().await?;
                 let repo = DownloadsRepository::new(self.db.clone());
+                let Some(existing) = repo.get(&id).await.map_err(|e| e.to_string())? else {
+                    return to_json(Option::<OfflineDownloadRecord>::None);
+                };
+                if existing.profile_id != profile_index {
+                    return Err(format!("Download '{id}' does not belong to active profile"));
+                }
+                let was_active = self.download_engine.pause(&id).await;
                 if !was_active {
                     let updated = repo
                         .update_state(id, DOWNLOAD_STATUS_PAUSED, None, None, None, None, None)
@@ -1431,34 +1642,56 @@ impl MobileCoreState {
             }
             "downloads_remove" => {
                 let id = arg_str(&args, "id")?;
+                let profile_index = self.active_profile_index().await?;
+                let repo = DownloadsRepository::new(self.db.clone());
+                let Some(existing) = repo.get(&id).await.map_err(|e| e.to_string())? else {
+                    return to_json(false);
+                };
+                if existing.profile_id != profile_index {
+                    return Err(format!("Download '{id}' does not belong to active profile"));
+                }
                 let _ = self
                     .download_engine
                     .pause_and_wait(&id, Duration::from_secs(2))
                     .await;
-                let removed = DownloadsRepository::new(self.db.clone())
+                let removed = repo
                     .delete(&id)
                     .await
                     .map_err(|e| e.to_string())?;
                 let Some(rec) = removed else {
                     return to_json(false);
                 };
+                let dl_dir = self.downloads_dir.read().await.clone();
                 let path = PathBuf::from(rec.file_path);
-                for _ in 0..8 {
-                    match tokio::fs::remove_file(&path).await {
-                        Ok(()) => break,
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
-                        Err(_) => tokio::time::sleep(Duration::from_millis(120)).await,
+                if is_path_within_dir(&path, &dl_dir) {
+                    for _ in 0..8 {
+                        match tokio::fs::remove_file(&path).await {
+                            Ok(()) => break,
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                            Err(_) => tokio::time::sleep(Duration::from_millis(120)).await,
+                        }
                     }
+                } else {
+                    tracing::warn!(
+                        id = %id,
+                        path = %path.display(),
+                        downloads_dir = %dl_dir.display(),
+                        "Skipped deleting download file outside downloads directory"
+                    );
                 }
                 to_json(true)
             }
             "downloads_play" => {
                 let id = arg_str(&args, "id")?;
+                let profile_index = self.active_profile_index().await?;
                 let rec = DownloadsRepository::new(self.db.clone())
                     .get(&id)
                     .await
                     .map_err(|e| e.to_string())?
                     .ok_or_else(|| format!("Download '{id}' not found"))?;
+                if rec.profile_id != profile_index {
+                    return Err(format!("Download '{id}' does not belong to active profile"));
+                }
                 if rec.status != DOWNLOAD_STATUS_COMPLETED {
                     return Err("Download is not finished yet".to_string());
                 }
@@ -1682,12 +1915,16 @@ impl MobileCoreState {
     }
 
     async fn handle_downloads_resume(&self, id: &str) -> Result<OfflineDownloadRecord, String> {
+        let profile_index = self.active_profile_index().await?;
         let repo = DownloadsRepository::new(self.db.clone());
         let rec = repo
             .get(id)
             .await
             .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("Download '{id}' not found"))?;
+        if rec.profile_id != profile_index {
+            return Err(format!("Download '{id}' does not belong to active profile"));
+        }
         if rec.status == DOWNLOAD_STATUS_COMPLETED {
             return Ok(rec);
         }
@@ -2119,23 +2356,11 @@ impl MobileCoreState {
         else {
             return Ok(false);
         };
-        let mut tokens = TraktSessionTokens {
+        let tokens = TraktSessionTokens {
             access_token: account.access_token.clone(),
             refresh_token: account.refresh_token.clone(),
             expires_at_epoch_sec: account.expires_at_epoch_sec,
         };
-        let (_, pre_refreshed) = self
-            .trakt_service
-            .ensure_valid_access_token(&client_id, &client_secret, &tokens, now_epoch_secs())
-            .await
-            .map_err(|e| e.to_string())?;
-        if let Some(refreshed) = pre_refreshed {
-            tokens = refreshed.clone();
-            account.access_token = refreshed.access_token;
-            account.refresh_token = refreshed.refresh_token;
-            account.expires_at_epoch_sec = refreshed.expires_at_epoch_sec;
-            let _ = repo.save_trakt_account(profile_index, &account).await;
-        }
         let outcome = self
             .trakt_service
             .scrobble_with_refresh(
@@ -2153,7 +2378,14 @@ impl MobileCoreState {
             account.access_token = refreshed.access_token;
             account.refresh_token = refreshed.refresh_token;
             account.expires_at_epoch_sec = refreshed.expires_at_epoch_sec;
-            let _ = repo.save_trakt_account(profile_index, &account).await;
+            if let Err(err) = repo.save_trakt_account(profile_index, &account).await {
+                tracing::error!(
+                    profile_index,
+                    error = %err,
+                    "Failed to persist refreshed Trakt OAuth tokens after scrobble"
+                );
+                return Err(format!("Failed to persist refreshed Trakt tokens: {err}"));
+            }
         }
         Ok(outcome.sent)
     }

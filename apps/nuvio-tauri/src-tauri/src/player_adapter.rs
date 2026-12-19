@@ -20,6 +20,9 @@ use tauri_plugin_libmpv::{MpvConfig, MpvExt};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
+use nuvio_storage::SettingsRepository;
+
+use crate::app_state::AppState;
 use crate::discord_rpc::DiscordRpcController;
 use crate::smtc::SmtcController;
 
@@ -67,6 +70,7 @@ struct PlayerSessionInner {
     initialized: bool,
     aspect_mode: AspectMode,
     custom_headers_active: bool,
+    active_custom_headers: Vec<String>,
     night_mode: bool,
     dialogue_boost: bool,
     video_adjustments: VideoAdjustments,
@@ -256,6 +260,7 @@ impl PlayerSessionState {
             if !initialized {
                 guard.last_emitted_snapshot = None;
                 guard.custom_headers_active = false;
+                guard.active_custom_headers.clear();
                 guard.night_mode = false;
                 guard.dialogue_boost = false;
                 guard.video_adjustments = VideoAdjustments::default();
@@ -314,7 +319,24 @@ impl PlayerSessionState {
     fn set_custom_headers_active(&self, active: bool) {
         if let Ok(mut guard) = self.inner.lock() {
             guard.custom_headers_active = active;
+            if !active {
+                guard.active_custom_headers.clear();
+            }
         }
+    }
+
+    fn set_active_custom_headers(&self, headers: Vec<String>) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.custom_headers_active = !headers.is_empty();
+            guard.active_custom_headers = headers;
+        }
+    }
+
+    fn active_custom_headers(&self) -> Vec<String> {
+        self.inner
+            .lock()
+            .map(|guard| guard.active_custom_headers.clone())
+            .unwrap_or_default()
     }
 
     fn emit_snapshot_if_changed<R: Runtime>(
@@ -459,6 +481,37 @@ async fn ensure_initialized<R: Runtime>(
     ensure_initialized_locked(app, state, config).await
 }
 
+async fn resolve_saved_launch_config<R: Runtime>(app: &AppHandle<R>) -> MpvLaunchConfig {
+    let Some(app_state) = app.try_state::<AppState>() else {
+        return MpvLaunchConfig::default();
+    };
+    let Ok(profile_index) = app_state.active_profile_index().await else {
+        return MpvLaunchConfig::default();
+    };
+    let settings_repo = SettingsRepository::new(app_state.db.clone());
+    match settings_repo.get_typed_player_settings(profile_index).await {
+        Ok(settings) => {
+            let mut cfg =
+                MpvLaunchConfig::from_profile(settings.graphics_profile, settings.hwdec_mode);
+            cfg.map_dv7_to_hevc = settings.map_dv7_to_hevc;
+            cfg.nvidia_rtx_super_resolution_enabled = settings.nvidia_rtx_super_resolution_enabled;
+            cfg.nvidia_rtx_hdr_enabled = settings.nvidia_rtx_hdr_enabled;
+            cfg
+        }
+        Err(_) => MpvLaunchConfig::default(),
+    }
+}
+
+fn normalize_launch_config(partial: MpvLaunchConfig) -> MpvLaunchConfig {
+    let mut base = MpvLaunchConfig::from_profile(partial.graphics_profile, partial.hwdec_mode);
+    base.low_memory_mode = partial.low_memory_mode;
+    base.hwdec = partial.hwdec;
+    base.map_dv7_to_hevc = partial.map_dv7_to_hevc;
+    base.nvidia_rtx_super_resolution_enabled = partial.nvidia_rtx_super_resolution_enabled;
+    base.nvidia_rtx_hdr_enabled = partial.nvidia_rtx_hdr_enabled;
+    base
+}
+
 async fn ensure_initialized_locked<R: Runtime>(
     app: &AppHandle<R>,
     state: &PlayerSessionState,
@@ -468,7 +521,10 @@ async fn ensure_initialized_locked<R: Runtime>(
         return Ok(());
     }
 
-    let launch_config = config.unwrap_or_default();
+    let launch_config = match config {
+        Some(cfg) => normalize_launch_config(cfg),
+        None => resolve_saved_launch_config(app).await,
+    };
     let mpv_config = build_mpv_config(&launch_config).map_err(|detail| PlayerErrorPayload {
         code: "MPV_CONFIG_ERROR".to_string(),
         message: "Failed to construct libmpv launch configuration.".to_string(),
@@ -892,7 +948,14 @@ pub async fn player_command<R: Runtime>(
     state: State<'_, PlayerSessionState>,
     mut command: PlayerCommand,
 ) -> Result<PlayerSnapshot, PlayerErrorPayload> {
-    let _init_guard = state.init_lock.lock().await;
+    // Hold `init_lock` only for commands that can initialize mpv or mutate header scope;
+    // keep lightweight HUD commands (pause, seek, volume, speed, etc.) non-blocking.
+    let _init_guard = match &command {
+        PlayerCommand::LoadUrl { .. } | PlayerCommand::AddExternalSubtitle { .. } => {
+            Some(state.init_lock.lock().await)
+        }
+        _ => None,
+    };
     let validated_track_prop = match map_track_selection_command(&command) {
         Some((prop, res)) => Some((prop, res?)),
         None => None,
@@ -952,14 +1015,22 @@ pub async fn player_command<R: Runtime>(
         PlayerCommand::SetVideoAdjustments { adjustments } => Some(adjustments.clamped()),
         _ => None,
     };
-    let headers_active_to_persist = validated_headers.as_ref().map(|list| !list.is_empty());
+    let is_load_url = matches!(&command, PlayerCommand::LoadUrl { .. });
+    let next_headers_to_persist = validated_headers.clone();
     let had_custom_headers = state.custom_headers_active();
-    if headers_active_to_persist == Some(true) {
-        state.set_custom_headers_active(true);
+    let saved_headers_for_sub = if matches!(&command, PlayerCommand::AddExternalSubtitle { .. }) {
+        state.active_custom_headers()
+    } else {
+        Vec::new()
+    };
+    if let Some(ref list) = next_headers_to_persist {
+        if !list.is_empty() {
+            state.set_active_custom_headers(list.clone());
+        }
     }
     let current_aspect = state.aspect_mode();
 
-    run_mpv_blocking(move || {
+    let cmd_res = run_mpv_blocking(move || {
         let mpv = app_clone.mpv();
         match command {
             PlayerCommand::LoadUrl { url, .. } => {
@@ -999,6 +1070,11 @@ pub async fn player_command<R: Runtime>(
                 );
                 if let Err(err) = res {
                     tracing::warn!("[nuvio-player] mpv loadfile failed for {sanitized_target}: {err:?}");
+                    for op in plan_mpv_header_ops(&[], !header_list.is_empty() || had_custom_headers) {
+                        if let MpvHeaderOp::SetStringProp(prop, val) = op {
+                            let _ = mpv.set_property(prop, &json!(val), MAIN_WINDOW_LABEL);
+                        }
+                    }
                     return Err(err);
                 }
                 mpv.set_property("pause", &json!(false), MAIN_WINDOW_LABEL)?;
@@ -1058,6 +1134,13 @@ pub async fn player_command<R: Runtime>(
                 title,
                 language,
             } => {
+                if had_custom_headers {
+                    for op in plan_mpv_header_ops(&[], true) {
+                        if let MpvHeaderOp::SetStringProp(prop, val) = op {
+                            let _ = mpv.set_property(prop, &json!(val), MAIN_WINDOW_LABEL);
+                        }
+                    }
+                }
                 let mut args = vec![json!(url), json!("select")];
                 if let Some(t) = title {
                     args.push(json!(t));
@@ -1068,7 +1151,24 @@ pub async fn player_command<R: Runtime>(
                     args.push(json!(""));
                     args.push(json!(l));
                 }
-                mpv.command("sub-add", &args, MAIN_WINDOW_LABEL)?;
+                let sub_res = mpv.command("sub-add", &args, MAIN_WINDOW_LABEL);
+                if had_custom_headers && !saved_headers_for_sub.is_empty() {
+                    for op in plan_mpv_header_ops(&saved_headers_for_sub, true) {
+                        match op {
+                            MpvHeaderOp::SetStringProp(prop, val) => {
+                                let _ = mpv.set_property(prop, &json!(val), MAIN_WINDOW_LABEL);
+                            }
+                            MpvHeaderOp::AppendHeaderField(header) => {
+                                let _ = mpv.command(
+                                    "change-list",
+                                    &vec![json!("http-header-fields"), json!("append"), json!(header)],
+                                    MAIN_WINDOW_LABEL,
+                                );
+                            }
+                        }
+                    }
+                }
+                sub_res?;
             }
             PlayerCommand::SetSubtitleDelay { delay_sec } => {
                 let clamped = clamp_subtitle_delay(delay_sec);
@@ -1108,7 +1208,14 @@ pub async fn player_command<R: Runtime>(
         }
         Ok(())
     })
-    .await?;
+    .await;
+
+    if let Err(err) = cmd_res {
+        if is_load_url {
+            state.set_custom_headers_active(false);
+        }
+        return Err(err);
+    }
 
     if let Some(mode) = aspect_to_persist {
         state.set_aspect_mode(mode);
@@ -1119,8 +1226,8 @@ pub async fn player_command<R: Runtime>(
     if let Some(adj) = video_adjustments_to_persist {
         state.set_video_adjustments(adj);
     }
-    if let Some(active) = headers_active_to_persist {
-        state.set_custom_headers_active(active);
+    if let Some(headers) = next_headers_to_persist {
+        state.set_active_custom_headers(headers);
     }
     state.set_last_error(None);
 
@@ -1154,7 +1261,7 @@ pub async fn destroy_player_if_initialized<R: Runtime>(
     }
 
     let app_clone = app.clone();
-    run_mpv_blocking(move || app_clone.mpv().destroy(MAIN_WINDOW_LABEL)).await?;
+    let destroy_res = run_mpv_blocking(move || app_clone.mpv().destroy(MAIN_WINDOW_LABEL)).await;
     state.set_initialized(false);
     if let Some(smtc) = app.try_state::<SmtcController>() {
         smtc.clear();
@@ -1162,6 +1269,7 @@ pub async fn destroy_player_if_initialized<R: Runtime>(
     if let Some(discord) = app.try_state::<DiscordRpcController>() {
         discord.clear_async().await;
     }
+    destroy_res?;
     Ok(())
 }
 
@@ -1329,12 +1437,21 @@ pub async fn player_take_screenshot<R: Runtime>(
     let app_clone = app.clone();
     let path_for_mpv = path_str.clone();
 
-    std::fs::create_dir_all(&dir).map_err(|e| PlayerErrorPayload {
-        code: "MPV_SCREENSHOT_ERROR".to_string(),
-        message: format!("Failed to create screenshots folder: {e}"),
-        detail: dir.to_string_lossy().into_owned(),
-        dll_search_paths: Vec::new(),
-    })?;
+    let dir_for_create = dir.clone();
+    tokio::task::spawn_blocking(move || std::fs::create_dir_all(&dir_for_create))
+        .await
+        .map_err(|e| PlayerErrorPayload {
+            code: "MPV_TASK_JOIN_ERROR".to_string(),
+            message: "Internal worker thread error while creating screenshots folder.".to_string(),
+            detail: e.to_string(),
+            dll_search_paths: Vec::new(),
+        })?
+        .map_err(|e| PlayerErrorPayload {
+            code: "MPV_SCREENSHOT_ERROR".to_string(),
+            message: format!("Failed to create screenshots folder: {e}"),
+            detail: dir.to_string_lossy().into_owned(),
+            dll_search_paths: Vec::new(),
+        })?;
 
     run_mpv_blocking(move || {
         app_clone.mpv().command(

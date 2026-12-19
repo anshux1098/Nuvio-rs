@@ -144,7 +144,7 @@ fun TvPosterCard(
 ) {
     Row(
         verticalAlignment = Alignment.Bottom,
-        horizontalArrangement = Arrangement.spacedBy(if (rank != null) 0.dp else 0.dp),
+        horizontalArrangement = Arrangement.spacedBy(0.dp),
         modifier = modifier,
     ) {
         if (rank != null) {

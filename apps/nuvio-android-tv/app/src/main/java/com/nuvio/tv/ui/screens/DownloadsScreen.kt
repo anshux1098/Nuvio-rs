@@ -25,13 +25,18 @@ import com.nuvio.tv.state.NuvioAppState
 import com.nuvio.tv.ui.components.TvActionButton
 import com.nuvio.tv.ui.components.formatBytes
 import com.nuvio.tv.ui.theme.NuvioColors
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @Composable
 fun DownloadsScreen(app: NuvioAppState) {
     val snapshot by app.downloads.collectAsState()
-    val freeSpace = remember(snapshot.downloadsDir, snapshot.totalDiskBytes) {
-        if (snapshot.downloadsDir.isNotBlank()) app.getFreeSpaceLabel(snapshot.downloadsDir) else ""
+    var freeSpace by remember { mutableStateOf("") }
+    LaunchedEffect(snapshot.downloadsDir, snapshot.totalDiskBytes) {
+        freeSpace = if (snapshot.downloadsDir.isNotBlank()) {
+            withContext(Dispatchers.IO) { app.getFreeSpaceLabel(snapshot.downloadsDir) }
+        } else ""
     }
 
     Column(
@@ -73,7 +78,7 @@ fun DownloadsScreen(app: NuvioAppState) {
                 verticalArrangement = Arrangement.spacedBy(12.dp),
                 contentPadding = PaddingValues(bottom = 32.dp),
             ) {
-                items(snapshot.items, key = { it.id }) { item ->
+                items(snapshot.items.distinctBy { it.id }, key = { it.id }) { item ->
                     val pct = item.totalBytes?.takeIf { it > 0 }?.let { (item.bytesDownloaded.toFloat() / it.toFloat()).coerceIn(0f, 1f) }
                         ?: if (item.status == "completed") 1f else 0f
 

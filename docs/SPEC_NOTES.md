@@ -1,6 +1,6 @@
 # Nuvio Reference Specification Notes (`docs/SPEC_NOTES.md`)
 
-Clean-room specification summary derived from `C:\nuvio-ref\composeApp\src\commonMain` and `desktopMain` (including `desktopMain/resources/player-ui` and `desktopMain/native/windows/player_bridge.cpp`).
+Clean-room specification summary derived from the upstream Nuvio reference application (`commonMain` and `desktopMain`, including its player overlay UI and Windows native player bridge) and Stremio addon protocol conventions.
 
 ---
 

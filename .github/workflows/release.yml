@@ -71,10 +71,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $ErrorActionPreference = "Stop"
-          powershell -ExecutionPolicy Bypass -File .\scripts\fetch-mpv.ps1 -Arch ${{ matrix.arch }}
-          if ($LASTEXITCODE -ne 0) {
-            throw "fetch-mpv.ps1 failed with exit code $LASTEXITCODE"
-          }
+          & .\scripts\fetch-mpv.ps1 -Arch ${{ matrix.arch }}
 
           $expected = [uint16]${{ matrix.expected_pe }}
           foreach ($dll in @("libmpv-wrapper.dll", "libmpv-2.dll")) {

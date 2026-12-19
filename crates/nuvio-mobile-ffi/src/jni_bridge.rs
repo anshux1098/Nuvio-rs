@@ -1,6 +1,6 @@
 //! Android JNI bridge exposing async RPC & event callbacks to Kotlin (`com.nuvio.tv.bridge.NuvioNativeBridge`).
 
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex};
 
 use jni::objects::{Global, JObject, JString};
 use jni::sys::jlong;
@@ -16,7 +16,7 @@ struct AndroidHost {
     core: Arc<MobileCoreState>,
 }
 
-static HOST: OnceLock<Result<AndroidHost, String>> = OnceLock::new();
+static HOST: Mutex<Option<AndroidHost>> = Mutex::new(None);
 
 #[no_mangle]
 pub extern "system" fn Java_com_nuvio_tv_bridge_NuvioNativeBridge_nativeInit<'local>(
@@ -45,7 +45,12 @@ pub extern "system" fn Java_com_nuvio_tv_bridge_NuvioNativeBridge_nativeInit<'lo
         let vm: JavaVM = env.get_java_vm()?;
         let global_cb: Global<JObject<'static>> = env.new_global_ref(&callback_obj)?;
 
-        let res = HOST.get_or_init(move || {
+        let mut host_guard = HOST.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref existing) = *host_guard {
+            return env.new_string(existing.core.bridge.base_url());
+        }
+
+        let init_res = (|| -> Result<AndroidHost, String> {
             let runtime = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .worker_threads(4)
@@ -69,10 +74,14 @@ pub extern "system" fn Java_com_nuvio_tv_bridge_NuvioNativeBridge_nativeInit<'lo
             });
 
             Ok(AndroidHost { runtime, core })
-        });
+        })();
 
-        match res {
-            Ok(host) => env.new_string(host.core.bridge.base_url()),
+        match init_res {
+            Ok(host) => {
+                let base_url = host.core.bridge.base_url();
+                *host_guard = Some(host);
+                env.new_string(base_url)
+            }
             Err(err) => env.new_string(format!("ERR:{err}")),
         }
     });
@@ -96,7 +105,9 @@ pub extern "system" fn Java_com_nuvio_tv_bridge_NuvioNativeBridge_nativeInvokeAs
         let vm: JavaVM = env.get_java_vm()?;
         let global_cb: Global<JObject<'static>> = env.new_global_ref(&callback_obj)?;
 
-        let Some(Ok(host)) = HOST.get() else {
+        let host_guard = HOST.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(ref host) = *host_guard else {
+            drop(host_guard);
             let _ = dispatch_kotlin_rpc_result(
                 &vm,
                 &global_cb,
@@ -108,7 +119,10 @@ pub extern "system" fn Java_com_nuvio_tv_bridge_NuvioNativeBridge_nativeInvokeAs
         };
 
         let core = Arc::clone(&host.core);
-        host.runtime.spawn(async move {
+        let handle = host.runtime.handle().clone();
+        drop(host_guard);
+
+        handle.spawn(async move {
             let parsed_args: Value = match serde_json::from_str(&args_str) {
                 Ok(v) => v,
                 Err(e) => {
@@ -141,8 +155,13 @@ pub extern "system" fn Java_com_nuvio_tv_bridge_NuvioNativeBridge_nativeShutdown
     _unowned_env: EnvUnowned<'local>,
     _class: JObject<'local>,
 ) {
-    if let Some(Ok(host)) = HOST.get() {
+    let taken = {
+        let mut host_guard = HOST.lock().unwrap_or_else(|e| e.into_inner());
+        host_guard.take()
+    };
+    if let Some(host) = taken {
         host.runtime.block_on(host.core.shutdown());
+        drop(host);
     }
 }
 

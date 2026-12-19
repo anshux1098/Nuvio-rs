@@ -91,7 +91,7 @@ class NuvioRustService(private val context: Context) {
             dbPath = dbFile.absolutePath,
             cacheDir = cacheDir.absolutePath,
             downloadsDir = dlDir.absolutePath,
-            imageCacheMaxBytes = 250L * 1024L * 1024L,
+            imageCacheMaxBytes = 120L * 1024L * 1024L,
             callback = callback,
         )
         if (result.startsWith("ERR:") || result.isBlank()) {

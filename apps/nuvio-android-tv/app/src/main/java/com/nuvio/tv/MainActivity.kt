@@ -96,9 +96,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
-        if (isFinishing && ::appState.isInitialized) {
-            appState.rust.shutdown()
-        }
+        // NuvioApplication owns the singleton rustService; do not shut it down here so warm relaunch works.
         super.onDestroy()
     }
 }

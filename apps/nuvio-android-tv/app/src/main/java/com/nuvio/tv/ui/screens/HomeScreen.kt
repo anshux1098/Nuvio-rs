@@ -16,7 +16,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Casino
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -169,7 +168,7 @@ fun HomeScreen(app: NuvioAppState) {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(340.dp)
+                        .height(290.dp)
                         .padding(horizontal = 48.dp)
                         .clip(RoundedCornerShape(22.dp))
                         .background(NuvioColors.BgSurface)
@@ -298,11 +297,6 @@ fun HomeScreen(app: NuvioAppState) {
                                     },
                                 )
                             }
-                            TvActionButton(
-                                text = "Refresh",
-                                leadingIcon = { Icon(Icons.Default.Refresh, null) },
-                                onClick = { app.scope.launch { app.refreshBootstrap(forceRefresh = true) } },
-                            )
                         }
                     }
                 }
@@ -321,10 +315,10 @@ fun HomeScreen(app: NuvioAppState) {
                         modifier = Modifier.padding(horizontal = 48.dp),
                     )
                     LazyRow(
-                        contentPadding = PaddingValues(horizontal = 48.dp),
+                        contentPadding = PaddingValues(horizontal = 48.dp, vertical = 10.dp),
                         horizontalArrangement = Arrangement.spacedBy(18.dp),
                     ) {
-                        items(continueWatching, key = { it.progressKey }) { entry ->
+                        items(continueWatching.distinctBy { it.progressKey }, key = { it.progressKey }) { entry ->
                             val sub = buildString {
                                 if (entry.seasonNumber != null && entry.episodeNumber != null) {
                                     append("S${entry.seasonNumber}E${entry.episodeNumber}")
@@ -371,10 +365,10 @@ fun HomeScreen(app: NuvioAppState) {
                         modifier = Modifier.padding(horizontal = 48.dp),
                     )
                     LazyRow(
-                        contentPadding = PaddingValues(horizontal = 48.dp),
+                        contentPadding = PaddingValues(horizontal = 48.dp, vertical = 10.dp),
                         horizontalArrangement = Arrangement.spacedBy(18.dp),
                     ) {
-                        items(discoveryFeed.topTen, key = { "t10_${it.item.type}:${it.item.id}" }) { pick ->
+                        items(discoveryFeed.topTen.distinctBy { "${it.item.type}:${it.item.id}" }, key = { "t10_${it.item.type}:${it.item.id}" }) { pick ->
                             val m = pick.item
                             TvPosterCard(
                                 title = m.name,
@@ -405,10 +399,10 @@ fun HomeScreen(app: NuvioAppState) {
                         modifier = Modifier.padding(horizontal = 48.dp),
                     )
                     LazyRow(
-                        contentPadding = PaddingValues(horizontal = 48.dp),
+                        contentPadding = PaddingValues(horizontal = 48.dp, vertical = 10.dp),
                         horizontalArrangement = Arrangement.spacedBy(18.dp),
                     ) {
-                        items(relItems.take(18), key = { "byw_${it.type}:${it.id}" }) { m ->
+                        items(relItems.distinctBy { "${it.type}:${it.id}" }.take(18), key = { "byw_${it.type}:${it.id}" }) { m ->
                             TvPosterCard(
                                 title = m.name,
                                 subtitle = listOfNotNull(m.releaseInfo, m.imdbRating?.let { "★ $it" }).joinToString(" · "),
@@ -427,7 +421,7 @@ fun HomeScreen(app: NuvioAppState) {
         }
 
         // Genius Browse Mood Rows (alternating 16:9 landscape & 2:3 poster rhythm)
-        itemsIndexed(discoveryFeed.moodRows, key = { _, shelf -> "mood_${shelf.id}" }) { idx, shelf ->
+        itemsIndexed(discoveryFeed.moodRows.distinctBy { it.id }, key = { _, shelf -> "mood_${shelf.id}" }) { idx, shelf ->
             val landscape = idx % 2 == 0
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Column(modifier = Modifier.padding(horizontal = 48.dp)) {
@@ -435,10 +429,10 @@ fun HomeScreen(app: NuvioAppState) {
                     Text(shelf.subtitle, fontSize = 12.sp, color = NuvioColors.TextSecondary)
                 }
                 LazyRow(
-                    contentPadding = PaddingValues(horizontal = 48.dp),
+                    contentPadding = PaddingValues(horizontal = 48.dp, vertical = 10.dp),
                     horizontalArrangement = Arrangement.spacedBy(18.dp),
                 ) {
-                    items(shelf.items, key = { "${shelf.id}_${it.type}:${it.id}" }) { m ->
+                    items(shelf.items.distinctBy { "${it.type}:${it.id}" }, key = { "${shelf.id}_${it.type}:${it.id}" }) { m ->
                         TvPosterCard(
                             title = m.name,
                             subtitle = listOfNotNull(m.releaseInfo, m.imdbRating?.let { "★ $it" }).joinToString(" · "),
@@ -459,7 +453,7 @@ fun HomeScreen(app: NuvioAppState) {
         }
 
         // Addon Catalog Rows
-        itemsIndexed(orderedCatalogKeys, key = { _, triple -> triple.first }) { idx, (_, title, metas) ->
+        itemsIndexed(orderedCatalogKeys.distinctBy { it.first }, key = { _, triple -> triple.first }) { idx, (_, title, metas) ->
             val landscape = idx % 3 == 1
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text(
@@ -470,10 +464,10 @@ fun HomeScreen(app: NuvioAppState) {
                     modifier = Modifier.padding(horizontal = 48.dp),
                 )
                 LazyRow(
-                    contentPadding = PaddingValues(horizontal = 48.dp),
+                    contentPadding = PaddingValues(horizontal = 48.dp, vertical = 10.dp),
                     horizontalArrangement = Arrangement.spacedBy(18.dp),
                 ) {
-                    items(metas.take(24), key = { "${it.type}:${it.id}" }) { meta ->
+                    items(metas.distinctBy { "${it.type}:${it.id}" }.take(24), key = { "${it.type}:${it.id}" }) { meta ->
                         val isWatched = "${meta.type}:${meta.id}" in watchedKeys || meta.id in watchedKeys
                         TvPosterCard(
                             title = meta.name,

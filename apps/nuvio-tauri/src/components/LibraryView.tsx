@@ -1,5 +1,6 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { CalendarView } from "./CalendarView";
 import type {
   LibraryItem,
   LibraryItemInput,
@@ -74,10 +75,13 @@ function LibraryCard({ item, onOpenDetail, onRemove }: LibraryCardProps) {
 
 type LibraryFilterType = "all" | "movie" | "series" | "unwatched";
 type LibrarySortMode = "recent" | "title" | "rating";
+type LibrarySubTab = "watchlist" | "calendar";
 
 interface LibraryViewProps {
   items: LibraryItem[];
   watchedKeys?: string[];
+  initialSubTab?: LibrarySubTab;
+  onSubTabChange?: (tab: LibrarySubTab) => void;
   onOpenDetail: (mediaType: string, id: string) => void;
   onLibraryChanged: () => void;
   onPlayTarget?: (target: PlayerLaunchTarget) => void;
@@ -86,10 +90,13 @@ interface LibraryViewProps {
 export function LibraryView({
   items,
   watchedKeys = [],
+  initialSubTab = "watchlist",
+  onSubTabChange,
   onOpenDetail,
   onLibraryChanged,
   onPlayTarget,
 }: LibraryViewProps) {
+  const [subTab, setSubTab] = useState<LibrarySubTab>(initialSubTab);
   const [filterType, setFilterType] = useState<LibraryFilterType>("all");
   const [sortBy, setSortBy] = useState<LibrarySortMode>("recent");
   const [showOpenMedia, setShowOpenMedia] = useState(false);
@@ -100,14 +107,27 @@ export function LibraryView({
   const [error, setError] = useState<string | null>(null);
   const libraryContainerRef = useRef<HTMLDivElement | null>(null);
 
-  useSpatialNav({ enabled: true, containerRef: libraryContainerRef });
+  useEffect(() => {
+    setSubTab(initialSubTab);
+  }, [initialSubTab]);
+
+  const selectSubTab = (next: LibrarySubTab) => {
+    setSubTab(next);
+    onSubTabChange?.(next);
+  };
+
+  useSpatialNav({ enabled: subTab === "watchlist", containerRef: libraryContainerRef });
 
   const filtered = items
     .filter((item) => {
       if (filterType === "all") return true;
       if (filterType === "unwatched") {
-        if (item.content_type.toLowerCase() === "movie") {
-          return !watchedKeys.includes(item.content_id);
+        const isSeries = ["series", "tv", "anime"].includes(item.content_type.toLowerCase());
+        if (isSeries) {
+          const prefix = `${item.content_id}_s`;
+          return !watchedKeys.some(
+            (k) => k === item.content_id || k.startsWith(prefix)
+          );
         }
         return !watchedKeys.includes(item.content_id);
       }
@@ -228,12 +248,39 @@ export function LibraryView({
   return (
     <div ref={libraryContainerRef} className="space-y-8 px-10 pt-16 pb-16">
       <div className="flex flex-wrap items-end justify-between gap-4">
-        <div>
-          <h1 className="text-3xl font-bold tracking-tight text-white">Library</h1>
-          <p className="mt-1 text-xs text-white/55">
-            Saved movies and series for the active profile.
-          </p>
+        <div className="space-y-3">
+          <div>
+            <h1 className="text-3xl font-bold tracking-tight text-white">Library</h1>
+            <p className="mt-1 text-xs text-white/55">
+              {subTab === "watchlist"
+                ? "Saved movies and series for the active profile."
+                : "Upcoming airing episodes for your saved shows."}
+            </p>
+          </div>
+          <div className="inline-flex gap-1 rounded-full border border-white/[0.1] bg-white/[0.05] p-1">
+            {(
+              [
+                { id: "watchlist", label: "Watchlist" },
+                { id: "calendar", label: "Airing Schedule" },
+              ] as const
+            ).map((tab) => (
+              <button
+                key={tab.id}
+                type="button"
+                aria-pressed={subTab === tab.id}
+                onClick={() => selectSubTab(tab.id)}
+                className={`rounded-full px-4 py-1 text-xs font-medium transition ${
+                  subTab === tab.id
+                    ? "bg-white text-[#08090C]"
+                    : "text-white/65 hover:text-white"
+                }`}
+              >
+                {tab.label}
+              </button>
+            ))}
+          </div>
         </div>
+        {subTab === "watchlist" && (
         <div className="flex flex-wrap items-center gap-3">
           <div className="flex gap-1 rounded-full border border-white/[0.1] bg-white/[0.05] p-1">
             {(["all", "movie", "series", "unwatched"] as const).map((tab) => (
@@ -289,7 +336,13 @@ export function LibraryView({
             </button>
           )}
         </div>
+        )}
       </div>
+
+      {subTab === "calendar" ? (
+        <CalendarView embedded onOpenDetail={onOpenDetail} />
+      ) : (
+        <>
 
       {showOpenMedia && onPlayTarget && (
         <form
@@ -366,6 +419,8 @@ export function LibraryView({
             />
           ))}
         </div>
+      )}
+        </>
       )}
     </div>
   );

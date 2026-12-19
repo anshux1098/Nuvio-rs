@@ -16,7 +16,6 @@ import type {
 import { useParallaxTilt } from "../hooks/useParallaxTilt";
 import { useSpatialNav } from "../hooks/useSpatialNav";
 import { optimizeImageUrl } from "../utils/imageUrl";
-import { ImmersivePreviewStage } from "./ImmersivePreviewStage";
 import { PosterCard } from "./PosterCard";
 import { SurpriseMeModal } from "./SurpriseMeModal";
 
@@ -465,77 +464,44 @@ export function HomeView({
   onResumeProgress,
   onLibraryChanged,
   onProgressChanged,
-  onSettingsChanged,
   onRetry,
   onOpenAddons,
   onFeaturedItemsChange,
 }: HomeViewProps) {
-  const catalogConfigKey = useMemo(() => {
-    const addonEntries = addons
-      .filter((entry) => entry.addon.enabled && entry.manifest)
-      .map((entry) => ({
-        addonName: entry.manifest!.name,
-        manifestId: entry.manifest!.id,
-        manifestUrl: entry.addon.manifest_url,
-        homeCatalogs: entry.home_catalogs ?? null,
-        rawCatalogs: entry.manifest!.catalogs.map((c) => ({
-          id: c.id,
-          type: c.type,
-          name: c.name,
-          isHome: c.extra.every((e) => !e.isRequired),
-        })),
-      }));
-    return JSON.stringify({
-      addonEntries,
-      hidden: settings.hidden_home_catalogs ?? [],
-      order: settings.custom_home_catalog_order ?? [],
-    });
-  }, [addons, settings.custom_home_catalog_order, settings.hidden_home_catalogs]);
+  const prevCatalogRef = useRef<{ sig: string; defs: HomeCatalogDef[] }>({
+    sig: "",
+    defs: [],
+  });
 
   const catalogDefs = useMemo<HomeCatalogDef[]>(() => {
-    const parsed = JSON.parse(catalogConfigKey) as {
-      addonEntries: {
-        addonName: string;
-        manifestId: string;
-        manifestUrl: string;
-        homeCatalogs: {
-          catalogId: string;
-          mediaType: string;
-          name: string;
-          isHomeCatalog: boolean;
-        }[] | null;
-        rawCatalogs: { id: string; type: string; name: string; isHome: boolean }[];
-      }[];
-      hidden: string[];
-      order: string[];
-    };
-    const hiddenSet = new Set(parsed.hidden);
-    const customOrder = parsed.order;
+    const hiddenSet = new Set(settings.hidden_home_catalogs ?? []);
+    const customOrder = settings.custom_home_catalog_order ?? [];
     const defs: HomeCatalogDef[] = [];
-    for (const entry of parsed.addonEntries) {
-      if (Array.isArray(entry.homeCatalogs)) {
-        for (const cat of entry.homeCatalogs) {
+    for (const entry of addons) {
+      if (!entry.addon.enabled || !entry.manifest) continue;
+      if (Array.isArray(entry.home_catalogs)) {
+        for (const cat of entry.home_catalogs) {
           if (!cat.isHomeCatalog) continue;
-          const key = `${entry.manifestId}:${cat.mediaType}:${cat.catalogId}`;
+          const key = `${entry.manifest.id}:${cat.mediaType}:${cat.catalogId}`;
           if (hiddenSet.has(key)) continue;
           defs.push({
             key,
-            addonName: entry.addonName,
-            manifestUrl: entry.manifestUrl,
+            addonName: entry.manifest.name,
+            manifestUrl: entry.addon.manifest_url,
             mediaType: cat.mediaType,
             catalogId: cat.catalogId,
             title: cat.name && cat.name.trim() ? cat.name : cat.catalogId,
           });
         }
       } else {
-        for (const cat of entry.rawCatalogs) {
-          if (!cat.isHome) continue;
-          const key = `${entry.manifestId}:${cat.type}:${cat.id}`;
+        for (const cat of entry.manifest.catalogs) {
+          if (!cat.extra.every((e) => !e.isRequired)) continue;
+          const key = `${entry.manifest.id}:${cat.type}:${cat.id}`;
           if (hiddenSet.has(key)) continue;
           defs.push({
             key,
-            addonName: entry.addonName,
-            manifestUrl: entry.manifestUrl,
+            addonName: entry.manifest.name,
+            manifestUrl: entry.addon.manifest_url,
             mediaType: cat.type,
             catalogId: cat.id,
             title: cat.name && cat.name.trim() ? cat.name : cat.id,
@@ -554,8 +520,15 @@ export function HomeView({
         return 0;
       });
     }
+    const sig = defs
+      .map((d) => `${d.key}\0${d.manifestUrl}\0${d.title}`)
+      .join("\n");
+    if (sig === prevCatalogRef.current.sig) {
+      return prevCatalogRef.current.defs;
+    }
+    prevCatalogRef.current = { sig, defs };
     return defs;
-  }, [catalogConfigKey]);
+  }, [addons, settings.custom_home_catalog_order, settings.hidden_home_catalogs]);
 
   const hasStreamAddon = useMemo(
     () =>
@@ -585,7 +558,6 @@ export function HomeView({
   const [heroPaused, setHeroPaused] = useState(false);
   const [onboardingDismissed, setOnboardingDismissed] = useState(false);
   const [failedHeroLogos, setFailedHeroLogos] = useState<Record<string, boolean>>({});
-  const [focusedPreviewItem, setFocusedPreviewItem] = useState<MetaPreview | null>(null);
   const [discoveryFeed, setDiscoveryFeed] = useState<HomeDiscoveryFeed | null>(null);
   const [becauseYouWatched, setBecauseYouWatched] = useState<{
     seedTitle: string;
@@ -593,23 +565,7 @@ export function HomeView({
   } | null>(null);
   const [surpriseModalPick, setSurpriseModalPick] = useState<SurprisePick | null>(null);
   const surpriseSeedRef = useRef(0);
-  const hoverDebounceRef = useRef<number | null>(null);
   const homeContainerRef = useRef<HTMLDivElement | null>(null);
-
-  const handleCardHoverOrFocus = useCallback((item: MetaPreview) => {
-    if (hoverDebounceRef.current) window.clearTimeout(hoverDebounceRef.current);
-    hoverDebounceRef.current = window.setTimeout(() => {
-      setFocusedPreviewItem((prev) =>
-        prev?.id === item.id && prev?.type === item.type ? prev : item,
-      );
-    }, 150);
-  }, []);
-
-  useEffect(() => {
-    return () => {
-      if (hoverDebounceRef.current) window.clearTimeout(hoverDebounceRef.current);
-    };
-  }, []);
 
   const watchedSet = useMemo(() => new Set(watchedKeys), [watchedKeys]);
   const librarySet = useMemo(
@@ -717,16 +673,6 @@ export function HomeView({
       // ignore
     }
   }, [allLoadedMetas, libraryItems, watchedKeys]);
-
-  const handleTogglePreviewSound = async () => {
-    const next = { ...settings, hover_preview_sound: !settings.hover_preview_sound };
-    try {
-      const saved = await invoke<PlayerSettings>("settings_save", { settings: next });
-      onSettingsChanged?.(saved);
-    } catch {
-      onSettingsChanged?.(next);
-    }
-  };
 
   useSpatialNav({ enabled: true, containerRef: homeContainerRef });
 
@@ -862,34 +808,9 @@ export function HomeView({
     activeHero && !failedHeroLogos[activeHeroKey]
       ? optimizeImageUrl(activeHero.logo, "logo")
       : null;
-  const activeHeroGlowSrc = activeHero
-    ? optimizeImageUrl(activeHero.background ?? activeHero.banner ?? activeHero.poster, "poster")
-    : null;
 
   return (
     <div ref={homeContainerRef} className="relative space-y-10 pb-16">
-      {/* Lightweight CSS ambient backdrop glow behind the hero fold */}
-      {activeHeroGlowSrc && (
-        <div
-          aria-hidden="true"
-          className="pointer-events-none absolute inset-x-0 top-0 h-[72vh] overflow-hidden opacity-30"
-        >
-          <img
-            src={activeHeroGlowSrc}
-            alt=""
-            decoding="async"
-            className="h-full w-full scale-110 object-cover blur-3xl saturate-150 transition-opacity duration-700"
-          />
-          <div
-            className="absolute inset-0"
-            style={{
-              background:
-                "linear-gradient(to bottom, transparent 20%, #08090C 100%)",
-            }}
-          />
-        </div>
-      )}
-
       {/* Full-Bleed Cinematic Hero Carousel */}
       {activeHero ? (
         <section
@@ -1074,23 +995,6 @@ export function HomeView({
         </ShelfRow>
       )}
 
-      {/* Apple TV Immersive Focused Preview Stage (always anchored once loaded -> zero layout jump on hover) */}
-      {(focusedPreviewItem ?? discoveryFeed?.topTen?.[0]?.item ?? activeHero) && (
-        <ImmersivePreviewStage
-          item={focusedPreviewItem ?? discoveryFeed?.topTen?.[0]?.item ?? activeHero ?? null}
-          settings={settings}
-          isInLibrary={librarySet.has(
-            `${(focusedPreviewItem ?? discoveryFeed?.topTen?.[0]?.item ?? activeHero)!.type}:${
-              (focusedPreviewItem ?? discoveryFeed?.topTen?.[0]?.item ?? activeHero)!.id
-            }`
-          )}
-          onOpenDetail={onOpenDetail}
-          onToggleWatchlist={handleQuickToggleWatchlist}
-          onToggleSound={() => void handleTogglePreviewSound()}
-          onSurpriseMe={() => void handleOpenSurpriseMe()}
-        />
-      )}
-
       {/* Top 10 Today Ranked Shelf */}
       {discoveryFeed && discoveryFeed.topTen.length > 0 && (
         <ShelfRow title="Top 10 Today" subtitle="Charts">
@@ -1100,9 +1004,11 @@ export function HomeView({
               item={pick.item}
               rank={pick.rank}
               reasonLabel={pick.reasonLabel}
-              isWatched={watchedSet.has(`${pick.item.type}:${pick.item.id}`)}
+              isWatched={
+                watchedSet.has(`${pick.item.type}:${pick.item.id}`) ||
+                watchedSet.has(pick.item.id)
+              }
               isInLibrary={librarySet.has(`${pick.item.type}:${pick.item.id}`)}
-              onFocusOrHover={handleCardHoverOrFocus}
               onQuickToggleWatchlist={handleQuickToggleWatchlist}
               onSelect={onOpenDetail}
             />
@@ -1119,7 +1025,6 @@ export function HomeView({
           items={becauseYouWatched.items}
           watchedSet={watchedSet}
           librarySet={librarySet}
-          onFocusOrHover={handleCardHoverOrFocus}
           onQuickToggleWatchlist={handleQuickToggleWatchlist}
           onSelect={onOpenDetail}
         />
@@ -1136,7 +1041,6 @@ export function HomeView({
             items={shelf.items}
             watchedSet={watchedSet}
             librarySet={librarySet}
-            onFocusOrHover={handleCardHoverOrFocus}
             onQuickToggleWatchlist={handleQuickToggleWatchlist}
             onSelect={onOpenDetail}
           />
@@ -1259,7 +1163,6 @@ export function HomeView({
               error={state?.error}
               watchedSet={watchedSet}
               librarySet={librarySet}
-              onFocusOrHover={handleCardHoverOrFocus}
               onQuickToggleWatchlist={handleQuickToggleWatchlist}
               onSelect={onOpenDetail}
               trailing={

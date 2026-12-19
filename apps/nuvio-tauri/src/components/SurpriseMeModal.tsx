@@ -56,7 +56,7 @@ export function SurpriseMeModal({
 
   const { item } = pick;
   const bgUrl = optimizeImageUrl(item.background ?? item.landscapePoster ?? item.poster, "backdrop");
-  const logoUrl = item.logo ? optimizeImageUrl(item.logo, "poster") : null;
+  const logoUrl = item.logo ? optimizeImageUrl(item.logo, "logo") : null;
 
   return (
     <div
@@ -130,7 +130,7 @@ export function SurpriseMeModal({
             <iframe
               key={trailerKey}
               title={`${item.name} Trailer`}
-              src={`https://www.youtube.com/embed/${encodeURIComponent(
+              src={`https://www.youtube-nocookie.com/embed/${encodeURIComponent(
                 trailerKey,
               )}?autoplay=1&mute=${muted ? 1 : 0}&controls=1&rel=0&modestbranding=1`}
               allow="autoplay; encrypted-media"

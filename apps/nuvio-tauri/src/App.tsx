@@ -4,7 +4,6 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { AddonsView } from "./components/AddonsView";
 import { AmbientScreensaver } from "./components/AmbientScreensaver";
-import { CalendarView } from "./components/CalendarView";
 import {
   CommandPalette,
   type CommandPaletteActionId,
@@ -222,8 +221,14 @@ export function App() {
       })
       .catch(() => {});
 
+    const clearDragOverlay = () => setDragOverlayActive(false);
+    window.addEventListener("blur", clearDragOverlay);
+    window.addEventListener("pointerup", clearDragOverlay);
+
     return () => {
       active = false;
+      window.removeEventListener("blur", clearDragOverlay);
+      window.removeEventListener("pointerup", clearDragOverlay);
       unlisten?.();
     };
   }, []);
@@ -306,25 +311,33 @@ export function App() {
     }
 
     let idleTimer: number | null = null;
-    const armIdleTimer = () => {
+    const armGuarded = () => {
       if (idleTimer !== null) {
         window.clearTimeout(idleTimer);
       }
       idleTimer = window.setTimeout(() => {
+        // Don't activate ambient screensaver over an active trailer / video modal.
+        if (
+          document.querySelector('[aria-modal="true"]') ||
+          document.querySelector('iframe[src*="youtube"]') ||
+          document.querySelector("video")
+        ) {
+          armGuarded();
+          return;
+        }
         setCommandPaletteOpen(false);
         setScreensaverActive(true);
       }, AMBIENT_IDLE_TIMEOUT_MS);
     };
 
-    const onActivity = () => {
-      armIdleTimer();
+    armGuarded();
+    const onGuardedActivity = () => {
+      armGuarded();
     };
-
-    armIdleTimer();
-    window.addEventListener("keydown", onActivity, true);
-    window.addEventListener("pointerdown", onActivity, true);
-    window.addEventListener("pointermove", onActivity, true);
-    window.addEventListener("wheel", onActivity, { capture: true, passive: true });
+    window.addEventListener("keydown", onGuardedActivity, true);
+    window.addEventListener("pointerdown", onGuardedActivity, true);
+    window.addEventListener("pointermove", onGuardedActivity, true);
+    window.addEventListener("wheel", onGuardedActivity, { capture: true, passive: true });
 
     const gamepadPoll = window.setInterval(() => {
       const pads = navigator.getGamepads?.() ?? [];
@@ -334,7 +347,7 @@ export function App() {
           pad.buttons.some((b) => b.pressed) ||
           pad.axes.some((a) => Math.abs(a) > 0.5)
         ) {
-          armIdleTimer();
+          armGuarded();
           break;
         }
       }
@@ -344,10 +357,10 @@ export function App() {
       if (idleTimer !== null) {
         window.clearTimeout(idleTimer);
       }
-      window.removeEventListener("keydown", onActivity, true);
-      window.removeEventListener("pointerdown", onActivity, true);
-      window.removeEventListener("pointermove", onActivity, true);
-      window.removeEventListener("wheel", onActivity, true);
+      window.removeEventListener("keydown", onGuardedActivity, true);
+      window.removeEventListener("pointerdown", onGuardedActivity, true);
+      window.removeEventListener("pointermove", onGuardedActivity, true);
+      window.removeEventListener("wheel", onGuardedActivity, true);
       window.clearInterval(gamepadPoll);
     };
   }, [ambientEnabled]);
@@ -462,8 +475,14 @@ export function App() {
       })
       .catch(() => {});
 
+    const clearDragOverlay = () => setDragOverlayActive(false);
+    window.addEventListener("blur", clearDragOverlay);
+    window.addEventListener("pointerup", clearDragOverlay);
+
     return () => {
       active = false;
+      window.removeEventListener("blur", clearDragOverlay);
+      window.removeEventListener("pointerup", clearDragOverlay);
       unlisten?.();
     };
   }, [launchPlayerTarget, showGlobalToast]);
@@ -666,7 +685,7 @@ export function App() {
   };
 
   const handleLaunchTestPlayer = useCallback(() => {
-    setPlayerTarget({
+    launchPlayerTarget({
       url: SAMPLE_HLS_URL,
       title: "Test Player",
       subtitle: "Direct URL / HLS Diagnostics",
@@ -681,7 +700,7 @@ export function App() {
       resumePositionMs: 0,
       showTestBar: true,
     });
-  }, []);
+  }, [launchPlayerTarget]);
 
   const handleClosePlayer = useCallback(() => {
     setPlayerTarget(null);
@@ -719,8 +738,14 @@ export function App() {
         unlisten = fn;
       }
     });
+    const clearDragOverlay = () => setDragOverlayActive(false);
+    window.addEventListener("blur", clearDragOverlay);
+    window.addEventListener("pointerup", clearDragOverlay);
+
     return () => {
       active = false;
+      window.removeEventListener("blur", clearDragOverlay);
+      window.removeEventListener("pointerup", clearDragOverlay);
       unlisten?.();
     };
   }, [launchPlayerTarget, showGlobalToast]);
@@ -829,7 +854,7 @@ export function App() {
             onOpenDetail={(mediaType, id) => setDetailRoute({ mediaType, id })}
             onLibraryChanged={() => void refreshBootstrap()}
             onProgressChanged={() => void refreshBootstrap()}
-            onPlayTarget={(target) => setPlayerTarget(target)}
+            onPlayTarget={(target) => launchPlayerTarget(target)}
           />
         ) : activeTab === "home" ? (
           <HomeView
@@ -867,8 +892,14 @@ export function App() {
             }}
           />
         ) : activeTab === "calendar" ? (
-          <CalendarView
+          <LibraryView
+            items={bootstrap.library_items}
+            watchedKeys={bootstrap.watched_keys ?? []}
+            initialSubTab="calendar"
+            onSubTabChange={(sub) => setActiveTab(sub === "calendar" ? "calendar" : "library")}
             onOpenDetail={(mediaType, id) => setDetailRoute({ mediaType, id })}
+            onLibraryChanged={() => void refreshBootstrap()}
+            onPlayTarget={(target) => launchPlayerTarget(target)}
           />
         ) : activeTab === "search" ? (
           <SearchView
@@ -878,13 +909,16 @@ export function App() {
           <LibraryView
             items={bootstrap.library_items}
             watchedKeys={bootstrap.watched_keys ?? []}
+            initialSubTab="watchlist"
+            onSubTabChange={(sub) => setActiveTab(sub === "calendar" ? "calendar" : "library")}
             onOpenDetail={(mediaType, id) => setDetailRoute({ mediaType, id })}
             onLibraryChanged={() => void refreshBootstrap()}
-            onPlayTarget={(target) => setPlayerTarget(target)}
+            onPlayTarget={(target) => launchPlayerTarget(target)}
           />
         ) : activeTab === "downloads" ? (
           <DownloadsView
-            onPlayTarget={(target) => setPlayerTarget(target)}
+            continueWatching={bootstrap.continue_watching}
+            onPlayTarget={(target) => launchPlayerTarget(target)}
           />
         ) : activeTab === "addons" ? (
           <AddonsView

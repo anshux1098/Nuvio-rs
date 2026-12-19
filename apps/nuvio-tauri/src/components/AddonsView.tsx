@@ -94,9 +94,12 @@ export function AddonsView({
     }
   };
 
+  const [confirmRemoveUrl, setConfirmRemoveUrl] = useState<string | null>(null);
+
   const handleRemove = async (manifestUrl: string) => {
     if (usesPrimaryAddons) return;
     setError(null);
+    setConfirmRemoveUrl(null);
     try {
       await invoke("addon_remove", { url: manifestUrl });
       onAddonsChanged();
@@ -339,14 +342,34 @@ export function AddonsView({
                 >
                   {addon.enabled ? "Enabled" : "Disabled"}
                 </button>
-                <button
-                  type="button"
-                  disabled={usesPrimaryAddons}
-                  onClick={() => void handleRemove(addon.manifest_url)}
-                  className="rounded-full bg-red-500/10 px-3.5 py-1.5 text-xs font-medium text-red-300 transition hover:bg-red-500/20 disabled:opacity-40"
-                >
-                  Remove
-                </button>
+                {confirmRemoveUrl === addon.manifest_url ? (
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={usesPrimaryAddons}
+                      onClick={() => void handleRemove(addon.manifest_url)}
+                      className="rounded-full bg-red-500 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-red-400 disabled:opacity-40"
+                    >
+                      Confirm
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmRemoveUrl(null)}
+                      className="rounded-full bg-white/[0.08] px-3 py-1.5 text-xs font-medium text-white/75 transition hover:bg-white/[0.16] hover:text-white"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={usesPrimaryAddons}
+                    onClick={() => setConfirmRemoveUrl(addon.manifest_url)}
+                    className="rounded-full bg-red-500/10 px-3.5 py-1.5 text-xs font-medium text-red-300 transition hover:bg-red-500/20 disabled:opacity-40"
+                  >
+                    Remove
+                  </button>
+                )}
               </div>
             </div>
           );

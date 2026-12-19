@@ -9,7 +9,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.QrCode2
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -70,11 +69,6 @@ fun SearchScreen(app: NuvioAppState) {
                 leadingIcon = { Icon(Icons.Default.Search, null) },
                 onClick = { app.runSearch(input) },
             )
-            TvActionButton(
-                text = "QR Input",
-                leadingIcon = { Icon(Icons.Default.QrCode2, null) },
-                onClick = { app.startQrPairing("Send URL from Phone") },
-            )
         }
 
         LazyColumn(
@@ -92,7 +86,7 @@ fun SearchScreen(app: NuvioAppState) {
                             color = NuvioColors.Accent,
                         )
                         LazyRow(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                            items(state.localResults, key = { "${it.mediaType}:${it.contentId}" }) { hit ->
+                            items(state.localResults.distinctBy { "${it.mediaType}:${it.contentId}" }, key = { "${it.mediaType}:${it.contentId}" }) { hit ->
                                 TvPosterCard(
                                     title = hit.name,
                                     subtitle = hit.releaseInfo ?: hit.sourceKind,
@@ -106,7 +100,7 @@ fun SearchScreen(app: NuvioAppState) {
                 }
             }
 
-            items(state.addonGroups, key = { "${it.manifestUrl}:${it.mediaType}:${it.catalogId}" }) { group ->
+            items(state.addonGroups.distinctBy { "${it.manifestUrl}:${it.mediaType}:${it.catalogId}" }, key = { "${it.manifestUrl}:${it.mediaType}:${it.catalogId}" }) { group ->
                 if (group.metas.isNotEmpty()) {
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         Text(
@@ -116,7 +110,7 @@ fun SearchScreen(app: NuvioAppState) {
                             color = NuvioColors.TextPrimary,
                         )
                         LazyRow(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                            items(group.metas, key = { "${it.type}:${it.id}" }) { meta ->
+                            items(group.metas.distinctBy { "${it.type}:${it.id}" }, key = { "${it.type}:${it.id}" }) { meta ->
                                 TvPosterCard(
                                     title = meta.name,
                                     subtitle = listOfNotNull(meta.releaseInfo, meta.imdbRating?.let { "★ $it" }).joinToString(" • "),

@@ -2,6 +2,7 @@ package com.nuvio.tv.ui.screens
 
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
@@ -11,7 +12,6 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.filled.BookmarkBorder
 import androidx.compose.material.icons.filled.Download
@@ -120,14 +120,8 @@ fun DetailScreen(app: NuvioAppState) {
                     modifier = Modifier
                         .fillMaxSize()
                         .padding(horizontal = 28.dp, vertical = 22.dp),
-                    verticalArrangement = Arrangement.SpaceBetween,
+                    verticalArrangement = Arrangement.Bottom,
                 ) {
-                    TvActionButton(
-                        text = "Back",
-                        leadingIcon = { Icon(Icons.AutoMirrored.Filled.ArrowBack, null) },
-                        onClick = { app.closeDetail() },
-                    )
-
                     Column(
                         modifier = Modifier.widthIn(max = 680.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -255,7 +249,7 @@ fun DetailScreen(app: NuvioAppState) {
                     contentPadding = PaddingValues(horizontal = 28.dp),
                     horizontalArrangement = Arrangement.spacedBy(14.dp),
                 ) {
-                    items(seasonEpisodes, key = { it.id }) { ep ->
+                    items(seasonEpisodes.distinctBy { it.id }, key = { it.id }) { ep ->
                         val isSelected = ep.id == state.activeVideoId
                         val epWatched = ep.id in watchedKeys
                         val hideSpoiler = settings.blurUnwatchedEpisodes && !epWatched
@@ -297,8 +291,27 @@ fun DetailScreen(app: NuvioAppState) {
                                             contentScale = ContentScale.Crop,
                                             modifier = Modifier
                                                 .fillMaxSize()
-                                                .then(if (hideSpoiler) Modifier.blur(14.dp) else Modifier),
+                                                .then(
+                                                    if (hideSpoiler && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                                                        Modifier.blur(14.dp)
+                                                    } else Modifier
+                                                ),
                                         )
+                                    }
+                                    if (hideSpoiler && Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxSize()
+                                                .background(Color(0xF20B0D12)),
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            Text(
+                                                text = "SPOILER HIDDEN",
+                                                color = NuvioColors.TextSecondary,
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.Bold,
+                                            )
+                                        }
                                     }
                                     Box(
                                         modifier = Modifier
@@ -415,7 +428,7 @@ fun DetailScreen(app: NuvioAppState) {
                         contentPadding = PaddingValues(horizontal = 28.dp),
                         horizontalArrangement = Arrangement.spacedBy(14.dp),
                     ) {
-                        items(state.related, key = { "${it.type}:${it.id}" }) { rel ->
+                        items(state.related.distinctBy { "${it.type}:${it.id}" }, key = { "${it.type}:${it.id}" }) { rel ->
                             TvPosterCard(
                                 title = rel.name,
                                 subtitle = listOfNotNull(rel.releaseInfo, rel.imdbRating?.let { "★ $it" }).joinToString(" • "),

@@ -85,7 +85,7 @@ fun DiscoverScreen(app: NuvioAppState) {
 
         if (catalogsForType.isNotEmpty()) {
             LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                items(catalogsForType, key = { it.first }) { (key, label, _) ->
+                items(catalogsForType.distinctBy { it.first }, key = { it.first }) { (key, label, _) ->
                     TvChip(
                         label = label,
                         selected = state.selectedCatalogKey == key,
@@ -125,7 +125,7 @@ fun DiscoverScreen(app: NuvioAppState) {
             contentPadding = PaddingValues(bottom = 32.dp),
             modifier = Modifier.weight(1f),
         ) {
-            items(state.items, key = { "${it.type}:${it.id}" }) { meta ->
+            items(state.items.distinctBy { "${it.type}:${it.id}" }, key = { "${it.type}:${it.id}" }) { meta ->
                 val isWatched = "${meta.type}:${meta.id}" in watchedKeys || meta.id in watchedKeys
                 TvPosterCard(
                     title = meta.name,

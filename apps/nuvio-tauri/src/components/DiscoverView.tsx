@@ -140,16 +140,20 @@ export function DiscoverView({
     return null;
   });
 
+  const persistTimerRef = useRef<number | null>(null);
+
   useEffect(() => {
-    if (settings.discover_last_type !== null) {
-      setSelectedType(settings.discover_last_type);
-    }
-    if (settings.discover_last_catalog_key !== null) {
-      setSelectedCatalogKey(settings.discover_last_catalog_key);
-    }
-    if (settings.discover_last_genre !== null) {
-      setSelectedGenre(settings.discover_last_genre);
-    }
+    return () => {
+      if (persistTimerRef.current !== null) {
+        window.clearTimeout(persistTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    setSelectedType(settings.discover_last_type ?? "all");
+    setSelectedCatalogKey(settings.discover_last_catalog_key ?? "");
+    setSelectedGenre(settings.discover_last_genre ?? null);
   }, [profileIndex, settings.discover_last_catalog_key, settings.discover_last_genre, settings.discover_last_type]);
 
   const persistFilters = (nextType: string, nextCatalog: string, nextGenre: string | null) => {
@@ -168,7 +172,12 @@ export function DiscoverView({
       discover_last_genre: nextGenre,
     };
     onSettingsChanged(nextSettings);
-    void invoke<PlayerSettings>("settings_save", { settings: nextSettings }).catch(() => {});
+    if (persistTimerRef.current !== null) {
+      window.clearTimeout(persistTimerRef.current);
+    }
+    persistTimerRef.current = window.setTimeout(() => {
+      void invoke<PlayerSettings>("settings_save", { settings: nextSettings }).catch(() => {});
+    }, 300);
   };
 
   const filteredCatalogs = useMemo(() => {
@@ -430,11 +439,11 @@ export function DiscoverView({
           )}
 
           {loading ? (
-            <div className="grid grid-cols-2 gap-6 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
+            <div className="flex flex-wrap gap-5">
               {Array.from({ length: 12 }).map((_, i) => (
                 <div
                   key={i}
-                  className="aspect-[2/3] w-full animate-pulse rounded-2xl bg-white/[0.05]"
+                  className="aspect-[2/3] w-[168px] shrink-0 animate-pulse rounded-2xl bg-white/[0.05]"
                 />
               ))}
             </div>

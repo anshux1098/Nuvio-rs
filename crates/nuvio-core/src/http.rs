@@ -1,5 +1,7 @@
 //! Shared hardened `reqwest` HTTP client builder and size-bounded body reader.
 
+use std::time::Duration;
+
 use reqwest::redirect::Policy;
 use reqwest::{Client, Response};
 
@@ -8,10 +10,12 @@ use crate::error::{CoreError, CoreResult};
 pub const ADDON_MAX_RESPONSE_BYTES: usize = 10 * 1024 * 1024;
 pub const METADATA_API_MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 pub const MAX_HTTP_REDIRECTS: usize = 5;
+pub const DEFAULT_HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Builds a `reqwest::Client` capped at 5 redirects to protect against redirect loops.
+/// Builds a `reqwest::Client` capped at 5 redirects with a connect timeout to protect against hangs.
 pub(crate) fn build_hardened_client() -> Client {
     Client::builder()
+        .connect_timeout(DEFAULT_HTTP_CONNECT_TIMEOUT)
         .redirect(Policy::limited(MAX_HTTP_REDIRECTS))
         .build()
         .unwrap_or_else(|_| Client::new())

@@ -137,13 +137,18 @@ impl WatchProgressRepository {
         Self { db }
     }
 
-    /// Upserts playback progress if it satisfies storage thresholds; returns `Ok(None)` if ignored.
+    /// Upserts playback progress if it satisfies storage thresholds; `position_ms == 0` resets
+    /// progress for non-placeholder durations. Returns `Ok(None)` if ignored.
     pub async fn upsert_progress(
         &self,
         profile_index: i32,
         input: UpsertWatchProgress,
     ) -> StorageResult<Option<WatchProgressEntry>> {
-        if !should_store_progress(input.position_ms, input.duration_ms) {
+        if input.position_ms == 0 {
+            if is_short_placeholder_duration(input.duration_ms) {
+                return Ok(None);
+            }
+        } else if !should_store_progress(input.position_ms, input.duration_ms) {
             return Ok(None);
         }
 

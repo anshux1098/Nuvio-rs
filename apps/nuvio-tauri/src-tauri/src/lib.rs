@@ -27,7 +27,6 @@ use app_state::{
     watch_progress_remove, watch_progress_upsert, AppState,
 };
 use discord_rpc::DiscordRpcController;
-use nuvio_core::addon::AddonClient;
 use player_adapter::{
     destroy_player_if_initialized, player_command, player_destroy, player_init,
     player_set_always_on_top, player_set_media_metadata, player_set_mini_mode,
@@ -39,9 +38,14 @@ use tauri_plugin_deep_link::DeepLinkExt;
 
 pub const DEEP_LINK_EVENT: &str = "nuvio://deep-link";
 
+static SHUTDOWN_ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn try_claim_shutdown() -> bool {
+    !SHUTDOWN_ONCE.swap(true, std::sync::atomic::Ordering::SeqCst)
+}
+
 #[tauri::command]
 async fn health_check() -> Result<String, String> {
-    let _client = AddonClient::new();
     Ok("Nuvio ready".to_string())
 }
 
@@ -130,9 +134,7 @@ pub fn run() {
         })
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { .. } = event {
-                static CLOSE_ONCE: std::sync::atomic::AtomicBool =
-                    std::sync::atomic::AtomicBool::new(false);
-                if CLOSE_ONCE.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                if !try_claim_shutdown() {
                     return;
                 }
                 let app_handle = window.app_handle().clone();
@@ -236,6 +238,9 @@ pub fn run() {
 
     app.run(|app_handle, event| {
         if let tauri::RunEvent::Exit = event {
+            if !try_claim_shutdown() {
+                return;
+            }
             tauri::async_runtime::block_on(async {
                 let _ = tokio::time::timeout(std::time::Duration::from_secs(3), async {
                     let _ = destroy_player_if_initialized(app_handle).await;

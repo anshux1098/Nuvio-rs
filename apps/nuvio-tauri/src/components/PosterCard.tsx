@@ -13,7 +13,6 @@ interface PosterCardProps {
   isInLibrary?: boolean;
   onFocusOrHover?: (item: MetaPreview) => void;
   onQuickToggleWatchlist?: (item: MetaPreview) => void;
-  onQuickPlay?: (item: MetaPreview) => void;
 }
 
 export const PosterCard = memo(function PosterCard({
@@ -26,7 +25,6 @@ export const PosterCard = memo(function PosterCard({
   isInLibrary = false,
   onFocusOrHover,
   onQuickToggleWatchlist,
-  onQuickPlay,
 }: PosterCardProps) {
   const { cardRef, onPointerEnter, onPointerMove, onPointerLeave } =
     useParallaxTilt<HTMLDivElement>();
@@ -37,7 +35,7 @@ export const PosterCard = memo(function PosterCard({
   const imgUrl = isLandscape
     ? optimizeImageUrl(item.landscapePoster ?? item.background ?? item.poster, "backdrop")
     : optimizeImageUrl(item.poster ?? item.landscapePoster, "poster");
-  const logoUrl = isLandscape && item.logo ? optimizeImageUrl(item.logo, "poster") : null;
+  const logoUrl = isLandscape && item.logo ? optimizeImageUrl(item.logo, "logo") : null;
 
   useEffect(() => {
     if (!menuOpen) return;
@@ -80,13 +78,13 @@ export const PosterCard = memo(function PosterCard({
             onSelect(item.type, item.id);
           }}
           onContextMenu={(e) => {
-            if (onQuickToggleWatchlist || onQuickPlay) {
+            if (onQuickToggleWatchlist) {
               e.preventDefault();
               setMenuOpen((v) => !v);
             }
           }}
           onPointerDown={() => {
-            if (onQuickToggleWatchlist || onQuickPlay) {
+            if (onQuickToggleWatchlist) {
               clearHold();
               holdTimerRef.current = window.setTimeout(() => setMenuOpen(true), 550);
             }
@@ -104,7 +102,7 @@ export const PosterCard = memo(function PosterCard({
           }}
           onFocus={() => onFocusOrHover?.(item)}
           onKeyDown={(e) => {
-            if ((e.key === "m" || e.key === "M") && (onQuickToggleWatchlist || onQuickPlay)) {
+            if ((e.key === "m" || e.key === "M") && onQuickToggleWatchlist) {
               e.preventDefault();
               setMenuOpen((v) => !v);
             } else if (e.key === "Escape" && menuOpen) {
@@ -182,19 +180,6 @@ export const PosterCard = memo(function PosterCard({
             onMouseDown={(e) => e.stopPropagation()}
             onMouseLeave={() => setMenuOpen(false)}
           >
-            {onQuickPlay && (
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setMenuOpen(false);
-                  onQuickPlay(item);
-                }}
-                className="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-left text-xs font-semibold text-white hover:bg-white hover:text-[#08090C]"
-              >
-                ▶ Play Best Stream
-              </button>
-            )}
             {onQuickToggleWatchlist && (
               <button
                 type="button"

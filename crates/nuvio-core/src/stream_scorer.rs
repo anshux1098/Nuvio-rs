@@ -62,7 +62,7 @@ fn max_resolution_cap(max_res: &str) -> u8 {
     }
 }
 
-/// Selects the best playable stream index matching `rules`, falling back cleanly if strict filters exclude all streams.
+/// Selects the best playable stream index strictly matching `rules`, or `None` if no stream qualifies.
 pub fn select_best_stream_index(streams: &[StreamItem], rules: &AutoSelectRules) -> Option<usize> {
     let cap = max_resolution_cap(&rules.max_resolution);
     let max_bytes = rules
@@ -191,18 +191,19 @@ pub fn score_stream(stream: &StreamItem) -> StreamScore {
 
     let explicitly_uncached =
         lower.contains("uncached") || lower.contains("un-cached") || lower.contains("not cached");
-    let is_cached = stream
-        .client_resolve
-        .as_ref()
-        .and_then(|c| c.is_cached)
-        .unwrap_or(false)
-        || combined.contains("⚡")
-        || lower.contains("[rd+]")
-        || lower.contains("[ad+]")
-        || lower.contains("[pm+]")
-        || lower.contains("[tb+]")
-        || lower.contains("[dl+]")
-        || (!explicitly_uncached && contains_token(&lower, "cached"));
+    let is_cached = match stream.client_resolve.as_ref().and_then(|c| c.is_cached) {
+        Some(explicit) => explicit,
+        None => {
+            !explicitly_uncached
+                && (combined.contains("⚡")
+                    || lower.contains("[rd+]")
+                    || lower.contains("[ad+]")
+                    || lower.contains("[pm+]")
+                    || lower.contains("[tb+]")
+                    || lower.contains("[dl+]")
+                    || contains_token(&lower, "cached"))
+        }
+    };
 
     let mut badges = Vec::new();
     let mut score = 0i32;
@@ -218,13 +219,6 @@ pub fn score_stream(stream: &StreamItem) -> StreamScore {
         score += 20;
     }
 
-    let stripped_audio_hd = lower
-        .replace("dts-hd", " ")
-        .replace("dts:hd", " ")
-        .replace("true-hd", " ")
-        .replace("hd-audio", " ")
-        .replace("master-hd", " ");
-
     // Resolution detection (4K/2160p > 1080p > 720p > 480p)
     let resolution = if contains_token(&lower, "2160p") || contains_token(&lower, "4k") || contains_token(&lower, "uhd") {
         score += 400;
@@ -234,7 +228,7 @@ pub fn score_stream(stream: &StreamItem) -> StreamScore {
         score += 300;
         badges.push("1080p".to_string());
         Some("1080p".to_string())
-    } else if contains_token(&lower, "720p") || contains_token(&stripped_audio_hd, "hd") {
+    } else if contains_token(&lower, "720p") {
         score += 200;
         badges.push("720p".to_string());
         Some("720p".to_string())
@@ -397,6 +391,16 @@ mod tests {
         assert_eq!(scored.resolution.as_deref(), Some("480p"));
         assert!(scored.badges.contains(&"DTS-HD".to_string()));
         assert!(!scored.badges.contains(&"720p".to_string()));
+
+        let uncached_with_bolt = StreamItem {
+            name: Some("[RD+] Uncached".into()),
+            title: Some("⚡ Movie.2025.HD.WEB".into()),
+            info_hash: Some("0123456789abcdef0123456789abcdef01234567".into()),
+            ..Default::default()
+        };
+        let scored_bolt = score_stream(&uncached_with_bolt);
+        assert!(!scored_bolt.is_cached);
+        assert_eq!(scored_bolt.resolution, None);
     }
 
     #[test]

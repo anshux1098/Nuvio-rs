@@ -17,7 +17,7 @@ pub use commands::{
     MIN_SPEED, MIN_SUBTITLE_DELAY_SEC, MIN_VIDEO_ADJ, MIN_VOLUME,
 };
 pub use config::{GraphicsProfile, HwdecMode, MpvLaunchConfig};
-pub use controller::{AspectMode, PlayerController};
+pub use controller::AspectMode;
 pub use error::{PlayerError, PlayerResult};
 pub use events::PlaybackEvent;
 pub use snapshot::{PlaybackStats, PlayerSnapshot};

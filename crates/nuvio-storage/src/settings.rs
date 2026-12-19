@@ -579,7 +579,17 @@ impl SettingsRepository {
     }
 
     pub async fn clear_trakt_account(&self, profile_index: i32) -> StorageResult<()> {
-        let current = self.get_trakt_account(profile_index).await.unwrap_or_default();
+        let current = match self.get_trakt_account(profile_index).await {
+            Ok(acc) => acc,
+            Err(err) => {
+                tracing::warn!(
+                    profile_index,
+                    error = %err,
+                    "Failed to read existing Trakt account while clearing; resetting credentials"
+                );
+                TraktAccountState::default()
+            }
+        };
         let cleared = TraktAccountState {
             client_id: current.client_id,
             client_secret: current.client_secret,

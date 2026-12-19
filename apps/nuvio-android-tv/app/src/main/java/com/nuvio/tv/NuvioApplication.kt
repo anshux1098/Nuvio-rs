@@ -39,7 +39,7 @@ class NuvioApplication : Application(), SingletonImageLoader.Factory {
             .diskCache {
                 DiskCache.Builder()
                     .directory(File(context.cacheDir, "coil_images").toOkioPath())
-                    .maxSizeBytes(120L * 1024L * 1024L)
+                    .maxSizeBytes(48L * 1024L * 1024L)
                     .build()
             }
             .build()

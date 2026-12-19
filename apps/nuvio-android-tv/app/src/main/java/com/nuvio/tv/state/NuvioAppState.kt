@@ -131,8 +131,10 @@ class NuvioAppState(
 
     private var activeStreamRequestId: String? = null
     private var streamCollectJob: Job? = null
+    private var searchJob: Job? = null
     private var traktPollJob: Job? = null
     private var pendingDeepLinkUrl: String? = null
+    private var isResumingContinueWatching = false
 
     init {
         scope.launch {
@@ -524,20 +526,23 @@ class NuvioAppState(
     fun runSearch(query: String) {
         val trimmed = query.trim()
         search.value = search.value.copy(query = query)
+        searchJob?.cancel()
         if (trimmed.length < 2) {
             search.value = search.value.copy(localResults = emptyList(), addonGroups = emptyList(), loading = false)
             return
         }
-        scope.launch {
+        searchJob = scope.launch {
             search.value = search.value.copy(loading = true, error = null)
             val local = runCatching { rust.queryLocalSearch(trimmed, 24) }.getOrDefault(emptyList())
             val remote = runCatching { rust.searchAddons(trimmed) }.getOrDefault(emptyList())
-            search.value = search.value.copy(
-                query = query,
-                localResults = local,
-                addonGroups = remote,
-                loading = false,
-            )
+            if (isActive) {
+                search.value = search.value.copy(
+                    query = query,
+                    localResults = local,
+                    addonGroups = remote,
+                    loading = false,
+                )
+            }
         }
     }
 
@@ -561,14 +566,16 @@ class NuvioAppState(
                         ?: videos.firstOrNull { it.season == defaultSeason }?.id
                         ?: if (meta.type != "series") meta.id else videos.firstOrNull()?.id
 
-                    detail.value = detail.value?.copy(
-                        loadingMeta = false,
-                        meta = meta,
-                        selectedSeason = defaultSeason,
-                        activeVideoId = defaultVideoId,
-                    )
-                    if (defaultVideoId != null) {
-                        loadStreamsAndSubtitles(meta.type, defaultVideoId)
+                    if (detail.value?.id == meta.id) {
+                        detail.value = detail.value?.copy(
+                            loadingMeta = false,
+                            meta = meta,
+                            selectedSeason = defaultSeason,
+                            activeVideoId = defaultVideoId,
+                        )
+                        if (defaultVideoId != null) {
+                            loadStreamsAndSubtitles(meta.type, defaultVideoId)
+                        }
                     }
                     launch {
                         runCatching { rust.fetchRelated(meta.type, meta.id, meta.name, meta.genres) }
@@ -580,7 +587,9 @@ class NuvioAppState(
                     }
                 }
                 .onFailure { err ->
-                    detail.value = detail.value?.copy(loadingMeta = false, error = err.message ?: "Failed to load details")
+                    if (detail.value?.id == id) {
+                        detail.value = detail.value?.copy(loadingMeta = false, error = err.message ?: "Failed to load details")
+                    }
                 }
         }
     }
@@ -845,45 +854,51 @@ class NuvioAppState(
     }
 
     fun resumeContinueWatching(entry: WatchProgressEntry) {
+        if (isResumingContinueWatching) return
+        isResumingContinueWatching = true
         scope.launch {
-            showToast("Resuming ${entry.title}...")
-            val groups = runCatching {
-                rust.fetchStreamsProgressive(UUID.randomUUID().toString(), entry.contentType, entry.videoId)
-            }.getOrDefault(emptyList())
-            val flat = groups.flatMap { it.streams }
-            if (flat.isEmpty()) {
-                openDetail(entry.contentType, entry.contentId, entry.title, entry.poster)
-                return@launch
+            try {
+                showToast("Resuming ${entry.title}...")
+                val groups = runCatching {
+                    rust.fetchStreamsProgressive(UUID.randomUUID().toString(), entry.contentType, entry.videoId)
+                }.getOrDefault(emptyList())
+                val flat = groups.flatMap { it.streams }
+                if (flat.isEmpty()) {
+                    openDetail(entry.contentType, entry.contentId, entry.title, entry.poster)
+                    return@launch
+                }
+                val s = settings.value
+                val rulesJson = buildJsonObject {
+                    put("enabled", s.autoSelectEnabled)
+                    put("max_resolution", s.autoSelectMaxResolution)
+                    put("prefer_cached", s.autoSelectPreferCached)
+                    put("exclude_dv", s.autoSelectExcludeDv)
+                    put("exclude_hdr", s.autoSelectExcludeHdr)
+                    s.autoSelectMaxSizeGb?.let { put("max_size_gb", it) }
+                }
+                val pickedIdx = runCatching { rust.autoSelectStream(flat, rulesJson) }.getOrNull() ?: 0
+                val stream = flat.getOrElse(pickedIdx) { flat.first() }
+                val target = resolveStreamToLaunchTarget(
+                    stream = stream,
+                    fallbacks = flat.filter { it !== stream },
+                    title = entry.title,
+                    subtitle = entry.episodeTitle,
+                    contentId = entry.contentId,
+                    contentType = entry.contentType,
+                    videoId = entry.videoId,
+                    imdbId = entry.contentId.takeIf { it.startsWith("tt") },
+                    poster = entry.poster,
+                    backdrop = entry.backdrop ?: entry.poster,
+                    seasonNumber = entry.seasonNumber,
+                    episodeNumber = entry.episodeNumber,
+                    episodeTitle = entry.episodeTitle,
+                    resumePositionMs = entry.positionMs,
+                    episodesQueue = emptyList(),
+                ) ?: return@launch
+                launchResolvedTarget(target)
+            } finally {
+                isResumingContinueWatching = false
             }
-            val s = settings.value
-            val rulesJson = buildJsonObject {
-                put("enabled", s.autoSelectEnabled)
-                put("max_resolution", s.autoSelectMaxResolution)
-                put("prefer_cached", s.autoSelectPreferCached)
-                put("exclude_dv", s.autoSelectExcludeDv)
-                put("exclude_hdr", s.autoSelectExcludeHdr)
-                s.autoSelectMaxSizeGb?.let { put("max_size_gb", it) }
-            }
-            val pickedIdx = runCatching { rust.autoSelectStream(flat, rulesJson) }.getOrNull() ?: 0
-            val stream = flat.getOrElse(pickedIdx) { flat.first() }
-            val target = resolveStreamToLaunchTarget(
-                stream = stream,
-                fallbacks = flat.filter { it !== stream },
-                title = entry.title,
-                subtitle = entry.episodeTitle,
-                contentId = entry.contentId,
-                contentType = entry.contentType,
-                videoId = entry.videoId,
-                imdbId = entry.contentId.takeIf { it.startsWith("tt") },
-                poster = entry.poster,
-                backdrop = entry.backdrop ?: entry.poster,
-                seasonNumber = entry.seasonNumber,
-                episodeNumber = entry.episodeNumber,
-                episodeTitle = entry.episodeTitle,
-                resumePositionMs = entry.positionMs,
-                episodesQueue = emptyList(),
-            ) ?: return@launch
-            launchResolvedTarget(target)
         }
     }
 
@@ -1009,9 +1024,18 @@ class NuvioAppState(
         runCatching { rust.listDownloads() }.onSuccess { downloads.value = it }
     }
 
-    fun pauseDownload(id: String) = scope.launch { rust.pauseDownload(id); refreshDownloads() }
-    fun resumeDownload(id: String) = scope.launch { rust.resumeDownload(id); refreshDownloads() }
-    fun removeDownload(id: String) = scope.launch { rust.removeDownload(id); refreshDownloads() }
+    fun pauseDownload(id: String) = scope.launch {
+        runCatching { rust.pauseDownload(id); refreshDownloads() }
+            .onFailure { showToast("Pause failed: ${it.message}") }
+    }
+    fun resumeDownload(id: String) = scope.launch {
+        runCatching { rust.resumeDownload(id); refreshDownloads() }
+            .onFailure { showToast("Resume failed: ${it.message}") }
+    }
+    fun removeDownload(id: String) = scope.launch {
+        runCatching { rust.removeDownload(id); refreshDownloads() }
+            .onFailure { showToast("Remove failed: ${it.message}") }
+    }
     fun playOfflineDownload(rec: OfflineDownloadRecord) = scope.launch {
         runCatching { rust.playDownload(rec.id) }.onSuccess { local ->
             launchResolvedTarget(
@@ -1047,6 +1071,14 @@ class NuvioAppState(
             settings.value = boot.settings
             traktConnected.value = boot.traktConnected
             homeCatalogRows.value = emptyMap()
+            becauseYouWatched.value = null
+            discoveryFeed.value = HomeDiscoveryFeed()
+            calendarEpisodes.value = emptyList()
+            closeDetail()
+            searchJob?.cancel()
+            search.value = SearchUiState()
+            discover.value = DiscoverUiState()
+            syncDiscoverDefaults(boot.settings, boot.addons)
             loadHomeCatalogs(boot.addons, boot.settings)
             showToast("Switched to ${boot.activeProfile.name}")
         }.onFailure { showToast("Profile switch failed: ${it.message}") }

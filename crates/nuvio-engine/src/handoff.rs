@@ -4,8 +4,8 @@
 //! Nuvio device on the same Wi-Fi can beam an active stream + timestamp + track prefs.
 
 use std::collections::HashMap;
-use std::net::SocketAddr;
-use std::sync::Arc;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::extract::State;
@@ -132,6 +132,64 @@ impl HandoffManager {
     }
 }
 
+fn shared_handoff_client() -> EngineResult<&'static reqwest_013::Client> {
+    static CLIENT: OnceLock<Result<reqwest_013::Client, String>> = OnceLock::new();
+    match CLIENT.get_or_init(|| {
+        reqwest_013::Client::builder()
+            .timeout(Duration::from_secs(8))
+            .connect_timeout(Duration::from_secs(5))
+            .build()
+            .map_err(|e| e.to_string())
+    }) {
+        Ok(client) => Ok(client),
+        Err(err) => {
+            tracing::warn!(error = %err, "Failed to initialize shared handoff HTTP client");
+            Err(EngineError::Resolution(
+                "failed to create handoff HTTP client".to_string(),
+            ))
+        }
+    }
+}
+
+fn is_disallowed_handoff_media_url(raw: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(raw.trim()) else {
+        return true;
+    };
+    let scheme = parsed.scheme();
+    if scheme != "http" && scheme != "https" {
+        return true;
+    }
+    let Some(host) = parsed.host_str() else {
+        return true;
+    };
+    let lower_host = host.trim().to_ascii_lowercase();
+    if lower_host == "localhost"
+        || lower_host.ends_with(".localhost")
+        || lower_host == "metadata.google.internal"
+    {
+        return true;
+    }
+    let ip_str = lower_host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(&lower_host);
+    if let Ok(ip) = ip_str.parse::<IpAddr>() {
+        return match ip {
+            IpAddr::V4(v4) => {
+                v4.is_loopback() || v4.is_link_local() || v4.is_unspecified()
+            }
+            IpAddr::V6(v6) => {
+                v6.is_loopback()
+                    || v6.is_unicast_link_local()
+                    || v6.is_unspecified()
+                    || v6.to_ipv4_mapped()
+                        .is_some_and(|v4| v4.is_loopback() || v4.is_link_local() || v4.is_unspecified())
+            }
+        };
+    }
+    false
+}
+
 /// Sends a playback handoff payload to another Nuvio device's `/handoff` endpoint on the LAN.
 pub async fn send_handoff_payload(
     target_url: &str,
@@ -162,17 +220,17 @@ pub async fn send_handoff_payload(
             .unwrap_or(0);
     }
 
-    let client = reqwest_013::Client::builder()
-        .timeout(Duration::from_secs(8))
-        .build()
-        .map_err(|e| EngineError::Resolution(format!("failed to create handoff HTTP client: {e}")))?;
+    let client = shared_handoff_client()?;
 
     let resp = client
         .post(&normalized)
         .json(&payload)
         .send()
         .await
-        .map_err(|e| EngineError::Resolution(format!("handoff request failed: {e}")))?;
+        .map_err(|e| {
+            tracing::warn!(error = %e, "Handoff POST request failed");
+            EngineError::Resolution("handoff request failed".to_string())
+        })?;
 
     if !resp.status().is_success() {
         return Err(EngineError::Resolution(format!(
@@ -187,7 +245,8 @@ async fn handle_handoff_post(
     State(state): State<HandoffServerState>,
     Json(mut payload): Json<HandoffPayload>,
 ) -> StatusCode {
-    if payload.url.trim().is_empty() {
+    if payload.url.trim().is_empty() || is_disallowed_handoff_media_url(&payload.url) {
+        tracing::warn!("Rejected incoming handoff payload with disallowed or invalid URL");
         return StatusCode::BAD_REQUEST;
     }
     if payload.sent_at_ms == 0 {

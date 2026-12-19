@@ -37,10 +37,48 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: powershell -ExecutionPolicy Bypass -File .\scripts\fetch-mpv.ps1 -Arch x64
+        run: |
+          $ErrorActionPreference = "Stop"
+          & .\scripts\fetch-mpv.ps1 -Arch x64
+
+      - name: Verify zero ring / aws-lc-sys / bindgen dependencies
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $treeOut = cargo tree --prefix none | Out-String
+          if ($LASTEXITCODE -ne 0) {
+            throw "cargo tree failed (exit code $LASTEXITCODE):`n$treeOut"
+          }
+          foreach ($forbidden in @("ring", "aws-lc-sys", "bindgen")) {
+            if ($treeOut -match "(?m)^$forbidden v") {
+              throw "Forbidden dependency '$forbidden' detected!"
+            }
+            Write-Host "Verified zero '$forbidden' dependencies."
+          }
 
       - name: Run cargo clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Run cargo test
         run: cargo test --workspace
+
+  android-tv-check:
+    name: Check nuvio-mobile-ffi (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install Linux TLS build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libssl-dev
+
+      - name: Run cargo check for nuvio-mobile-ffi
+        run: cargo check -p nuvio-mobile-ffi

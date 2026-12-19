@@ -9,7 +9,8 @@ import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.net.Uri
-import android.os.Build
+import android.os.Handler
+import android.os.SystemClock
 import android.view.SurfaceView
 import androidx.media3.common.text.CueGroup
 import androidx.media3.ui.SubtitleView
@@ -20,10 +21,15 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.Renderer
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
+import androidx.media3.exoplayer.mediacodec.MediaCodecInfo
+import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
+import androidx.media3.exoplayer.video.MediaCodecVideoRenderer
+import androidx.media3.exoplayer.video.VideoRendererEventListener
 import androidx.media3.session.MediaSession
 import com.nuvio.tv.model.*
 import com.nuvio.tv.state.NuvioAppState
@@ -56,6 +62,10 @@ class NuvioExoPlayerEngine(
     private var lastAppliedSkipStart: Double? = null
     private var lastSavedProgressMs: Long = -1L
     private var traktStarted = false
+    private var traktPaused = false
+    private var appliedAfrForCurrentItem = false
+    private var sleepDeadlineElapsedMs: Long = 0L
+    private var preSmartRewindTrackParams: TrackSelectionParameters? = null
     private var secondaryCues: List<DualSubCue> = emptyList()
     private var tickerJob: Job? = null
     private var progressJob: Job? = null
@@ -115,6 +125,54 @@ class NuvioExoPlayerEngine(
                     .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
                     .build()
             }
+
+            override fun buildVideoRenderers(
+                ctx: Context,
+                extensionRendererMode: Int,
+                mediaCodecSelector: MediaCodecSelector,
+                enableDecoderFallback: Boolean,
+                eventHandler: Handler,
+                eventListener: VideoRendererEventListener,
+                allowedVideoJoiningTimeMs: Long,
+                out: ArrayList<Renderer>,
+            ) {
+                val startIdx = out.size
+                super.buildVideoRenderers(
+                    ctx,
+                    extensionRendererMode,
+                    mediaCodecSelector,
+                    enableDecoderFallback,
+                    eventHandler,
+                    eventListener,
+                    allowedVideoJoiningTimeMs,
+                    out,
+                )
+                val dvSelector = mediaCodecSelector as? DolbyVisionSafeCodecSelector ?: return
+                if (startIdx < out.size && out[startIdx] is MediaCodecVideoRenderer) {
+                    out[startIdx] = object : MediaCodecVideoRenderer(
+                        ctx,
+                        mediaCodecSelector,
+                        allowedVideoJoiningTimeMs,
+                        enableDecoderFallback,
+                        eventHandler,
+                        eventListener,
+                        MAX_DROPPED_VIDEO_FRAME_COUNT_TO_NOTIFY,
+                    ) {
+                        override fun getDecoderInfos(
+                            selector: MediaCodecSelector,
+                            format: Format,
+                            requiresSecureDecoder: Boolean,
+                        ): List<MediaCodecInfo> {
+                            return dvSelector.getDecoderInfosForFormat(
+                                mimeType = format.sampleMimeType,
+                                codecs = format.codecs,
+                                requiresSecureDecoder = requiresSecureDecoder,
+                                requiresTunnelingDecoder = tv.tunnelingEnabled,
+                            )
+                        }
+                    }
+                }
+            }
         }
             .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
             .setMediaCodecSelector(DolbyVisionSafeCodecSelector(s.mapDv7ToHevc))
@@ -142,12 +200,14 @@ class NuvioExoPlayerEngine(
             .setSeekForwardIncrementMs(10_000L)
             .build()
 
-        val afrStrategy = if (tv.autoFrameRateModeId == AutoFrameRateMode.OFF.id) {
-            C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_OFF
-        } else {
-            C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_ONLY_IF_SEAMLESS
+        // Media3 1.9.0 only exposes OFF and ONLY_IF_SEAMLESS on C; DisplayFrameRateHelper handles
+        // non-seamless 24/60/120Hz Window mode switching cleanly when AutoFrameRateMode.ALWAYS is chosen.
+        val afrStrategy = when (tv.autoFrameRateModeId) {
+            AutoFrameRateMode.OFF.id -> C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_OFF
+            else -> C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_ONLY_IF_SEAMLESS
         }
         exo.setVideoChangeFrameRateStrategy(afrStrategy)
+        appliedAfrForCurrentItem = false
 
         exo.addListener(playerListener)
         boundSurface?.let { exo.setVideoSurfaceView(it) }
@@ -156,6 +216,7 @@ class NuvioExoPlayerEngine(
 
         val mediaItem = buildMediaItem(target, snapshot.value.activeAddonSubUrl)
         appliedInitialResume = false
+        abandonAudioFocus()
         requestAudioFocus()
         exo.setMediaItem(mediaItem)
         exo.prepare()
@@ -210,19 +271,30 @@ class NuvioExoPlayerEngine(
                             activity,
                             vFmt.frameRate,
                             app.tvPrefs.value.autoFrameRateModeId,
+                            isStart = !appliedAfrForCurrentItem,
                         )
+                        appliedAfrForCurrentItem = true
                     }
                     extractTracksAndStats()
                     snapshot.value = snapshot.value.copy(isBuffering = false, error = null)
-                    if (!traktStarted) {
-                        traktStarted = true
-                        sendTraktScrobble("start")
-                    }
                 }
                 Player.STATE_ENDED -> {
                     snapshot.value = snapshot.value.copy(isPlaying = false, isBuffering = false)
                     persistWatchProgress(isEnded = true)
-                    sendTraktScrobble("stop")
+                    if (traktStarted) {
+                        traktStarted = false
+                        traktPaused = false
+                        sendTraktScrobble("stop")
+                    }
+                }
+            }
+        }
+
+        override fun onVideoSizeChanged(videoSize: VideoSize) {
+            if (videoSize.width > 0 && videoSize.height > 0) {
+                val ratio = (videoSize.width.toFloat() * videoSize.pixelWidthHeightRatio) / videoSize.height.toFloat()
+                if (ratio > 0f && ratio.isFinite()) {
+                    snapshot.value = snapshot.value.copy(videoAspectRatio = ratio)
                 }
             }
         }
@@ -231,8 +303,13 @@ class NuvioExoPlayerEngine(
             snapshot.value = snapshot.value.copy(isPlaying = isPlaying)
             if (!isPlaying && appliedInitialResume) {
                 persistWatchProgress(isEnded = false)
-                sendTraktScrobble("pause")
-            } else if (isPlaying) {
+                if (traktStarted && !traktPaused) {
+                    traktPaused = true
+                    sendTraktScrobble("pause")
+                }
+            } else if (isPlaying && (!traktStarted || traktPaused)) {
+                traktStarted = true
+                traktPaused = false
                 sendTraktScrobble("start")
             }
         }
@@ -397,12 +474,17 @@ class NuvioExoPlayerEngine(
                 val posSec = pos / 1000.0
                 val cur = snapshot.value
 
-                // Skip segment detection + auto-skip
-                val activeSkip = cur.skipSegments.firstOrNull { posSec >= it.startSec && posSec < it.endSec }
-                val autoTypes = app.settings.value.autoSkipTypes
-                if (activeSkip != null && activeSkip.kind in autoTypes && lastAppliedSkipStart != activeSkip.startSec) {
-                    lastAppliedSkipStart = activeSkip.startSec
-                    exo.seekTo((activeSkip.endSec * 1000.0).toLong())
+                // Skip segment detection + auto-skip (respect skipIntroEnabled)
+                val skipEnabled = app.settings.value.skipIntroEnabled
+                val activeSkip = if (skipEnabled) {
+                    cur.skipSegments.firstOrNull { posSec >= it.startSec && posSec < it.endSec }
+                } else null
+                if (skipEnabled && activeSkip != null) {
+                    val autoTypes = app.settings.value.autoSkipTypes
+                    if (activeSkip.kind in autoTypes && lastAppliedSkipStart != activeSkip.startSec) {
+                        lastAppliedSkipStart = activeSkip.startSec
+                        exo.seekTo((activeSkip.endSec * 1000.0).toLong())
+                    }
                 }
 
                 // Dual subtitle text lookup
@@ -411,12 +493,16 @@ class NuvioExoPlayerEngine(
                     pos - (cur.subtitleDelaySec * 1000.0).toLong(),
                 )
 
-                // Sleep timer countdown
+                // Sleep timer countdown using wall-clock time
                 var sleepRem = cur.sleepTimerRemainingSec
-                if (sleepRem > 0) {
-                    if (pos % 1000L < 500L) {
-                        sleepRem = (sleepRem - 1).coerceAtLeast(0)
-                        if (sleepRem == 0) exo.pause()
+                if (sleepDeadlineElapsedMs > 0L) {
+                    val remainingMs = sleepDeadlineElapsedMs - SystemClock.elapsedRealtime()
+                    if (remainingMs <= 0L) {
+                        sleepDeadlineElapsedMs = 0L
+                        sleepRem = 0
+                        exo.pause()
+                    } else {
+                        sleepRem = ((remainingMs + 999L) / 1000L).toInt()
                     }
                 }
 
@@ -495,9 +581,14 @@ class NuvioExoPlayerEngine(
         exo.trackSelectionParameters = builder.build()
     }
 
-    private fun cancelSmartRewindSubtitles() {
+    private fun cancelSmartRewindSubtitles(restorePrevious: Boolean = false) {
         smartRewindSubJob?.cancel()
         smartRewindSubJob = null
+        val prevParams = preSmartRewindTrackParams
+        preSmartRewindTrackParams = null
+        if (restorePrevious && prevParams != null) {
+            player?.trackSelectionParameters = prevParams
+        }
         if (snapshot.value.smartRewindSubActive) {
             snapshot.value = snapshot.value.copy(smartRewindSubActive = false)
         }
@@ -512,8 +603,7 @@ class NuvioExoPlayerEngine(
             smartRewindSubJob = scope.launch {
                 delay(15_000L)
                 if (snapshot.value.smartRewindSubActive) {
-                    applyTemporarySubtitle(null)
-                    snapshot.value = snapshot.value.copy(smartRewindSubActive = false)
+                    cancelSmartRewindSubtitles(restorePrevious = true)
                 }
             }
             return
@@ -525,14 +615,14 @@ class NuvioExoPlayerEngine(
             !prefLang.isNullOrBlank() && (it.language?.lowercase()?.contains(prefLang) == true || it.label.lowercase().contains(prefLang))
         } ?: cur.subtitleTracks.first()
 
+        preSmartRewindTrackParams = player?.trackSelectionParameters
         applyTemporarySubtitle(chosen)
         snapshot.value = snapshot.value.copy(smartRewindSubActive = true)
         smartRewindSubJob?.cancel()
         smartRewindSubJob = scope.launch {
             delay(15_000L)
             if (snapshot.value.smartRewindSubActive) {
-                applyTemporarySubtitle(null)
-                snapshot.value = snapshot.value.copy(smartRewindSubActive = false)
+                cancelSmartRewindSubtitles(restorePrevious = true)
             }
         }
     }
@@ -560,11 +650,13 @@ class NuvioExoPlayerEngine(
             .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, track.trackIndex))
             .build()
         scope.launch {
+            val cur = snapshot.value
+            val hasSub = cur.subtitleTracks.any { it.selected } || cur.activeAddonSubUrl != null
             app.rust.setContentTrackPref(
                 contentId = currentTarget.contentId,
                 audioLang = track.language,
-                subLang = snapshot.value.subtitleTracks.firstOrNull { it.selected }?.language,
-                subDisabled = snapshot.value.subtitleTracks.none { it.selected },
+                subLang = cur.subtitleTracks.firstOrNull { it.selected }?.language,
+                subDisabled = !hasSub,
             )
         }
     }
@@ -653,13 +745,12 @@ class NuvioExoPlayerEngine(
         }
     }
 
-    fun updatePictureAdjustments(next: PictureAdjustments) {
-        snapshot.value = snapshot.value.copy(picture = next)
-        player?.setVideoEffects(PictureEffectsController.buildEffects(next))
-    }
-
     fun setSleepTimerMinutes(minutes: Int) {
-        snapshot.value = snapshot.value.copy(sleepTimerRemainingSec = (minutes * 60).coerceAtLeast(0))
+        val clampedMin = minutes.coerceAtLeast(0)
+        sleepDeadlineElapsedMs = if (clampedMin > 0) {
+            SystemClock.elapsedRealtime() + clampedMin * 60_000L
+        } else 0L
+        snapshot.value = snapshot.value.copy(sleepTimerRemainingSec = clampedMin * 60)
     }
 
     fun applyRemoteWatchPartySync(state: WatchPartySyncPayload) {
@@ -733,9 +824,23 @@ class NuvioExoPlayerEngine(
             ) ?: return@launch
 
             currentTarget.p2pSessionId?.let { app.rust.stopSession(it) }
+            cancelSmartRewindSubtitles(restorePrevious = false)
+            secondaryCues = emptyList()
+            lastAppliedSkipStart = null
+            lastSavedProgressMs = -1L
             currentTarget = nextTarget
             fallbackCursor = 0
             traktStarted = false
+            traktPaused = false
+            snapshot.value = snapshot.value.copy(
+                activeAddonSubUrl = null,
+                activeSecondarySubUrl = null,
+                secondarySubText = null,
+                addonSubtitles = emptyList(),
+                skipSegments = emptyList(),
+                activeSkipSegment = null,
+                videoAspectRatio = 0f,
+            )
             buildPlayer(nextTarget)
             loadSidecarMetadata(nextTarget)
         }
@@ -819,22 +924,27 @@ class NuvioExoPlayerEngine(
     }
 
     private fun requestAudioFocus() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
-                .setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_MEDIA)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
-                        .build()
-                )
-                .setOnAudioFocusChangeListener { change ->
-                    if (change == AudioManager.AUDIOFOCUS_LOSS || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
-                        player?.pause()
-                    }
+        val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+            .setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
+                    .build()
+            )
+            .setOnAudioFocusChangeListener { change ->
+                if (change == AudioManager.AUDIOFOCUS_LOSS || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
+                    player?.pause()
                 }
-                .build()
-            audioFocusRequest = req
-            audioManager.requestAudioFocus(req)
+            }
+            .build()
+        audioFocusRequest = req
+        audioManager.requestAudioFocus(req)
+    }
+
+    private fun abandonAudioFocus() {
+        audioFocusRequest?.let {
+            runCatching { audioManager.abandonAudioFocusRequest(it) }
+            audioFocusRequest = null
         }
     }
 
@@ -850,7 +960,56 @@ class NuvioExoPlayerEngine(
     }
 
     fun release() {
-        persistWatchProgress(isEnded = false)
+        val exo = player
+        val target = currentTarget
+        val finalPos = exo?.currentPosition?.coerceAtLeast(0L) ?: 0L
+        val finalDur = exo?.duration?.takeIf { it > 0L } ?: 0L
+        val shouldStopTrakt = traktStarted && app.traktConnected.value && !target.imdbId.isNullOrBlank() && finalDur > 0L
+        val finalPct = if (finalDur > 0L) ((finalPos.toDouble() / finalDur.toDouble()) * 100.0).coerceIn(0.0, 100.0) else 0.0
+        traktStarted = false
+        traktPaused = false
+
+        // Persist final progress and send Trakt "stop" on app.scope because the engine scope is cancelled below.
+        if (finalDur > 0L) {
+            lastSavedProgressMs = finalPos
+            app.scope.launch {
+                runCatching {
+                    app.rust.upsertWatchProgress(
+                        UpsertWatchProgress(
+                            contentId = target.contentId,
+                            contentType = target.contentType,
+                            videoId = target.videoId,
+                            title = target.title,
+                            poster = target.poster,
+                            backdrop = target.backdrop,
+                            seasonNumber = target.seasonNumber,
+                            episodeNumber = target.episodeNumber,
+                            episodeTitle = target.episodeTitle,
+                            positionMs = finalPos,
+                            durationMs = finalDur,
+                            isEnded = false,
+                            lastUpdatedEpochMs = System.currentTimeMillis(),
+                        )
+                    )
+                }
+            }
+        }
+        if (shouldStopTrakt) {
+            val imdbId = target.imdbId!!
+            app.scope.launch {
+                runCatching {
+                    app.rust.scrobbleTrakt(
+                        action = "stop",
+                        mediaType = target.contentType,
+                        imdbId = imdbId,
+                        season = target.seasonNumber,
+                        episode = target.episodeNumber,
+                        progress = finalPct,
+                    )
+                }
+            }
+        }
+
         tickerJob?.cancel()
         progressJob?.cancel()
         statsJob?.cancel()
@@ -858,9 +1017,7 @@ class NuvioExoPlayerEngine(
         scope.cancel()
         DisplayFrameRateHelper.restoreDefaultMode(activity)
         runCatching { context.unregisterReceiver(noisyReceiver) }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            audioFocusRequest?.let { audioManager.abandonAudioFocusRequest(it) }
-        }
+        abandonAudioFocus()
         releasePlayerOnly()
     }
 }

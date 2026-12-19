@@ -244,6 +244,20 @@ pub fn merge_skip_segments(primary: Vec<SkipSegment>, secondary: Vec<SkipSegment
     merged
 }
 
+fn evict_half_if_full<K: Clone + Eq + std::hash::Hash, V>(
+    map: &mut HashMap<K, V>,
+    max_entries: usize,
+) {
+    if map.len() < max_entries {
+        return;
+    }
+    let to_remove = (map.len() / 2).max(1);
+    let keys: Vec<K> = map.keys().take(to_remove).cloned().collect();
+    for key in keys {
+        map.remove(&key);
+    }
+}
+
 /// Keyless AniSkip + ARM ID mapping client with bounded in-memory caching.
 #[derive(Debug, Clone)]
 pub struct AniSkipClient {
@@ -331,9 +345,7 @@ impl AniSkipClient {
         // Only cache definitive HTTP 2xx JSON outcomes; do not cache transient network/timeout errors.
         if let Some(resolved) = fetched {
             let mut guard = self.mal_cache.write().await;
-            if guard.len() >= 512 {
-                guard.clear();
-            }
+            evict_half_if_full(&mut guard, 512);
             guard.insert(cache_key, resolved.clone());
             return resolved;
         }
@@ -392,9 +404,7 @@ impl AniSkipClient {
 
         if let Some(segments) = fetched {
             let mut guard = self.segments_cache.write().await;
-            if guard.len() >= 512 {
-                guard.clear();
-            }
+            evict_half_if_full(&mut guard, 512);
             guard.insert(seg_key, segments.clone());
             return segments;
         }

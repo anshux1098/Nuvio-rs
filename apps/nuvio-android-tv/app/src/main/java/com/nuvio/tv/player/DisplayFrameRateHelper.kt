@@ -13,8 +13,10 @@ object DisplayFrameRateHelper {
         activity: Activity?,
         fps: Float,
         modeId: String,
+        isStart: Boolean = true,
     ) {
         if (activity == null || fps <= 1f || modeId == AutoFrameRateMode.OFF.id) return
+        if (modeId == AutoFrameRateMode.START_ONLY.id && !isStart) return
         val window = activity.window ?: return
         val display: Display = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             activity.display ?: return
@@ -29,16 +31,26 @@ object DisplayFrameRateHelper {
             it.physicalWidth == current.physicalWidth && it.physicalHeight == current.physicalHeight
         }.ifEmpty { supported.toList() }
 
-        val bestMode = candidates.minByOrNull { mode ->
-            val r = mode.refreshRate
-            val exactDiff = abs(r - fps)
-            val doubleDiff = abs(r - fps * 2f)
-            minOf(exactDiff, if (fps < 31f) doubleDiff + 0.05f else 999f)
-        } ?: return
+        val matchDiff = { rate: Float ->
+            val exactDiff = abs(rate - fps)
+            val doubleDiff = if (fps < 31f) abs(rate - fps * 2f) + 0.05f else 999f
+            // 120Hz pulldown matching for 23.976 / 24 fps content (fps * 5 = 119.88 / 120.0 Hz)
+            val fiveXDiff = if (fps in 23.5f..24.5f) abs(rate - fps * 5f) + 0.1f else 999f
+            minOf(exactDiff, doubleDiff, fiveXDiff)
+        }
 
-        val diff = minOf(abs(bestMode.refreshRate - fps), abs(bestMode.refreshRate - fps * 2f))
-        if (diff <= 0.25f && bestMode.modeId != current.modeId) {
+        val bestMode = candidates.minByOrNull { mode -> matchDiff(mode.refreshRate) } ?: return
+        val rawDiff = listOfNotNull(
+            abs(bestMode.refreshRate - fps),
+            if (fps < 31f) abs(bestMode.refreshRate - fps * 2f) else null,
+            if (fps in 23.5f..24.5f) abs(bestMode.refreshRate - fps * 5f) else null,
+        ).minOrNull() ?: return
+
+        if (rawDiff <= 0.25f && bestMode.modeId != current.modeId) {
             val attrs: WindowManager.LayoutParams = window.attributes
+            if (modeId == AutoFrameRateMode.START_ONLY.id && attrs.preferredDisplayModeId != 0) {
+                return
+            }
             attrs.preferredDisplayModeId = bestMode.modeId
             window.attributes = attrs
         }

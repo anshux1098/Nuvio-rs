@@ -17,20 +17,48 @@ class DolbyVisionSafeCodecSelector(
         requiresSecureDecoder: Boolean,
         requiresTunnelingDecoder: Boolean,
     ): List<MediaCodecInfo> {
-        if (mapDv7ToHevc && mimeType == MimeTypes.VIDEO_DOLBY_VISION) {
-            val hevcDecoders = MediaCodecUtil.getDecoderInfos(
-                MimeTypes.VIDEO_H265,
-                requiresSecureDecoder,
-                requiresTunnelingDecoder,
-            )
-            if (hevcDecoders.isNotEmpty()) {
-                return hevcDecoders
-            }
-        }
+        // Without the container codec string we cannot distinguish DV Profile 5 from Profile 7.
+        // Never blindly remap all Dolby Vision to HEVC (Profile 5 causes purple/green screen);
+        // use getDecoderInfosForFormat(...) from MediaCodecVideoRenderer instead.
         return MediaCodecSelector.DEFAULT.getDecoderInfos(
             mimeType,
             requiresSecureDecoder,
             requiresTunnelingDecoder,
         )
+    }
+
+    fun getDecoderInfosForFormat(
+        mimeType: String?,
+        codecs: String?,
+        requiresSecureDecoder: Boolean,
+        requiresTunnelingDecoder: Boolean,
+    ): List<MediaCodecInfo> {
+        if (mapDv7ToHevc && mimeType == MimeTypes.VIDEO_DOLBY_VISION && isDolbyVisionProfile7(codecs)) {
+            val hevcDecoders = MediaCodecUtil.getDecoderInfos(
+                MimeTypes.VIDEO_H265,
+                requiresSecureDecoder,
+                requiresTunnelingDecoder,
+            ).ifEmpty {
+                if (requiresTunnelingDecoder) {
+                    MediaCodecUtil.getDecoderInfos(MimeTypes.VIDEO_H265, requiresSecureDecoder, false)
+                } else emptyList()
+            }
+            if (hevcDecoders.isNotEmpty()) {
+                return hevcDecoders
+            }
+        }
+        return MediaCodecSelector.DEFAULT.getDecoderInfos(
+            mimeType.orEmpty(),
+            requiresSecureDecoder,
+            requiresTunnelingDecoder,
+        )
+    }
+
+    companion object {
+        fun isDolbyVisionProfile7(codecs: String?): Boolean {
+            if (codecs.isNullOrBlank()) return false
+            val lower = codecs.lowercase()
+            return lower.contains("dvhe.07") || lower.contains("dvh1.07")
+        }
     }
 }

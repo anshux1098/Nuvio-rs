@@ -13,6 +13,8 @@ data class DualSubCue(
 )
 
 object SecondarySubtitleHelper {
+    internal const val MAX_SUBTITLE_BYTES = 2 * 1024 * 1024 // 2 MB cap to prevent OOM on malformed files
+
     private val http = OkHttpClient.Builder()
         .connectTimeout(12, TimeUnit.SECONDS)
         .readTimeout(15, TimeUnit.SECONDS)
@@ -25,11 +27,33 @@ object SecondarySubtitleHelper {
         val raw = runCatching {
             val req = Request.Builder().url(url).build()
             http.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) "" else resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) return@use ""
+                val body = resp.body ?: return@use ""
+                val declaredLen = body.contentLength()
+                if (declaredLen > MAX_SUBTITLE_BYTES) return@use ""
+                readBodyCapped(body.byteStream(), MAX_SUBTITLE_BYTES)
             }
         }.getOrDefault("")
         if (raw.isBlank()) return@withContext emptyList()
         parseCues(raw, stripSdh)
+    }
+
+    internal fun readBodyCapped(stream: java.io.InputStream, maxBytes: Int): String {
+        val probe = ByteArray(1)
+        val buffer = ByteArray(8 * 1024)
+        val out = java.io.ByteArrayOutputStream()
+        var total = 0
+        while (true) {
+            val remaining = maxBytes - total
+            if (remaining <= 0) {
+                return if (stream.read(probe) == -1) out.toString(Charsets.UTF_8.name()) else ""
+            }
+            val read = stream.read(buffer, 0, minOf(buffer.size, remaining))
+            if (read == -1) break
+            out.write(buffer, 0, read)
+            total += read
+        }
+        return out.toString(Charsets.UTF_8.name())
     }
 
     fun parseCues(raw: String, stripSdh: Boolean): List<DualSubCue> {

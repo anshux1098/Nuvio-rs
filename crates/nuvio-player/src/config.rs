@@ -254,6 +254,22 @@ impl MpvLaunchConfig {
             opts.insert("vo".to_string(), json!(self.vo));
             opts.insert("gpu-api".to_string(), json!(self.gpu_api));
             opts.insert("hwdec".to_string(), json!(effective_hwdec));
+            opts.insert(
+                "hwdec-extra-frames".to_string(),
+                json!(self.hwdec_extra_frames),
+            );
+            opts.insert("vd-lavc-threads".to_string(), json!(self.vd_lavc_threads));
+            opts.insert("scale".to_string(), json!(self.scale));
+            opts.insert("dscale".to_string(), json!(self.dscale));
+            opts.insert("cscale".to_string(), json!(self.cscale));
+            opts.insert(
+                "linear-downscaling".to_string(),
+                json!(self.linear_downscaling),
+            );
+            opts.insert("hdr-compute-peak".to_string(), json!(self.hdr_compute_peak));
+            opts.insert("fbo-format".to_string(), json!(self.fbo_format));
+            opts.insert("dither-depth".to_string(), json!(self.dither_depth));
+            opts.insert("icc-profile-auto".to_string(), json!(self.icc_profile_auto));
             opts.insert("demuxer-max-bytes".to_string(), json!(max_bytes));
             opts.insert("demuxer-max-back-bytes".to_string(), json!(max_back));
             opts.insert(
@@ -299,28 +315,31 @@ impl MpvLaunchConfig {
             opts.insert("hdr-compute-peak".to_string(), json!("yes"));
         }
 
-        let rtx_sr = self.nvidia_rtx_super_resolution_enabled;
-        let rtx_hdr = self.nvidia_rtx_hdr_enabled;
-        if (rtx_sr || rtx_hdr) && effective_hwdec != "no" {
-            if rtx_hdr && self.vo == "gpu" {
-                opts.insert("vo".to_string(), json!("gpu-next,gpu"));
-            }
-            opts.insert("gpu-api".to_string(), json!("d3d11"));
-            opts.insert("hwdec".to_string(), json!("d3d11va"));
-            opts.insert("d3d11-adapter".to_string(), json!("NVIDIA"));
-            opts.insert("target-colorspace-hint".to_string(), json!("yes"));
-            let vf = match (rtx_sr, rtx_hdr) {
-                (true, true) => {
-                    "d3d11vpp=scale=2:scaling-mode=nvidia:format=x2bgr10:nvidia-true-hdr,format=x2bgr10:transfer=pq:primaries=bt.2020"
+        #[cfg(target_os = "windows")]
+        {
+            let rtx_sr = self.nvidia_rtx_super_resolution_enabled;
+            let rtx_hdr = self.nvidia_rtx_hdr_enabled;
+            if (rtx_sr || rtx_hdr) && effective_hwdec != "no" {
+                if rtx_hdr && self.vo == "gpu" {
+                    opts.insert("vo".to_string(), json!("gpu-next,gpu"));
                 }
-                (true, false) => "d3d11vpp=scale=2:scaling-mode=nvidia",
-                (false, true) => {
-                    "d3d11vpp=format=x2bgr10:nvidia-true-hdr,format=x2bgr10:transfer=pq:primaries=bt.2020"
+                opts.insert("gpu-api".to_string(), json!("d3d11"));
+                opts.insert("hwdec".to_string(), json!("d3d11va"));
+                opts.insert("d3d11-adapter".to_string(), json!("NVIDIA"));
+                opts.insert("target-colorspace-hint".to_string(), json!("yes"));
+                let vf = match (rtx_sr, rtx_hdr) {
+                    (true, true) => {
+                        "d3d11vpp=scale=2:scaling-mode=nvidia:format=x2bgr10:nvidia-true-hdr,format=x2bgr10:transfer=pq:primaries=bt.2020"
+                    }
+                    (true, false) => "d3d11vpp=scale=2:scaling-mode=nvidia",
+                    (false, true) => {
+                        "d3d11vpp=format=x2bgr10:nvidia-true-hdr,format=x2bgr10:transfer=pq:primaries=bt.2020"
+                    }
+                    (false, false) => "",
+                };
+                if !vf.is_empty() {
+                    opts.insert("vf".to_string(), json!(vf));
                 }
-                (false, false) => "",
-            };
-            if !vf.is_empty() {
-                opts.insert("vf".to_string(), json!(vf));
             }
         }
         opts
@@ -493,9 +512,29 @@ mod tests {
             bal_opts.get("demuxer-max-back-bytes").and_then(|v| v.as_str()),
             Some("16MiB")
         );
-        assert!(!bal_opts.contains_key("fbo-format"));
-        assert!(!bal_opts.contains_key("dither-depth"));
-        assert!(!bal_opts.contains_key("hdr-compute-peak"));
+        assert_eq!(bal_opts.get("scale").and_then(|v| v.as_str()), Some("spline36"));
+        assert_eq!(bal_opts.get("dscale").and_then(|v| v.as_str()), Some("mitchell"));
+        assert_eq!(bal_opts.get("cscale").and_then(|v| v.as_str()), Some("bilinear"));
+        assert_eq!(
+            bal_opts.get("linear-downscaling").and_then(|v| v.as_str()),
+            Some("yes")
+        );
+        assert_eq!(
+            bal_opts.get("hwdec-extra-frames").and_then(|v| v.as_u64()),
+            Some(4)
+        );
+        assert_eq!(
+            bal_opts.get("fbo-format").and_then(|v| v.as_str()),
+            Some("auto")
+        );
+        assert_eq!(
+            bal_opts.get("dither-depth").and_then(|v| v.as_str()),
+            Some("auto")
+        );
+        assert_eq!(
+            bal_opts.get("hdr-compute-peak").and_then(|v| v.as_str()),
+            Some("auto")
+        );
 
         let hq = MpvLaunchConfig::from_profile(GraphicsProfile::HighQuality, HwdecMode::Software);
         let hq_opts = hq.to_mpv_options();
@@ -526,19 +565,27 @@ mod tests {
         };
         let opts = cfg.to_mpv_options();
         assert_eq!(opts.get("vo").and_then(|v| v.as_str()), Some("gpu-next,gpu"));
-        assert_eq!(opts.get("hwdec").and_then(|v| v.as_str()), Some("d3d11va"));
-        assert_eq!(
-            opts.get("d3d11-adapter").and_then(|v| v.as_str()),
-            Some("NVIDIA")
-        );
         assert_eq!(
             opts.get("target-colorspace-hint").and_then(|v| v.as_str()),
             Some("yes")
         );
-        assert!(opts
-            .get("vf")
-            .and_then(|v| v.as_str())
-            .unwrap()
-            .contains("nvidia-true-hdr"));
+        #[cfg(target_os = "windows")]
+        {
+            assert_eq!(opts.get("hwdec").and_then(|v| v.as_str()), Some("d3d11va"));
+            assert_eq!(
+                opts.get("d3d11-adapter").and_then(|v| v.as_str()),
+                Some("NVIDIA")
+            );
+            assert!(opts
+                .get("vf")
+                .and_then(|v| v.as_str())
+                .unwrap()
+                .contains("nvidia-true-hdr"));
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            assert!(!opts.contains_key("d3d11-adapter"));
+            assert!(!opts.contains_key("vf"));
+        }
     }
 }

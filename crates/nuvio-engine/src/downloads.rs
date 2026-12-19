@@ -14,6 +14,7 @@ use crate::p2p::{P2pStartRequest, TorrentEngine};
 
 const PROGRESS_EMIT_BYTES: u64 = 512 * 1024;
 const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(500);
+const CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Lifecycle events emitted by [`DownloadEngine`] for persistent DB & UI updates.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -114,7 +115,19 @@ impl DownloadEngine {
                 }
                 drop(guard);
                 let mut wait_rx = existing.done_rx;
-                let _ = tokio::time::timeout(Duration::from_secs(2), wait_rx.wait_for(|v| *v)).await;
+                if tokio::time::timeout(Duration::from_secs(2), wait_rx.wait_for(|v| *v))
+                    .await
+                    .is_err()
+                {
+                    tracing::warn!(
+                        id = %req.id,
+                        "Timed out waiting for prior download cancellation before re-enqueue"
+                    );
+                    return Err(EngineError::Resolution(format!(
+                        "previous download task for '{}' is still stopping; please retry",
+                        req.id
+                    )));
+                }
                 guard = self.active_tasks.lock().await;
                 if guard.contains_key(&req.id) {
                     return Ok(());
@@ -317,7 +330,17 @@ impl DownloadEngine {
                         .and_then(|v| v.to_str().ok()),
                 );
                 let total = total.or_else(|| resp.content_length().map(|len| existing_bytes + len));
-                if range_start == Some(existing_bytes) || range_start.is_none() {
+                if range_start == Some(existing_bytes) {
+                    if let Some(t) = total {
+                        if existing_bytes > t {
+                            return Err((
+                                existing_bytes,
+                                total,
+                                "local partial file is larger than remote Content-Range total"
+                                    .to_string(),
+                            ));
+                        }
+                    }
                     let file = tokio::fs::OpenOptions::new()
                         .create(true)
                         .append(true)
@@ -332,6 +355,11 @@ impl DownloadEngine {
                         })?;
                     (existing_bytes, total, file)
                 } else if range_start == Some(0) {
+                    tracing::warn!(
+                        id = %req.id,
+                        existing_bytes,
+                        "Server returned Content-Range starting at 0; restarting download from beginning"
+                    );
                     let file = tokio::fs::File::create(&req.target_path)
                         .await
                         .map_err(|e| (0, total, format!("failed to recreate download file: {e}")))?;
@@ -340,7 +368,8 @@ impl DownloadEngine {
                     return Err((
                         existing_bytes,
                         total,
-                        "server returned mismatched Content-Range start offset".to_string(),
+                        "server returned missing or mismatched Content-Range start offset"
+                            .to_string(),
                     ));
                 }
             } else if status == reqwest_013::StatusCode::RANGE_NOT_SATISFIABLE && existing_bytes > 0
@@ -364,6 +393,14 @@ impl DownloadEngine {
                     "server rejected resume range (HTTP 416)".to_string(),
                 ));
             } else if status.is_success() {
+                if existing_bytes > 0 {
+                    tracing::warn!(
+                        id = %req.id,
+                        existing_bytes,
+                        "Server ignored Range request (HTTP {}); restarting download from byte 0",
+                        status.as_u16()
+                    );
+                }
                 let total = resp.content_length();
                 let file = tokio::fs::File::create(&req.target_path)
                     .await
@@ -392,7 +429,17 @@ impl DownloadEngine {
                     let _ = file.flush().await;
                     return Ok(TransferEnd::Paused { bytes_downloaded: downloaded, total_bytes });
                 }
-                next = resp.chunk() => next.map_err(|e| (downloaded, total_bytes, format!("stream read failed: {e}")))?,
+                next = tokio::time::timeout(CHUNK_IDLE_TIMEOUT, resp.chunk()) => match next {
+                    Ok(res) => res.map_err(|e| (downloaded, total_bytes, format!("stream read failed: {e}")))?,
+                    Err(_) => {
+                        let _ = file.flush().await;
+                        return Err((
+                            downloaded,
+                            total_bytes,
+                            format!("stream stalled (no data for {}s)", CHUNK_IDLE_TIMEOUT.as_secs()),
+                        ));
+                    }
+                }
             };
 
             let Some(bytes) = chunk else {
@@ -419,6 +466,9 @@ impl DownloadEngine {
         file.flush()
             .await
             .map_err(|e| (downloaded, total_bytes, format!("disk flush failed: {e}")))?;
+        file.sync_data()
+            .await
+            .map_err(|e| (downloaded, total_bytes, format!("disk sync failed: {e}")))?;
 
         Ok(TransferEnd::Completed {
             bytes_downloaded: downloaded,
@@ -618,6 +668,7 @@ impl DownloadEngine {
         }
 
         let _ = file.flush().await;
+        let _ = file.sync_data().await;
         let _ = p2p.stop_session(&handle.session_id).await;
 
         Ok(TransferEnd::Completed {

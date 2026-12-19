@@ -305,6 +305,21 @@ impl Default for TraktClient {
     }
 }
 
+async fn http_status_error(resp: reqwest::Response, url: String) -> CoreError {
+    let status = resp.status().as_u16();
+    let body = read_limited_bytes(resp, 4096, &url)
+        .await
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .map(|s| {
+            let trimmed = s.trim();
+            let truncated: String = trimmed.chars().take(512).collect();
+            truncated
+        })
+        .filter(|s| !s.is_empty());
+    CoreError::HttpStatus { status, url, body }
+}
+
 impl TraktClient {
     pub fn new() -> Self {
         Self::with_base_url(DEFAULT_TRAKT_API_BASE)
@@ -340,10 +355,7 @@ impl TraktClient {
 
         let status = resp.status();
         if !status.is_success() {
-            return Err(CoreError::HttpStatus {
-                status: status.as_u16(),
-                url,
-            });
+            return Err(http_status_error(resp, url).await);
         }
         let bytes = read_limited_bytes(resp, METADATA_API_MAX_RESPONSE_BYTES, &url).await?;
         Ok(serde_json::from_slice(&bytes)?)
@@ -394,7 +406,7 @@ impl TraktClient {
             404 | 410 => Ok(TraktTokenPollResult::Expired),
             418 => Ok(TraktTokenPollResult::Denied),
             429 => Ok(TraktTokenPollResult::SlowDown),
-            status => Err(CoreError::HttpStatus { status, url }),
+            _ => Err(http_status_error(resp, url).await),
         }
     }
 
@@ -435,10 +447,7 @@ impl TraktClient {
 
         let status = resp.status();
         if !status.is_success() {
-            return Err(CoreError::HttpStatus {
-                status: status.as_u16(),
-                url,
-            });
+            return Err(http_status_error(resp, url).await);
         }
         let bytes = read_limited_bytes(resp, METADATA_API_MAX_RESPONSE_BYTES, &url).await?;
         Ok(serde_json::from_slice(&bytes)?)
@@ -467,7 +476,7 @@ impl TraktClient {
             0.0
         };
 
-        let mut body = match item {
+        let body = match item {
             TraktScrobbleItem::Movie { imdb_id } => json!({
                 "movie": { "ids": { "imdb": imdb_id.trim() } },
                 "progress": pct,
@@ -484,11 +493,6 @@ impl TraktClient {
                 "app_version": self.app_version,
             }),
         };
-
-        if let Some(obj) = body.as_object_mut() {
-            obj.entry("app_version")
-                .or_insert_with(|| json!(self.app_version));
-        }
 
         let url = format!("{}/scrobble/{}", self.base_url, action.as_path_segment());
         self.authed_post_json(&url, clean_id, clean_token, &body).await
@@ -522,10 +526,7 @@ impl TraktClient {
 
         let status = resp.status();
         if !status.is_success() {
-            return Err(CoreError::HttpStatus {
-                status: status.as_u16(),
-                url: url.to_string(),
-            });
+            return Err(http_status_error(resp, url.to_string()).await);
         }
         let bytes = read_limited_bytes(resp, max_bytes, url).await?;
         Ok(serde_json::from_slice(&bytes)?)
@@ -561,12 +562,15 @@ impl TraktClient {
 
         let status = resp.status();
         if !status.is_success() {
-            return Err(CoreError::HttpStatus {
-                status: status.as_u16(),
-                url: url.to_string(),
-            });
+            return Err(http_status_error(resp, url.to_string()).await);
+        }
+        if status == reqwest::StatusCode::NO_CONTENT {
+            return Ok(json!({}));
         }
         let bytes = read_limited_bytes(resp, METADATA_API_MAX_RESPONSE_BYTES, url).await?;
+        if bytes.iter().all(|b| b.is_ascii_whitespace()) {
+            return Ok(json!({}));
+        }
         Ok(serde_json::from_slice(&bytes)?)
     }
 
@@ -620,7 +624,11 @@ impl TraktClient {
     ) -> CoreResult<Vec<TraktMediaRef>> {
         let clean_id = client_id.trim();
         let clean_imdb = imdb_id.trim();
-        if clean_id.is_empty() || !clean_imdb.starts_with("tt") {
+        if clean_id.is_empty()
+            || !clean_imdb.starts_with("tt")
+            || clean_imdb.len() <= 2
+            || !clean_imdb[2..].chars().all(|c| c.is_ascii_digit())
+        {
             return Ok(Vec::new());
         }
         let segment = if media_type.trim().eq_ignore_ascii_case("movie") {
@@ -642,10 +650,7 @@ impl TraktClient {
 
         let status = resp.status();
         if !status.is_success() {
-            return Err(CoreError::HttpStatus {
-                status: status.as_u16(),
-                url,
-            });
+            return Err(http_status_error(resp, url).await);
         }
         let bytes = read_limited_bytes(resp, ADDON_MAX_RESPONSE_BYTES, &url).await?;
         Ok(serde_json::from_slice(&bytes)?)
@@ -911,7 +916,7 @@ impl TraktScrobbleService {
 
         if let Err(CoreError::HttpStatus { status: 401, .. }) = send_res {
             if refreshed_tokens.is_none() && !tokens.refresh_token.trim().is_empty() {
-                if let Ok(new_tokens) = self
+                match self
                     .force_refresh_access_token(
                         client_id,
                         client_secret,
@@ -920,19 +925,27 @@ impl TraktScrobbleService {
                     )
                     .await
                 {
-                    active_access = new_tokens.access_token.clone();
-                    refreshed_tokens = Some(new_tokens);
-                    self.client
-                        .scrobble(client_id, &active_access, action, item, progress)
-                        .await?;
-                    self.deduplicator
-                        .lock()
-                        .await
-                        .record_sent(action, item, progress, now_ms);
-                    return Ok(TraktScrobbleOutcome {
-                        sent: true,
-                        refreshed_tokens,
-                    });
+                    Ok(new_tokens) => {
+                        active_access = new_tokens.access_token.clone();
+                        refreshed_tokens = Some(new_tokens);
+                        self.client
+                            .scrobble(client_id, &active_access, action, item, progress)
+                            .await?;
+                        self.deduplicator
+                            .lock()
+                            .await
+                            .record_sent(action, item, progress, now_ms);
+                        return Ok(TraktScrobbleOutcome {
+                            sent: true,
+                            refreshed_tokens,
+                        });
+                    }
+                    Err(refresh_err) => {
+                        tracing::warn!(
+                            error = %refresh_err,
+                            "Trakt token refresh after HTTP 401 failed"
+                        );
+                    }
                 }
             }
         }

@@ -5,6 +5,7 @@ import { useSpatialNav } from "../hooks/useSpatialNav";
 import { optimizeImageUrl } from "../utils/imageUrl";
 
 interface CalendarViewProps {
+  embedded?: boolean;
   onOpenDetail: (mediaType: string, id: string) => void;
 }
 
@@ -99,7 +100,7 @@ function CalendarSection({
   );
 }
 
-export function CalendarView({ onOpenDetail }: CalendarViewProps) {
+export function CalendarView({ embedded = false, onOpenDetail }: CalendarViewProps) {
   const [items, setItems] = useState<CalendarEpisodeItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -124,17 +125,23 @@ export function CalendarView({ onOpenDetail }: CalendarViewProps) {
     void loadCalendar();
   }, [loadCalendar]);
 
-  const now = new Date();
-  const todayIso = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(
-    now.getDate()
-  ).padStart(2, "0")}`;
+  const formatLocalIso = (d: Date) =>
+    `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(
+      d.getDate()
+    ).padStart(2, "0")}`;
+
+  const todayIso = formatLocalIso(new Date());
 
   const episodeIsoDate = (ep: CalendarEpisodeItem) => {
     const raw = ep.released_iso?.trim();
-    if (raw && /^\d{4}-\d{2}-\d{2}/.test(raw)) {
-      return raw.slice(0, 10);
+    if (raw && /^\d{4}-\d{2}-\d{2}$/.test(raw)) {
+      return raw;
     }
-    return new Date(ep.released_epoch_ms).toISOString().slice(0, 10);
+    const parsed = new Date(raw || ep.released_epoch_ms);
+    if (!Number.isNaN(parsed.getTime())) {
+      return formatLocalIso(parsed);
+    }
+    return formatLocalIso(new Date(ep.released_epoch_ms));
   };
 
   const todayItems = items.filter((e) => episodeIsoDate(e) === todayIso);
@@ -144,14 +151,23 @@ export function CalendarView({ onOpenDetail }: CalendarViewProps) {
     .sort((a, b) => b.released_epoch_ms - a.released_epoch_ms);
 
   return (
-    <div ref={containerRef} className="space-y-8 px-10 pt-16 pb-16">
+    <div
+      ref={containerRef}
+      className={embedded ? "space-y-8" : "space-y-8 px-10 pt-16 pb-16"}
+    >
       <div className="flex flex-wrap items-end justify-between gap-4">
-        <div>
-          <h1 className="text-3xl font-bold tracking-tight text-white">Upcoming Calendar</h1>
-          <p className="mt-1 text-xs text-white/55">
+        {embedded ? (
+          <p className="text-xs text-white/55">
             Recently aired and upcoming episodes across series in your Library &amp; Continue Watching.
           </p>
-        </div>
+        ) : (
+          <div>
+            <h1 className="text-3xl font-bold tracking-tight text-white">Upcoming Calendar</h1>
+            <p className="mt-1 text-xs text-white/55">
+              Recently aired and upcoming episodes across series in your Library &amp; Continue Watching.
+            </p>
+          </div>
+        )}
         <button
           type="button"
           onClick={() => void loadCalendar()}

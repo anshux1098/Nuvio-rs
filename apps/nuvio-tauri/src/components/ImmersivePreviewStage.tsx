@@ -114,7 +114,7 @@ export function ImmersivePreviewStage({
     item.background ?? item.landscapePoster ?? item.poster,
     "backdrop",
   );
-  const logoUrl = item.logo ? optimizeImageUrl(item.logo, "poster") : null;
+  const logoUrl = item.logo ? optimizeImageUrl(item.logo, "logo") : null;
   const showVideo = trailerPlaying && Boolean(trailerKey) && mode !== "off";
 
   return (
@@ -210,7 +210,7 @@ export function ImmersivePreviewStage({
             <iframe
               key={`${trailerKey}-${settings.hover_preview_sound}`}
               title={`${item.name} Trailer Preview`}
-              src={`https://www.youtube.com/embed/${encodeURIComponent(
+              src={`https://www.youtube-nocookie.com/embed/${encodeURIComponent(
                 trailerKey,
               )}?autoplay=1&mute=${settings.hover_preview_sound ? 0 : 1}&controls=0&rel=0&modestbranding=1&playsinline=1`}
               allow="autoplay; encrypted-media"

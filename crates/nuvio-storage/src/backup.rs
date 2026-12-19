@@ -118,7 +118,6 @@ pub async fn import_backup(
         avatar_url: Option<String>,
         uses_primary_addons: bool,
         pin_enabled: bool,
-        is_active: bool,
         addons: Vec<InstalledAddonInput>,
         settings_json: String,
     }
@@ -189,7 +188,6 @@ pub async fn import_backup(
             avatar_url: entry.avatar_url.clone(),
             uses_primary_addons,
             pin_enabled: entry.pin_enabled,
-            is_active: entry.is_active,
             addons: normalized_addons,
             settings_json,
         });
@@ -291,7 +289,6 @@ pub async fn import_backup(
                     now,
                 ],
             )?;
-            let _ = entry.is_active;
             restored_count += 1;
         }
 

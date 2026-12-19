@@ -18,6 +18,26 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Read app version from build.gradle.kts
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION=$(grep -oP 'versionName\s*=\s*"\K[^"]+' apps/nuvio-android-tv/app/build.gradle.kts | head -n1 || true)
+          if [ -z "$VERSION" ]; then
+            echo "ERROR: Missing versionName in apps/nuvio-android-tv/app/build.gradle.kts" >&2
+            exit 1
+          fi
+          if [[ "$GITHUB_REF_NAME" =~ ^v([0-9]+\.[0-9]+\.[0-9]+.*)$ ]]; then
+            TAG_VER="${BASH_REMATCH[1]}"
+            if [ "$VERSION" != "$TAG_VER" ]; then
+              echo "ERROR: Tag version '$TAG_VER' does not match build.gradle.kts versionName '$VERSION'!" >&2
+              exit 1
+            fi
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Resolved Android TV app version: $VERSION"
+
       - name: Setup JDK 17
         uses: actions/setup-java@v4
         with:
@@ -48,6 +68,41 @@ jobs:
         run: |
           cargo ndk -t arm64-v8a -t armeabi-v7a -P 26 -o apps/nuvio-android-tv/app/src/main/jniLibs build --release -p nuvio-mobile-ffi
 
+      - name: Verify 16 KB ELF page alignment (arm64-v8a)
+        shell: bash
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/29.0.14206865
+        run: |
+          set -euo pipefail
+          READELF="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          SO_PATH="apps/nuvio-android-tv/app/src/main/jniLibs/arm64-v8a/libnuvio_mobile_ffi.so"
+          if [ ! -f "$SO_PATH" ]; then
+            echo "ERROR: Missing built JNI library: $SO_PATH" >&2
+            exit 1
+          fi
+          "$READELF" -lW "$SO_PATH"
+          python3 - "$READELF" "$SO_PATH" <<'PY'
+          import subprocess
+          import sys
+
+          readelf, so_path = sys.argv[1], sys.argv[2]
+          out = subprocess.check_output([readelf, "-lW", so_path], text=True)
+          loads = []
+          for line in out.splitlines():
+              parts = line.strip().split()
+              if parts and parts[0] == "LOAD":
+                  align_str = parts[-1]
+                  align = int(align_str, 16)
+                  loads.append(align)
+                  if align < 0x4000 or align % 0x4000 != 0:
+                      raise SystemExit(
+                          f"ERROR: LOAD segment in {so_path} has alignment {align_str}, expected multiple of 0x4000 (16 KB)!"
+                      )
+          if not loads:
+              raise SystemExit(f"ERROR: No LOAD segments found in {so_path}!")
+          print(f"Verified 16 KB ELF page alignment across {len(loads)} LOAD segment(s): {[hex(a) for a in loads]}")
+          PY
+
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
@@ -57,14 +112,42 @@ jobs:
           chmod +x gradlew
           ./gradlew testDebugUnitTest assembleRelease --no-daemon
 
-      - name: Upload APK artifact
+      - name: Stage versioned APK and SHA-256 checksums
+        shell: bash
+        env:
+          APP_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          APK_SRC=$(find apps/nuvio-android-tv/app/build/outputs/apk/release -maxdepth 1 -type f -name "*.apk" | sort | head -n1)
+          if [ -z "$APK_SRC" ]; then
+            echo "ERROR: No release APK found in apps/nuvio-android-tv/app/build/outputs/apk/release" >&2
+            exit 1
+          fi
+          rm -rf release-dist
+          mkdir -p release-dist
+          OUT_APK="NuvioTV_${APP_VERSION}.apk"
+          cp "$APK_SRC" "release-dist/${OUT_APK}"
+          (
+            cd release-dist
+            sha256sum "$OUT_APK" > NuvioTV-SHA256SUMS.txt
+            ls -lh "$OUT_APK" NuvioTV-SHA256SUMS.txt
+            cat NuvioTV-SHA256SUMS.txt
+          )
+
+      - name: Upload APK and checksum artifacts
         uses: actions/upload-artifact@v4
         with:
           name: NuvioTV-AndroidTV-APK
-          path: apps/nuvio-android-tv/app/build/outputs/apk/release/*.apk
+          path: |
+            release-dist/NuvioTV_*.apk
+            release-dist/NuvioTV-SHA256SUMS.txt
+          if-no-files-found: error
 
-      - name: Attach APK to GitHub Release on tag push
+      - name: Attach APK and checksums to GitHub Release on tag push
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: apps/nuvio-android-tv/app/build/outputs/apk/release/*.apk
+          fail_on_unmatched_files: true
+          files: |
+            release-dist/NuvioTV_*.apk
+            release-dist/NuvioTV-SHA256SUMS.txt

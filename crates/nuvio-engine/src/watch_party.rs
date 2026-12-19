@@ -18,6 +18,9 @@ use tokio_tungstenite::tungstenite::Message as ClientWsMessage;
 
 use crate::error::{EngineError, EngineResult};
 
+const MAX_CHAT_CHARS: usize = 500;
+const MAX_PEERS_PER_ROOM: usize = 32;
+
 fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -308,7 +311,7 @@ impl WatchPartyManager {
 
     /// Sends a chat message to the active Watch Party room.
     pub async fn send_chat(&self, text: String) -> EngineResult<()> {
-        let trimmed = text.trim();
+        let trimmed: String = text.trim().chars().take(MAX_CHAT_CHARS).collect();
         if trimmed.is_empty() {
             return Ok(());
         }
@@ -321,7 +324,7 @@ impl WatchPartyManager {
             room_code,
             sender_id: active.status.client_id.clone(),
             sender_name: active.status.nickname.clone(),
-            text: trimmed.to_string(),
+            text: trimmed,
             ts_ms: now_ms(),
         };
         active
@@ -602,26 +605,52 @@ async fn handle_host_socket(socket: WebSocket, hub: HostHub) {
                 } else {
                     clean_nick
                 };
-                let (peer_count, last_state, existing_peers) = {
+                let clean_client_id: String = client_id.trim().chars().take(64).collect();
+                if clean_client_id.is_empty() {
+                    if let Ok(err_json) = serde_json::to_string(&WatchPartyWireMessage::Error {
+                        message: "client_id cannot be empty".to_string(),
+                    }) {
+                        let _ = peer_tx.send(err_json);
+                    }
+                    continue;
+                }
+                let join_result = {
                     let mut rooms = hub.rooms.write().await;
                     let room = rooms.entry(code.clone()).or_default();
-                    room.peers
-                        .insert(client_id.clone(), (clean_nick.clone(), peer_tx.clone()));
-                    let count = room.peers.len();
-                    let recipients = room
-                        .peers
-                        .iter()
-                        .filter(|(id, _)| *id != &client_id)
-                        .map(|(_, (_, tx))| tx.clone())
-                        .collect::<Vec<_>>();
-                    (count, room.last_state.clone(), recipients)
+                    if room.peers.contains_key(&clean_client_id) {
+                        Err("client_id is already in use in this room".to_string())
+                    } else if room.peers.len() >= MAX_PEERS_PER_ROOM {
+                        Err("Watch Party room is full".to_string())
+                    } else {
+                        room.peers
+                            .insert(clean_client_id.clone(), (clean_nick.clone(), peer_tx.clone()));
+                        let count = room.peers.len();
+                        let recipients = room
+                            .peers
+                            .iter()
+                            .filter(|(id, _)| *id != &clean_client_id)
+                            .map(|(_, (_, tx))| tx.clone())
+                            .collect::<Vec<_>>();
+                        Ok((count, room.last_state.clone(), recipients))
+                    }
+                };
+                let (peer_count, last_state, existing_peers) = match join_result {
+                    Ok(ok) => ok,
+                    Err(message) => {
+                        if let Ok(err_json) =
+                            serde_json::to_string(&WatchPartyWireMessage::Error { message })
+                        {
+                            let _ = peer_tx.send(err_json);
+                        }
+                        continue;
+                    }
                 };
 
-                joined = Some((code.clone(), client_id.clone(), clean_nick.clone()));
+                joined = Some((code.clone(), clean_client_id.clone(), clean_nick.clone()));
 
                 if let Ok(welcome_json) = serde_json::to_string(&WatchPartyWireMessage::Welcome {
                     room_code: code.clone(),
-                    client_id: client_id.clone(),
+                    client_id: clean_client_id,
                     peer_count,
                     state: last_state,
                 }) {
@@ -671,6 +700,10 @@ async fn handle_host_socket(socket: WebSocket, hub: HostHub) {
                 let Some((ref code, ref client_id, ref nick)) = joined else {
                     continue;
                 };
+                let capped_text: String = text.trim().chars().take(MAX_CHAT_CHARS).collect();
+                if capped_text.is_empty() {
+                    continue;
+                }
                 let recipients = {
                     let rooms = hub.rooms.read().await;
                     rooms
@@ -687,7 +720,7 @@ async fn handle_host_socket(socket: WebSocket, hub: HostHub) {
                     room_code: code.clone(),
                     sender_id: client_id.clone(),
                     sender_name: nick.clone(),
-                    text,
+                    text: capped_text,
                     ts_ms,
                 }) {
                     for tx in recipients {

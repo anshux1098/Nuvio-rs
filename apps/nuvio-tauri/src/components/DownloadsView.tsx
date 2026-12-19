@@ -6,10 +6,12 @@ import type {
   LocalMediaPlayResult,
   OfflineDownloadRecord,
   PlayerLaunchTarget,
+  WatchProgressEntry,
 } from "../types/stremio";
 import { optimizeImageUrl } from "../utils/imageUrl";
 
 interface DownloadsViewProps {
+  continueWatching?: WatchProgressEntry[];
   onPlayTarget: (target: PlayerLaunchTarget) => void;
 }
 
@@ -46,7 +48,7 @@ function statusPillClasses(status: string): string {
   }
 }
 
-export function DownloadsView({ onPlayTarget }: DownloadsViewProps) {
+export function DownloadsView({ continueWatching = [], onPlayTarget }: DownloadsViewProps) {
   const [snapshot, setSnapshot] = useState<DownloadsSnapshotDto | null>(null);
   const [loading, setLoading] = useState(true);
   const [filter, setFilter] = useState<DownloadFilter>("all");
@@ -149,6 +151,14 @@ export function DownloadsView({ onPlayTarget }: DownloadsViewProps) {
     setError(null);
     try {
       const local = await invoke<LocalMediaPlayResult>("downloads_play", { id: item.id });
+      const savedProgress = continueWatching.find(
+        (cw) =>
+          cw.content_id === item.content_id &&
+          (cw.video_id === item.video_id ||
+            (item.season_number !== null &&
+              cw.season_number === item.season_number &&
+              cw.episode_number === item.episode_number))
+      );
       onPlayTarget({
         url: local.stream_url,
         headers: null,
@@ -167,7 +177,7 @@ export function DownloadsView({ onPlayTarget }: DownloadsViewProps) {
         seasonNumber: item.season_number,
         episodeNumber: item.episode_number,
         episodeTitle: item.episode_title,
-        resumePositionMs: 0,
+        resumePositionMs: savedProgress?.position_ms ?? 0,
       });
     } catch (err) {
       setError(String(err));
@@ -189,7 +199,7 @@ export function DownloadsView({ onPlayTarget }: DownloadsViewProps) {
     snapshot?.items.filter((i) => i.status === "completed").length ?? 0;
 
   return (
-    <div className="mx-auto max-w-6xl space-y-6 px-10 pb-24 pt-20">
+    <div className="mx-auto max-w-6xl space-y-6 px-10 pb-24 pt-16">
       <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
           <h1 className="text-3xl font-bold tracking-tight text-white">Offline Downloads</h1>

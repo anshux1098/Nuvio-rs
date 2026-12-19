@@ -136,32 +136,46 @@ impl AddonAggregator {
 
         let mut results = Vec::new();
         while let Some(joined) = join_set.join_next().await {
-            if let Ok((
-                sort_order,
-                idx,
-                addon_id,
-                addon_name,
-                manifest_url,
-                catalog_id,
-                catalog_name,
-                media_type,
-                Ok(cat_res),
-            )) = joined
-            {
-                if !cat_res.metas.is_empty() {
-                    results.push((
-                        sort_order,
-                        idx,
-                        SearchAddonGroup {
-                            addon_id,
-                            addon_name,
-                            manifest_url,
-                            catalog_id,
-                            catalog_name,
-                            media_type,
-                            metas: cat_res.metas,
-                        },
-                    ));
+            match joined {
+                Ok((
+                    sort_order,
+                    idx,
+                    addon_id,
+                    addon_name,
+                    manifest_url,
+                    catalog_id,
+                    catalog_name,
+                    media_type,
+                    Ok(cat_res),
+                )) => {
+                    if !cat_res.metas.is_empty() {
+                        results.push((
+                            sort_order,
+                            idx,
+                            SearchAddonGroup {
+                                addon_id,
+                                addon_name,
+                                manifest_url,
+                                catalog_id,
+                                catalog_name,
+                                media_type,
+                                metas: cat_res.metas,
+                            },
+                        ));
+                    }
+                }
+                Ok((_, _, addon_id, addon_name, manifest_url, catalog_id, _, _, Err(err))) => {
+                    tracing::warn!(
+                        addon_id = %addon_id,
+                        addon_name = %addon_name,
+                        manifest_url = %manifest_url,
+                        catalog_id = %catalog_id,
+                        error = %err,
+                        "Addon search catalog request failed"
+                    );
+                }
+                Err(join_err) => {
+                    tracing::warn!(error = %join_err, "Addon search task panicked or was cancelled");
                 }
             }
         }
@@ -249,26 +263,40 @@ impl AddonAggregator {
 
         let mut buffered: Vec<(i32, usize, AddonStreamGroup)> = Vec::new();
         while let Some(joined) = join_set.join_next().await {
-            if let Ok((order, idx, addon_id, addon_name, manifest_url, Ok(stream_res))) = joined {
-                if !stream_res.streams.is_empty() {
-                    let mut scored: Vec<ScoredStreamItem> = stream_res
-                        .streams
-                        .into_iter()
-                        .map(|stream| {
-                            let score = score_stream(&stream);
-                            ScoredStreamItem { stream, score }
-                        })
-                        .collect();
-                    scored.sort_by_key(|s| Reverse(s.score.score));
+            match joined {
+                Ok((order, idx, addon_id, addon_name, manifest_url, Ok(stream_res))) => {
+                    if !stream_res.streams.is_empty() {
+                        let mut scored: Vec<ScoredStreamItem> = stream_res
+                            .streams
+                            .into_iter()
+                            .map(|stream| {
+                                let score = score_stream(&stream);
+                                ScoredStreamItem { stream, score }
+                            })
+                            .collect();
+                        scored.sort_by_key(|s| Reverse(s.score.score));
 
-                    let group = AddonStreamGroup {
-                        addon_id,
-                        addon_name,
-                        manifest_url,
-                        streams: scored,
-                    };
-                    on_group(group.clone());
-                    buffered.push((order, idx, group));
+                        let group = AddonStreamGroup {
+                            addon_id,
+                            addon_name,
+                            manifest_url,
+                            streams: scored,
+                        };
+                        on_group(group.clone());
+                        buffered.push((order, idx, group));
+                    }
+                }
+                Ok((_, _, addon_id, addon_name, manifest_url, Err(err))) => {
+                    tracing::warn!(
+                        addon_id = %addon_id,
+                        addon_name = %addon_name,
+                        manifest_url = %manifest_url,
+                        error = %err,
+                        "Addon stream request failed"
+                    );
+                }
+                Err(join_err) => {
+                    tracing::warn!(error = %join_err, "Addon stream task panicked or was cancelled");
                 }
             }
         }
@@ -323,18 +351,32 @@ impl AddonAggregator {
 
         let mut groups = Vec::new();
         while let Some(joined) = join_set.join_next().await {
-            if let Ok((order, idx, addon_id, addon_name, manifest_url, Ok(sub_res))) = joined {
-                if !sub_res.subtitles.is_empty() {
-                    groups.push((
-                        order,
-                        idx,
-                        AddonSubtitleGroup {
-                            addon_id,
-                            addon_name,
-                            manifest_url,
-                            subtitles: sub_res.subtitles,
-                        },
-                    ));
+            match joined {
+                Ok((order, idx, addon_id, addon_name, manifest_url, Ok(sub_res))) => {
+                    if !sub_res.subtitles.is_empty() {
+                        groups.push((
+                            order,
+                            idx,
+                            AddonSubtitleGroup {
+                                addon_id,
+                                addon_name,
+                                manifest_url,
+                                subtitles: sub_res.subtitles,
+                            },
+                        ));
+                    }
+                }
+                Ok((_, _, addon_id, addon_name, manifest_url, Err(err))) => {
+                    tracing::warn!(
+                        addon_id = %addon_id,
+                        addon_name = %addon_name,
+                        manifest_url = %manifest_url,
+                        error = %err,
+                        "Addon subtitle request failed"
+                    );
+                }
+                Err(join_err) => {
+                    tracing::warn!(error = %join_err, "Addon subtitle task panicked or was cancelled");
                 }
             }
         }

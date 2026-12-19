@@ -24,15 +24,11 @@ interface TitlebarProps {
   onCreateProfile: (name: string) => Promise<void>;
 }
 
-const NAV_ITEMS: { id: NavTab; label: string }[] = [
+const PRIMARY_NAV_ITEMS: { id: NavTab; label: string }[] = [
   { id: "home", label: "Home" },
   { id: "discover", label: "Discover" },
-  { id: "calendar", label: "Calendar" },
-  { id: "search", label: "Search" },
   { id: "library", label: "Library" },
   { id: "downloads", label: "Downloads" },
-  { id: "addons", label: "Addons" },
-  { id: "settings", label: "Settings" },
 ];
 
 export function Titlebar({
@@ -79,8 +75,18 @@ export function Titlebar({
         setCreatingProfile(false);
       }
     };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setProfileMenuOpen(false);
+        setCreatingProfile(false);
+      }
+    };
     window.addEventListener("mousedown", onDocClick);
-    return () => window.removeEventListener("mousedown", onDocClick);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("mousedown", onDocClick);
+      window.removeEventListener("keydown", onKeyDown);
+    };
   }, [profileMenuOpen]);
 
   const handleMinimize = async () => {
@@ -155,19 +161,23 @@ export function Titlebar({
         )}
       </div>
 
-      {/* Center: Floating Liquid Glass Pill Navbar */}
+      {/* Center: Floating Liquid Glass Pill Navbar (4 core destinations) */}
       <nav
         aria-label="Primary navigation"
         className="apple-glass flex items-center gap-0.5 rounded-full p-0.5"
       >
-        {NAV_ITEMS.map((item) => {
-          const active = !inDetail && activeTab === item.id;
+        {PRIMARY_NAV_ITEMS.map((item) => {
+          const active =
+            !inDetail &&
+            (activeTab === item.id ||
+              (item.id === "library" && activeTab === "calendar"));
           return (
             <button
               key={item.id}
               type="button"
+              aria-current={active ? "page" : undefined}
               onClick={() => onSelectTab(item.id)}
-              className={`rounded-full px-3.5 py-1 text-xs font-medium transition-all duration-200 ${
+              className={`rounded-full px-4 py-1 text-xs font-medium transition-all duration-200 ${
                 active
                   ? "bg-white text-[#08090C] shadow-sm"
                   : "text-white/70 hover:bg-white/[0.08] hover:text-white"
@@ -179,8 +189,89 @@ export function Titlebar({
         })}
       </nav>
 
-      {/* Right: Profile Switcher Pill + Native Windows 11 Caption Buttons */}
-      <div className="flex h-full items-center gap-1.5" data-tauri-drag-region>
+      {/* Right: Compact utility buttons + Profile Switcher + Native Windows 11 Caption Buttons */}
+      <div className="flex h-full items-center gap-1" data-tauri-drag-region>
+        <div className="mr-1 flex items-center gap-0.5">
+          <button
+            type="button"
+            aria-label="Search (Ctrl+K)"
+            title="Search (Ctrl+K)"
+            aria-current={!inDetail && activeTab === "search" ? "page" : undefined}
+            onClick={() => onSelectTab("search")}
+            className={`flex h-7 w-7 items-center justify-center rounded-full transition ${
+              !inDetail && activeTab === "search"
+                ? "bg-white text-[#08090C]"
+                : "text-white/70 hover:bg-white/[0.1] hover:text-white"
+            }`}
+          >
+            <svg
+              width="14"
+              height="14"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            >
+              <circle cx="11" cy="11" r="7" />
+              <line x1="20" y1="20" x2="16.2" y2="16.2" />
+            </svg>
+          </button>
+          <button
+            type="button"
+            aria-label="Addons"
+            title="Addons"
+            aria-current={!inDetail && activeTab === "addons" ? "page" : undefined}
+            onClick={() => onSelectTab("addons")}
+            className={`flex h-7 w-7 items-center justify-center rounded-full transition ${
+              !inDetail && activeTab === "addons"
+                ? "bg-white text-[#08090C]"
+                : "text-white/70 hover:bg-white/[0.1] hover:text-white"
+            }`}
+          >
+            <svg
+              width="14"
+              height="14"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            >
+              <path d="M12 2L3 7v10l9 5 9-5V7l-9-5z" />
+              <path d="M12 22V12" />
+              <path d="M3 7l9 5 9-5" />
+            </svg>
+          </button>
+          <button
+            type="button"
+            aria-label="Settings"
+            title="Settings"
+            aria-current={!inDetail && activeTab === "settings" ? "page" : undefined}
+            onClick={() => onSelectTab("settings")}
+            className={`flex h-7 w-7 items-center justify-center rounded-full transition ${
+              !inDetail && activeTab === "settings"
+                ? "bg-white text-[#08090C]"
+                : "text-white/70 hover:bg-white/[0.1] hover:text-white"
+            }`}
+          >
+            <svg
+              width="14"
+              height="14"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            >
+              <circle cx="12" cy="12" r="3" />
+              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+            </svg>
+          </button>
+        </div>
         {activeProfile && (
           <div className="relative mr-1" ref={menuRef}>
             <button

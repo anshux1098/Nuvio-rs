@@ -1,10 +1,6 @@
-//! Async player controller trait and desktop aspect-ratio mapping.
+//! Desktop aspect-ratio mapping for libmpv playback.
 
-use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-
-use crate::error::PlayerResult;
-use crate::tracks::{MediaTrack, TrackKind};
 
 /// Aspect ratio scaling modes for desktop video presentation (`Fit` -> `Zoom` -> `Stretch`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -34,17 +30,6 @@ impl AspectMode {
             Self::Stretch => Self::Fit,
         }
     }
-}
-
-/// Abstract playback controller implemented by libmpv in playback phases.
-#[async_trait]
-pub trait PlayerController: Send + Sync {
-    async fn load_url(&self, url: &str, start_position_ms: i64) -> PlayerResult<()>;
-    async fn set_paused(&self, paused: bool) -> PlayerResult<()>;
-    async fn seek_ms(&self, position_ms: i64) -> PlayerResult<()>;
-    async fn list_tracks(&self) -> PlayerResult<Vec<MediaTrack>>;
-    async fn select_track(&self, kind: TrackKind, track_id: Option<i64>) -> PlayerResult<()>;
-    async fn set_aspect_mode(&self, mode: AspectMode) -> PlayerResult<()>;
 }
 
 #[cfg(test)]

@@ -83,17 +83,6 @@ select {
   transition: background 450ms var(--ease-apple), opacity 400ms var(--ease-apple);
 }
 
-/* Legacy subtle hover utility */
-.apple-card-hover {
-  transition: transform 280ms var(--ease-apple), box-shadow 280ms var(--ease-apple), border-color 240ms var(--ease-apple);
-}
-
-.apple-card-hover:hover,
-.apple-card-hover:focus-visible {
-  transform: scale(1.04);
-  box-shadow: 0 20px 40px -12px rgba(0, 0, 0, 0.72);
-}
-
 /* tvOS 3D Parallax Card (zero permanent will-change; promoted only when active) */
 .tvos-card {
   --rx: 0deg;

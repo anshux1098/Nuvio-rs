@@ -1,11 +1,13 @@
 package com.nuvio.tv
 
-import com.nuvio.tv.player.PictureAdjustments
-import com.nuvio.tv.player.PictureEffectsController
+import com.nuvio.tv.player.DelayAudioProcessor
+import com.nuvio.tv.player.DolbyVisionSafeCodecSelector
 import com.nuvio.tv.player.SecondarySubtitleHelper
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.ByteArrayInputStream
 
 class NuvioPlayerUnitTests {
 
@@ -30,11 +32,34 @@ class NuvioPlayerUnitTests {
     }
 
     @Test
-    fun pictureEffectsSkipNeutralAndEmitWhenAdjusted() {
-        assertTrue(PictureEffectsController.buildEffects(PictureAdjustments()).isEmpty())
-        val active = PictureEffectsController.buildEffects(
-            PictureAdjustments(brightness = 10, contrast = 15, saturation = -10, gamma = 5)
-        )
-        assertEquals(3, active.size)
+    fun secondarySubtitleBodyCapRejectsOversizedPayload() {
+        val small = ByteArrayInputStream("ok".toByteArray(Charsets.UTF_8))
+        assertEquals("ok", SecondarySubtitleHelper.readBodyCapped(small, 2))
+
+        val oversized = ByteArrayInputStream("toolarge".toByteArray(Charsets.UTF_8))
+        assertEquals("", SecondarySubtitleHelper.readBodyCapped(oversized, 4))
+    }
+
+    @Test
+    fun dolbyVisionProfile7DetectionExcludesProfile5() {
+        assertTrue(DolbyVisionSafeCodecSelector.isDolbyVisionProfile7("dvhe.07.06"))
+        assertTrue(DolbyVisionSafeCodecSelector.isDolbyVisionProfile7("DVH1.07.06"))
+        assertFalse(DolbyVisionSafeCodecSelector.isDolbyVisionProfile7("dvhe.05.06"))
+        assertFalse(DolbyVisionSafeCodecSelector.isDolbyVisionProfile7("dvh1.05.06"))
+        assertFalse(DolbyVisionSafeCodecSelector.isDolbyVisionProfile7("dvhe.08.06"))
+        assertFalse(DolbyVisionSafeCodecSelector.isDolbyVisionProfile7(null))
+    }
+
+    @Test
+    fun delayAudioProcessorTracksClampedDelay() {
+        val processor = DelayAudioProcessor()
+        processor.setDelayMs(200L)
+        assertEquals(200L, processor.getDelayMs())
+        processor.setDelayMs(100L)
+        assertEquals(100L, processor.getDelayMs())
+        processor.setDelayMs(5_000L)
+        assertEquals(2_000L, processor.getDelayMs())
+        processor.setDelayMs(-5_000L)
+        assertEquals(-2_000L, processor.getDelayMs())
     }
 }

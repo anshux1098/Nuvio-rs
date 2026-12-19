@@ -505,7 +505,7 @@ export function DetailView({
 
     const startFetch = async () => {
       try {
-        unlisten = await listen<StreamsChunkPayload>("nuvio://streams-chunk", (event) => {
+        const fn = await listen<StreamsChunkPayload>("nuvio://streams-chunk", (event) => {
           if (cancelled || event.payload.request_id !== requestId) return;
           const chunk = event.payload.group;
           setStreamGroups((prev) => {
@@ -516,6 +516,11 @@ export function DetailView({
           });
           setLoadingStreams(false);
         });
+        if (cancelled) {
+          fn();
+          return;
+        }
+        unlisten = fn;
       } catch {
         // Ignore event listener errors outside Tauri runtime
       }
@@ -1007,32 +1012,10 @@ export function DetailView({
   }
 
   const backdropUrl = optimizeImageUrl(meta.background ?? meta.poster, "backdrop");
-  const ambientGlowUrl = optimizeImageUrl(meta.background ?? meta.poster, "poster");
   const logoUrl = !logoFailed ? optimizeImageUrl(meta.logo, "logo") : null;
 
   return (
     <div ref={detailContainerRef} className="relative space-y-10 pb-16">
-      {/* Lightweight CSS ambient backdrop glow behind the detail fold */}
-      {ambientGlowUrl && (
-        <div
-          aria-hidden="true"
-          className="pointer-events-none absolute inset-x-0 top-0 h-[76vh] overflow-hidden opacity-30"
-        >
-          <img
-            src={ambientGlowUrl}
-            alt=""
-            decoding="async"
-            className="h-full w-full scale-110 object-cover blur-3xl saturate-150"
-          />
-          <div
-            className="absolute inset-0"
-            style={{
-              background: "linear-gradient(to bottom, transparent 22%, #08090C 100%)",
-            }}
-          />
-        </div>
-      )}
-
       {/* Full-Bleed 62vh Backdrop Header */}
       <section className="relative flex min-h-[460px] h-[62vh] w-full items-end overflow-hidden bg-[#08090C]">
         {backdropUrl && (

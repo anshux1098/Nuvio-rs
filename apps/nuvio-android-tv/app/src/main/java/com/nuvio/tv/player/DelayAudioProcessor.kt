@@ -16,18 +16,29 @@ import kotlin.math.roundToLong
 @OptIn(UnstableApi::class)
 class DelayAudioProcessor : BaseAudioProcessor() {
 
+    private val lock = Any()
+
     @Volatile
     private var delayMs: Long = 0L
 
+    @Volatile
     private var bytesPerFrame: Int = 4
-    private var pendingSilenceBytes: Long = 0L
-    private var pendingDropBytes: Long = 0L
+
+    // Positive = silence bytes to insert, negative = input bytes to drop.
+    private var pendingOffsetBytes: Long = 0L
 
     fun setDelayMs(ms: Long) {
         val clamped = ms.coerceIn(-2_000L, 2_000L)
-        if (delayMs != clamped) {
-            delayMs = clamped
-            recomputeByteOffsets(inputAudioFormat)
+        synchronized(lock) {
+            if (delayMs != clamped) {
+                val deltaMs = clamped - delayMs
+                delayMs = clamped
+                val format = inputAudioFormat
+                if (format.sampleRate > 0) {
+                    val deltaFrames = ((deltaMs / 1000.0) * format.sampleRate).roundToLong()
+                    pendingOffsetBytes += deltaFrames * bytesPerFrame
+                }
+            }
         }
     }
 
@@ -41,35 +52,38 @@ class DelayAudioProcessor : BaseAudioProcessor() {
             return AudioProcessor.AudioFormat.NOT_SET
         }
         val bytesPerSample = if (inputAudioFormat.encoding == C.ENCODING_PCM_FLOAT) 4 else 2
-        bytesPerFrame = (inputAudioFormat.channelCount * bytesPerSample).coerceAtLeast(2)
-        recomputeByteOffsets(inputAudioFormat)
+        val bpf = (inputAudioFormat.channelCount * bytesPerSample).coerceAtLeast(2)
+        synchronized(lock) {
+            bytesPerFrame = bpf
+            recomputeAbsoluteOffsetLocked(inputAudioFormat)
+        }
         return inputAudioFormat
     }
 
-    private fun recomputeByteOffsets(format: AudioProcessor.AudioFormat) {
+    private fun recomputeAbsoluteOffsetLocked(format: AudioProcessor.AudioFormat) {
         if (format.sampleRate <= 0 || delayMs == 0L) {
-            pendingSilenceBytes = 0L
-            pendingDropBytes = 0L
+            pendingOffsetBytes = 0L
             return
         }
         val frames = ((abs(delayMs) / 1000.0) * format.sampleRate).roundToLong()
         val totalBytes = frames * bytesPerFrame
-        if (delayMs > 0L) {
-            pendingSilenceBytes = totalBytes
-            pendingDropBytes = 0L
-        } else {
-            pendingSilenceBytes = 0L
-            pendingDropBytes = totalBytes
-        }
+        pendingOffsetBytes = if (delayMs > 0L) totalBytes else -totalBytes
     }
 
     override fun queueInput(inputBuffer: ByteBuffer) {
         val remaining = inputBuffer.remaining()
         if (remaining == 0) return
 
-        if (pendingSilenceBytes > 0L) {
-            val chunk = minOf(pendingSilenceBytes, 16_384L).toInt()
-            val alignedChunk = (chunk / bytesPerFrame) * bytesPerFrame
+        val bpf: Int
+        val offsetBytes: Long
+        synchronized(lock) {
+            bpf = bytesPerFrame
+            offsetBytes = pendingOffsetBytes
+        }
+
+        if (offsetBytes > 0L) {
+            val chunk = minOf(offsetBytes, 16_384L).toInt()
+            val alignedChunk = (chunk / bpf) * bpf
             if (alignedChunk > 0) {
                 val out = replaceOutputBuffer(alignedChunk + remaining)
                 for (i in 0 until alignedChunk) {
@@ -77,17 +91,21 @@ class DelayAudioProcessor : BaseAudioProcessor() {
                 }
                 out.put(inputBuffer)
                 out.flip()
-                pendingSilenceBytes -= alignedChunk
+                synchronized(lock) {
+                    pendingOffsetBytes -= alignedChunk
+                }
                 return
             }
         }
 
-        if (pendingDropBytes > 0L) {
-            val skip = minOf(pendingDropBytes, remaining.toLong()).toInt()
-            val alignedSkip = (skip / bytesPerFrame) * bytesPerFrame
+        if (offsetBytes < 0L) {
+            val skip = minOf(-offsetBytes, remaining.toLong()).toInt()
+            val alignedSkip = (skip / bpf) * bpf
             if (alignedSkip > 0) {
                 inputBuffer.position(inputBuffer.position() + alignedSkip)
-                pendingDropBytes -= alignedSkip
+                synchronized(lock) {
+                    pendingOffsetBytes += alignedSkip
+                }
             }
             val left = inputBuffer.remaining()
             if (left == 0) return
@@ -103,11 +121,14 @@ class DelayAudioProcessor : BaseAudioProcessor() {
     }
 
     override fun onFlush() {
-        recomputeByteOffsets(inputAudioFormat)
+        synchronized(lock) {
+            recomputeAbsoluteOffsetLocked(inputAudioFormat)
+        }
     }
 
     override fun onReset() {
-        pendingSilenceBytes = 0L
-        pendingDropBytes = 0L
+        synchronized(lock) {
+            pendingOffsetBytes = 0L
+        }
     }
 }

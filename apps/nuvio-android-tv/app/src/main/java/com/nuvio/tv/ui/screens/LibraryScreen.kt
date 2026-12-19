@@ -73,7 +73,10 @@ fun LibraryScreen(app: NuvioAppState) {
                     text = "Open USB / Local Video",
                     leadingIcon = { Icon(Icons.Default.FolderOpen, null) },
                     primary = true,
-                    onClick = { openLocalMediaLauncher.launch(arrayOf("video/*", "*/*")) },
+                    onClick = {
+                        runCatching { openLocalMediaLauncher.launch(arrayOf("video/*", "*/*")) }
+                            .onFailure { app.showToast("No file picker available on this device") }
+                    },
                 )
                 TvActionButton(
                     text = "Play URL via QR",
@@ -106,7 +109,7 @@ fun LibraryScreen(app: NuvioAppState) {
                 contentPadding = PaddingValues(bottom = 32.dp),
                 modifier = Modifier.weight(1f),
             ) {
-                items(filtered, key = { it.itemKey }) { item ->
+                items(filtered.distinctBy { it.itemKey }, key = { it.itemKey }) { item ->
                     TvPosterCard(
                         title = item.name,
                         subtitle = item.releaseInfo ?: item.contentType.uppercase(),

@@ -99,7 +99,7 @@ impl DiskImageCacheResolver {
     fn new(db: StorageDatabase, cache_dir: PathBuf) -> Self {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(15))
-            .redirect(reqwest::redirect::Policy::limited(5))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         Self {
@@ -109,6 +109,106 @@ impl DiskImageCacheResolver {
             in_flight: Mutex::new(HashMap::new()),
         }
     }
+}
+
+fn is_disallowed_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || v4.is_documentation()
+                // CGNAT 100.64.0.0/10
+                || (v4.octets()[0] == 100 && (64..=127).contains(&v4.octets()[1]))
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_disallowed_ip(std::net::IpAddr::V4(mapped));
+            }
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                // Unique local fc00::/7
+                || (v6.segments()[0] & 0xfe00) == 0xfc00
+                // Link-local fe80::/10
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+async fn validate_public_image_url(raw_url: &str) -> EngineResult<Url> {
+    let parsed = Url::parse(raw_url.trim())
+        .map_err(|e| EngineError::Resolution(format!("invalid image url: {e}")))?;
+    let scheme = parsed.scheme();
+    if (scheme != "http" && scheme != "https") || !parsed.has_host() {
+        return Err(EngineError::Resolution(
+            "image url must be http or https".to_string(),
+        ));
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| EngineError::Resolution("image url missing host".to_string()))?;
+    let lower_host = host.trim_end_matches('.').to_ascii_lowercase();
+    if lower_host == "localhost" || lower_host.ends_with(".localhost") {
+        return Err(EngineError::Resolution(
+            "blocked private or loopback image host".to_string(),
+        ));
+    }
+    let unbracketed = lower_host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(&lower_host);
+    if let Ok(ip) = unbracketed.parse::<std::net::IpAddr>() {
+        if is_disallowed_ip(ip) {
+            return Err(EngineError::Resolution(
+                "blocked private or loopback image address".to_string(),
+            ));
+        }
+        return Ok(parsed);
+    }
+    let port = parsed.port_or_known_default().unwrap_or(80);
+    if let Ok(addrs) = tokio::net::lookup_host((unbracketed, port)).await {
+        for addr in addrs {
+            if is_disallowed_ip(addr.ip()) {
+                return Err(EngineError::Resolution(
+                    "blocked private or loopback image DNS target".to_string(),
+                ));
+            }
+        }
+    }
+    Ok(parsed)
+}
+
+fn evict_oldest_half<V>(map: &mut HashMap<String, (Instant, V)>, max_entries: usize) {
+    if map.len() <= max_entries {
+        return;
+    }
+    let mut by_age: Vec<(String, Instant)> =
+        map.iter().map(|(k, (t, _))| (k.clone(), *t)).collect();
+    by_age.sort_by_key(|(_, t)| *t);
+    let remove_count = map.len() / 2;
+    for (k, _) in by_age.into_iter().take(remove_count) {
+        map.remove(&k);
+    }
+}
+
+fn is_path_within_dir(target: &Path, base_dir: &Path) -> bool {
+    let Ok(canon_base) = std::fs::canonicalize(base_dir) else {
+        return false;
+    };
+    if let Ok(canon_target) = std::fs::canonicalize(target) {
+        return canon_target.starts_with(&canon_base);
+    }
+    // File may already be missing; verify parent directory stays inside downloads_dir.
+    if let Some(parent) = target.parent() {
+        if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+            return canon_parent.starts_with(&canon_base);
+        }
+    }
+    false
 }
 
 fn has_known_image_magic(bytes: &[u8]) -> bool {
@@ -141,14 +241,7 @@ fn dir_size_bytes_sync(dir: &Path) -> u64 {
 impl ImageCacheResolver for DiskImageCacheResolver {
     async fn fetch_or_get_image(&self, raw_url: &str) -> EngineResult<(Vec<u8>, String)> {
         let trimmed = raw_url.trim();
-        let parsed = Url::parse(trimmed)
-            .map_err(|e| EngineError::Resolution(format!("invalid image url: {e}")))?;
-        let scheme = parsed.scheme();
-        if (scheme != "http" && scheme != "https") || !parsed.has_host() {
-            return Err(EngineError::Resolution(
-                "image url must be http or https".to_string(),
-            ));
-        }
+        let initial_url = validate_public_image_url(trimmed).await?;
 
         let url_lock = {
             let mut map = self.in_flight.lock().await;
@@ -173,12 +266,35 @@ impl ImageCacheResolver for DiskImageCacheResolver {
             }
         }
 
-        let resp = self
-            .http
-            .get(trimmed)
-            .send()
-            .await
-            .map_err(|e| EngineError::Resolution(format!("image fetch failed: {e}")))?;
+        let mut current_url = initial_url;
+        let mut resp = None;
+        for _ in 0..=5 {
+            let r = self
+                .http
+                .get(current_url.clone())
+                .send()
+                .await
+                .map_err(|e| EngineError::Resolution(format!("image fetch failed: {e}")))?;
+            if r.status().is_redirection() {
+                let location = r
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .ok_or_else(|| {
+                        EngineError::Resolution("image redirect missing Location".to_string())
+                    })?;
+                let next_url = current_url
+                    .join(location)
+                    .map_err(|e| EngineError::Resolution(format!("invalid redirect url: {e}")))?;
+                current_url = validate_public_image_url(next_url.as_str()).await?;
+                continue;
+            }
+            resp = Some(r);
+            break;
+        }
+        let mut resp = resp.ok_or_else(|| {
+            EngineError::Resolution("image fetch exceeded redirect limit".to_string())
+        })?;
         if !resp.status().is_success() {
             return Err(EngineError::Resolution(format!(
                 "image fetch HTTP {}",
@@ -208,16 +324,22 @@ impl ImageCacheResolver for DiskImageCacheResolver {
                 )));
             }
         }
-        let bytes = resp
-            .bytes()
+        let mut vec_bytes = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
             .await
-            .map_err(|e| EngineError::Resolution(format!("image body read failed: {e}")))?;
-        if bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES {
-            return Err(EngineError::Resolution(
-                "image empty or exceeds 10 MiB cap".to_string(),
-            ));
+            .map_err(|e| EngineError::Resolution(format!("image body read failed: {e}")))?
+        {
+            if vec_bytes.len().saturating_add(chunk.len()) > MAX_IMAGE_BYTES {
+                return Err(EngineError::Resolution(
+                    "image exceeds 10 MiB cap".to_string(),
+                ));
+            }
+            vec_bytes.extend_from_slice(&chunk);
         }
-        let vec_bytes = bytes.to_vec();
+        if vec_bytes.is_empty() {
+            return Err(EngineError::Resolution("image body empty".to_string()));
+        }
         let lower_hint = mime_hint.as_deref().map(str::to_ascii_lowercase);
         if !matches!(lower_hint.as_deref(), Some(s) if s.starts_with("image/"))
             && !has_known_image_magic(&vec_bytes)
@@ -551,7 +673,7 @@ impl AppState {
         Ok(manifest)
     }
 
-    async fn active_profile_index(&self) -> Result<i32, String> {
+    pub(crate) async fn active_profile_index(&self) -> Result<i32, String> {
         ProfileRepository::new(self.db.clone())
             .get_active_profile()
             .await
@@ -726,9 +848,10 @@ async fn build_bootstrap_payload(
                     AddonWithManifest::from_manifest(addon, manifest)
                 }
                 Err(err) => {
-                    eprintln!(
-                        "[nuvio-tauri] manifest fetch failed for {}: {err}",
-                        addon.manifest_url
+                    tracing::warn!(
+                        manifest_url = %addon.manifest_url,
+                        error = %err,
+                        "[nuvio-tauri] manifest fetch failed"
                     );
                     AddonWithManifest::from_error(addon, err)
                 }
@@ -1035,9 +1158,7 @@ pub async fn catalog_fetch(
     if search.as_deref().map(str::trim).unwrap_or("").is_empty() {
         {
             let mut guard = state.catalog_cache.write().await;
-            if guard.len() > 200 {
-                guard.clear();
-            }
+            evict_oldest_half(&mut guard, 200);
             guard.insert(cache_key, (Instant::now(), res.clone()));
         }
 
@@ -1129,9 +1250,7 @@ pub async fn meta_fetch(
 
     {
         let mut guard = state.meta_cache.write().await;
-        if guard.len() > 200 {
-            guard.clear();
-        }
+        evict_oldest_half(&mut guard, 200);
         guard.insert(cache_key, (Instant::now(), res.clone()));
     }
 
@@ -2528,15 +2647,59 @@ fn parse_local_media_filename(file_name: &str) -> (String, Option<i32>, Option<i
         }
     }
 
-    // Trim trailing year/resolution noise cleanly
-    let cut_idx = words
+    // Trim trailing release/resolution noise without stripping years that belong to the title
+    // (e.g. "Blade Runner 2049" or "Blade.Runner.2049.2017.2160p.mkv").
+    let is_release_tag = |lw: &str| {
+        matches!(
+            lw,
+            "2160p"
+                | "1080p"
+                | "720p"
+                | "480p"
+                | "4k"
+                | "uhd"
+                | "hdr"
+                | "hdr10"
+                | "remux"
+                | "bluray"
+                | "bdrip"
+                | "webrip"
+                | "web-dl"
+                | "webdl"
+                | "web"
+                | "hdtv"
+                | "x264"
+                | "x265"
+                | "hevc"
+        )
+    };
+    let is_release_year = |w: &str| -> bool {
+        let stripped = w
+            .trim_start_matches('(')
+            .trim_end_matches(')')
+            .trim_start_matches('[')
+            .trim_end_matches(']');
+        if stripped.len() != 4 || !stripped.chars().all(|c| c.is_ascii_digit()) {
+            return false;
+        }
+        matches!(stripped.parse::<u32>(), Ok(1920..=2030))
+    };
+
+    let tag_cut = words
         .iter()
-        .position(|w| {
-            let lw = w.to_ascii_lowercase();
-            matches!(lw.as_str(), "2160p" | "1080p" | "720p" | "480p" | "4k" | "bluray" | "webrip" | "web")
-                || (w.len() == 4 && w.chars().all(|c| c.is_ascii_digit()) && w >= &"1920")
-        })
-        .unwrap_or(words.len());
+        .position(|w| is_release_tag(&w.to_ascii_lowercase()));
+
+    let mut cut_idx = tag_cut.unwrap_or(words.len());
+    // Strip a release year immediately preceding the first release tag (keeping earlier title numbers like 2049).
+    if let Some(tag_idx) = tag_cut {
+        if tag_idx >= 2 && is_release_year(words[tag_idx - 1]) {
+            cut_idx = tag_idx - 1;
+        }
+    } else if words.len() >= 2 && is_release_year(words[words.len() - 1]) {
+        // Without release tags, only strip a trailing release year token in 1920..=2030.
+        cut_idx = words.len() - 1;
+    }
+
     let title = if cut_idx > 0 {
         words[..cut_idx].join(" ")
     } else {
@@ -3203,8 +3366,15 @@ pub async fn downloads_pause<R: Runtime>(
     state: State<'_, AppState>,
     id: String,
 ) -> Result<Option<OfflineDownloadRecord>, String> {
-    let was_active = state.download_engine.pause(&id).await;
+    let profile_id = state.active_profile_index().await?;
     let repo = DownloadsRepository::new(state.db.clone());
+    let Some(existing) = repo.get(&id).await.map_err(|e| e.to_string())? else {
+        return Ok(None);
+    };
+    if existing.profile_id != profile_id {
+        return Err("Download does not belong to the active profile".to_string());
+    }
+    let was_active = state.download_engine.pause(&id).await;
     if !was_active {
         let updated = repo
             .update_state(
@@ -3231,12 +3401,16 @@ pub async fn downloads_resume(
     state: State<'_, AppState>,
     id: String,
 ) -> Result<OfflineDownloadRecord, String> {
+    let profile_id = state.active_profile_index().await?;
     let repo = DownloadsRepository::new(state.db.clone());
     let rec = repo
         .get(&id)
         .await
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("Download '{id}' not found"))?;
+    if rec.profile_id != profile_id {
+        return Err("Download does not belong to the active profile".to_string());
+    }
     if rec.status == DOWNLOAD_STATUS_COMPLETED {
         return Ok(rec);
     }
@@ -3281,16 +3455,37 @@ pub async fn downloads_resume(
 
 #[tauri::command]
 pub async fn downloads_remove(state: State<'_, AppState>, id: String) -> Result<bool, String> {
+    let profile_id = state.active_profile_index().await?;
+    let repo = DownloadsRepository::new(state.db.clone());
+    let Some(existing) = repo.get(&id).await.map_err(|e| e.to_string())? else {
+        return Ok(false);
+    };
+    if existing.profile_id != profile_id {
+        return Err("Download does not belong to the active profile".to_string());
+    }
     let _ = state
         .download_engine
         .pause_and_wait(&id, Duration::from_secs(2))
         .await;
-    let repo = DownloadsRepository::new(state.db.clone());
     let removed = repo.delete(&id).await.map_err(|e| e.to_string())?;
     let Some(record) = removed else {
         return Ok(false);
     };
     let path = PathBuf::from(record.file_path);
+    let downloads_dir = state.downloads_dir.clone();
+    let path_for_check = path.clone();
+    let within_downloads = tokio::task::spawn_blocking(move || {
+        is_path_within_dir(&path_for_check, &downloads_dir)
+    })
+    .await
+    .unwrap_or(false);
+    if !within_downloads {
+        tracing::warn!(
+            path = %path.display(),
+            "refused to delete download path outside downloads_dir"
+        );
+        return Ok(true);
+    }
     for _ in 0..8 {
         match tokio::fs::remove_file(&path).await {
             Ok(()) => return Ok(true),
@@ -3307,12 +3502,16 @@ pub async fn downloads_play(
     state: State<'_, AppState>,
     id: String,
 ) -> Result<LocalMediaPlayResult, String> {
+    let profile_id = state.active_profile_index().await?;
     let repo = DownloadsRepository::new(state.db.clone());
     let rec = repo
         .get(&id)
         .await
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("Download '{id}' not found"))?;
+    if rec.profile_id != profile_id {
+        return Err("Download does not belong to the active profile".to_string());
+    }
     if rec.status != DOWNLOAD_STATUS_COMPLETED {
         return Err("Download is not finished yet".to_string());
     }

@@ -10,19 +10,23 @@ import java.util.concurrent.TimeUnit
 
 object RedirectPreservingHttpDataSource {
 
+    // Shared singleton client so connection pool and dispatcher threads are reused across streams.
+    private val baseClient: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(20, TimeUnit.SECONDS)
+        .readTimeout(25, TimeUnit.SECONDS)
+        .writeTimeout(20, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(true)
+        .followRedirects(true)
+        .followSslRedirects(true)
+        .build()
+
     @OptIn(UnstableApi::class)
     fun createFactory(originUrl: String, headers: Map<String, String>): DataSource.Factory {
         val originHost = runCatching { Uri.parse(originUrl).host }.getOrNull()
         val initialHostHeaderMap = headers.filterKeys { k ->
             !k.equals("Host", ignoreCase = true) && !k.equals("Content-Length", ignoreCase = true)
         }
-        val client = OkHttpClient.Builder()
-            .connectTimeout(20, TimeUnit.SECONDS)
-            .readTimeout(25, TimeUnit.SECONDS)
-            .writeTimeout(20, TimeUnit.SECONDS)
-            .retryOnConnectionFailure(true)
-            .followRedirects(true)
-            .followSslRedirects(true)
+        val client = baseClient.newBuilder()
             .addNetworkInterceptor { chain ->
                 val req = chain.request()
                 // Strip sensitive auth/cookie headers if redirected onto a different CDN origin host
@@ -40,7 +44,7 @@ object RedirectPreservingHttpDataSource {
 
         val userAgent = initialHostHeaderMap.entries
             .firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }
-            ?.value ?: "NuvioTV/3.0 (AndroidTV)"
+            ?.value ?: "NuvioTV/4.0 (AndroidTV)"
 
         return OkHttpDataSource.Factory(client)
             .setUserAgent(userAgent)

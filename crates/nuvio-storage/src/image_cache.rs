@@ -1,6 +1,6 @@
 //! Disk-backed LRU image cache metadata index with byte-budget eviction.
 
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -46,6 +46,7 @@ impl ImageCacheRepository {
     ) -> StorageResult<Vec<String>> {
         let accessed_at = input.last_accessed_epoch_ms.unwrap_or_else(now_epoch_ms);
         let size_bytes = input.size_bytes.max(0);
+        let allowed_dir = Path::new(&input.file_path).parent().map(Path::to_path_buf);
 
         self.db
             .with_conn(move |conn| {
@@ -61,7 +62,12 @@ impl ImageCacheRepository {
                     params![input.url, input.file_path, size_bytes, accessed_at],
                 )?;
 
-                evict_lru_locked(conn, max_budget_bytes.max(0), Some(input.url.as_str()))
+                evict_lru_locked(
+                    conn,
+                    max_budget_bytes.max(0),
+                    Some(input.url.as_str()),
+                    allowed_dir.as_deref(),
+                )
             })
             .await
     }
@@ -121,16 +127,33 @@ impl ImageCacheRepository {
 
     pub async fn evict_to_budget(&self, max_budget_bytes: i64) -> StorageResult<Vec<String>> {
         self.db
-            .with_conn(move |conn| evict_lru_locked(conn, max_budget_bytes.max(0), None))
+            .with_conn(move |conn| evict_lru_locked(conn, max_budget_bytes.max(0), None, None))
             .await
     }
+}
+
+fn is_safe_evict_path(path: &Path, allowed_dir: Option<&Path>) -> bool {
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return false;
+    }
+    let Some(dir) = allowed_dir else {
+        return true;
+    };
+    if let (Ok(canon_dir), Ok(canon_path)) = (std::fs::canonicalize(dir), std::fs::canonicalize(path))
+    {
+        return canon_path.starts_with(&canon_dir);
+    }
+    path.starts_with(dir)
 }
 
 fn evict_lru_locked(
     conn: &mut rusqlite::Connection,
     max_budget_bytes: i64,
     keep_url: Option<&str>,
+    allowed_dir: Option<&Path>,
 ) -> StorageResult<Vec<String>> {
+    const EVICT_BATCH_SIZE: i64 = 64;
+
     let mut total: i64 = conn.query_row(
         "SELECT COALESCE(SUM(size_bytes), 0) FROM image_cache",
         [],
@@ -140,41 +163,80 @@ fn evict_lru_locked(
         return Ok(Vec::new());
     }
 
-    let mut stmt = conn.prepare(
-        "
-        SELECT url, file_path, size_bytes
-        FROM image_cache
-        ORDER BY last_accessed_epoch_ms ASC, url ASC
-        ",
-    )?;
-    let candidates: Vec<(String, String, i64)> = stmt
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
-        .collect::<Result<Vec<_>, _>>()?;
-    drop(stmt);
-
     let mut evicted_urls = Vec::new();
-    let mut paths_to_delete = Vec::new();
+    let mut paths_to_delete: Vec<PathBuf> = Vec::new();
     let tx = conn.transaction()?;
 
-    for (url, file_path, size_bytes) in candidates {
+    loop {
         if total <= max_budget_bytes {
             break;
         }
-        if keep_url == Some(url.as_str()) {
-            continue;
+        let batch: Vec<(String, String, i64)> = if let Some(keep) = keep_url {
+            let mut stmt = tx.prepare(
+                "
+                SELECT url, file_path, size_bytes
+                FROM image_cache
+                WHERE url != ?1
+                ORDER BY last_accessed_epoch_ms ASC, url ASC
+                LIMIT ?2
+                ",
+            )?;
+            let rows = stmt
+                .query_map(params![keep, EVICT_BATCH_SIZE], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        } else {
+            let mut stmt = tx.prepare(
+                "
+                SELECT url, file_path, size_bytes
+                FROM image_cache
+                ORDER BY last_accessed_epoch_ms ASC, url ASC
+                LIMIT ?1
+                ",
+            )?;
+            let rows = stmt
+                .query_map([EVICT_BATCH_SIZE], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+
+        if batch.is_empty() {
+            break;
         }
-        tx.execute("DELETE FROM image_cache WHERE url = ?1", [&url])?;
-        total -= size_bytes;
-        evicted_urls.push(url);
-        paths_to_delete.push(file_path);
+
+        for (url, file_path, size_bytes) in batch {
+            if total <= max_budget_bytes {
+                break;
+            }
+            tx.execute("DELETE FROM image_cache WHERE url = ?1", [&url])?;
+            total -= size_bytes;
+            evicted_urls.push(url);
+            paths_to_delete.push(PathBuf::from(file_path));
+        }
     }
 
     tx.commit()?;
 
-    for file_path in paths_to_delete {
-        let path = Path::new(&file_path);
+    for path in paths_to_delete {
+        if !is_safe_evict_path(&path, allowed_dir) {
+            tracing::warn!(
+                path = %path.display(),
+                "Skipped deleting evicted image cache file outside cache directory"
+            );
+            continue;
+        }
         if path.exists() {
-            let _ = std::fs::remove_file(path);
+            if let Err(err) = std::fs::remove_file(&path) {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %err,
+                    "Failed to remove evicted image cache file"
+                );
+            }
         }
     }
 

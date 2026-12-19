@@ -162,6 +162,7 @@ impl AddonClient {
             return Err(CoreError::HttpStatus {
                 status: status.as_u16(),
                 url: url.to_string(),
+                body: None,
             });
         }
         let url_str = url.to_string();

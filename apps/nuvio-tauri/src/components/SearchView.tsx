@@ -74,11 +74,11 @@ export function SearchView({ onOpenDetail }: SearchViewProps) {
       )}
 
       {loading && (
-        <div className="grid grid-cols-2 gap-6 sm:grid-cols-4 md:grid-cols-6">
+        <div className="flex flex-wrap gap-5">
           {Array.from({ length: 6 }).map((_, idx) => (
             <div
               key={idx}
-              className="aspect-[2/3] animate-pulse rounded-2xl bg-white/[0.06]"
+              className="aspect-[2/3] w-[168px] shrink-0 animate-pulse rounded-2xl bg-white/[0.06]"
             />
           ))}
         </div>

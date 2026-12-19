@@ -451,7 +451,14 @@ impl TorrentEngine {
                     .cloned()
             };
             if let Some(reused) = matching_entry {
-                if let Ok(files) = reused.handle.with_metadata(|meta| {
+                let reuse_stats = reused.handle.stats();
+                if let Some(err) = reuse_stats.error.as_deref() {
+                    tracing::warn!(
+                        info_hash = %reused.info_hash,
+                        error = %err,
+                        "Skipping season-pack handle reuse because torrent reported an error"
+                    );
+                } else if let Ok(files) = reused.handle.with_metadata(|meta| {
                     meta.file_infos
                         .iter()
                         .enumerate()
@@ -481,6 +488,16 @@ impl TorrentEngine {
                                     .map_err(|e| {
                                         EngineError::P2p(format!(
                                             "failed to switch season-pack file: {e:#}"
+                                        ))
+                                    })?;
+                            }
+                            if matches!(reuse_stats.state, librqbit::TorrentStatsState::Paused) {
+                                self.session
+                                    .unpause(&reused.handle)
+                                    .await
+                                    .map_err(|e| {
+                                        EngineError::P2p(format!(
+                                            "failed to unpause reused season-pack torrent: {e:#}"
                                         ))
                                     })?;
                             }
@@ -685,6 +702,14 @@ impl TorrentEngine {
             .insert(session_id, entry.clone());
 
         Ok(entry)
+    }
+
+    /// Returns `(file_len, file_name)` for `session_id` without opening a sequential reader.
+    pub async fn stream_metadata(&self, session_id: &str) -> Option<(u64, String)> {
+        let guard = self.active.read().await;
+        guard
+            .get(session_id)
+            .map(|entry| (entry.file_len, entry.file_name.clone()))
     }
 
     /// Opens a sequential seekable stream reader (32 MiB lookahead) for `session_id`.

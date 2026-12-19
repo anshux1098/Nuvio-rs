@@ -93,7 +93,7 @@ fun CalendarScreen(app: NuvioAppState) {
                 androidx.compose.foundation.lazy.LazyRow(
                     horizontalArrangement = Arrangement.spacedBy(14.dp),
                 ) {
-                    items(list, key = { it.videoId }) { ep ->
+                    items(list.distinctBy { it.videoId }, key = { it.videoId }) { ep ->
                         val localDate = Instant.ofEpochMilli(ep.releasedEpochMs).atZone(zone).toLocalDate()
                         TvPosterCard(
                             title = ep.seriesTitle,

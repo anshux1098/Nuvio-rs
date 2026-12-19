@@ -67,7 +67,6 @@ type ActivePopover =
   | "speed"
   | "aspect"
   | "insight"
-  | "handoff"
   | null;
 const HOLD_TO_SPEED_MS = 220;
 const HOLD_TO_SPEED_RATE = 2.0;
@@ -357,6 +356,9 @@ export function PlayerOverlay({
   const isPaused = snapshot.paused;
   const targetUrl = target.url;
   const targetHeaders = target.headers ?? null;
+  const targetHeadersKey = targetHeaders ? JSON.stringify(targetHeaders) : "";
+  const targetHeadersRef = useRef<Record<string, string> | null>(targetHeaders);
+  targetHeadersRef.current = targetHeaders;
   const targetLinkCacheKey = target.linkCacheKey ?? null;
   const targetFallbackStreams = target.fallbackStreams;
   const targetVideoId = target.videoId;
@@ -463,21 +465,21 @@ export function PlayerOverlay({
 
   const sendTraktScrobble = useCallback(
     async (action: TraktScrobbleAction, snap: PlayerSnapshot) => {
-      if (!traktConnected || !targetImdbId) return;
+      if (!traktConnected || !effectiveImdbId) return;
       try {
         await invoke("trakt_scrobble", {
           action,
           mediaType: targetContentType,
-          imdbId: targetImdbId,
-          season: targetSeason,
-          episode: targetEpisode,
+          imdbId: effectiveImdbId,
+          season: effectiveSeason,
+          episode: effectiveEpisode,
           progress: computeProgressPercent(snap),
         });
       } catch {
         // Best-effort scrobble
       }
     },
-    [targetContentType, targetEpisode, targetImdbId, targetSeason, traktConnected]
+    [effectiveEpisode, effectiveImdbId, effectiveSeason, targetContentType, traktConnected]
   );
 
   const saveTrackPreference = useCallback(
@@ -914,7 +916,7 @@ export function PlayerOverlay({
           const loaded = await sendCommand({
             type: "load_url",
             url: targetUrl,
-            headers: targetHeaders,
+            headers: targetHeadersRef.current,
           });
           if (!loaded && mounted) {
             loadingNewStreamRef.current = false;
@@ -974,9 +976,9 @@ export function PlayerOverlay({
               );
             }
             void invoke("discord_update_presence", { activity: null }).catch(() => {});
-    if (watchPartyConnectedRef.current) {
-      void invoke("watch_party_leave").catch(() => {});
-    }
+            if (watchPartyConnectedRef.current) {
+              void invoke("watch_party_leave").catch(() => {});
+            }
           }
         }, 50);
       }
@@ -986,12 +988,15 @@ export function PlayerOverlay({
     sendCommand,
     settings.graphics_profile,
     settings.hwdec_mode,
+    settings.map_dv7_to_hevc,
+    settings.nvidia_rtx_hdr_enabled,
+    settings.nvidia_rtx_super_resolution_enabled,
     target.subtitle,
     targetBackdrop,
     targetContentId,
     targetContentType,
     targetEpisodeTitle,
-    targetHeaders,
+    targetHeadersKey,
     targetLocalSessionId,
     targetP2pSessionId,
     targetPoster,
@@ -1129,10 +1134,26 @@ export function PlayerOverlay({
     }
 
     if (!trackPrefsLoaded || initialPrefsAppliedRef.current) return;
-    initialPrefsAppliedRef.current = true;
     const contentPref = savedContentTrackPref;
     const pref = savedTrackPref;
     const snap = snapshotRef.current;
+    const tracksPopulated =
+      snap.audio_tracks.length > 0 || snap.subtitle_tracks.length > 0;
+    if (!tracksPopulated) {
+      // Apply non-track style/aspect/delay immediately without locking out track selection.
+      void (async () => {
+        await sendCommand({ type: "apply_subtitle_style", style: settings.subtitle_style });
+        await sendCommand({ type: "set_aspect_mode", mode: settings.default_aspect_mode });
+        if (pref && Math.abs(pref.subtitle_delay_sec) > 0.001) {
+          await sendCommand({
+            type: "set_subtitle_delay",
+            delay_sec: pref.subtitle_delay_sec,
+          });
+        }
+      })();
+      return;
+    }
+    initialPrefsAppliedRef.current = true;
 
     void (async () => {
       await sendCommand({ type: "apply_subtitle_style", style: settings.subtitle_style });
@@ -1210,6 +1231,8 @@ export function PlayerOverlay({
     settings.preferred_audio_lang,
     settings.preferred_subtitle_lang,
     settings.subtitle_style,
+    snapshot.audio_tracks.length,
+    snapshot.subtitle_tracks.length,
     targetResumeMs,
     trackPrefsLoaded,
   ]);
@@ -1725,10 +1748,6 @@ export function PlayerOverlay({
   const trickPlayTimerRef = useRef<number | null>(null);
   const trickPlayActiveRef = useRef(false);
   const trickPlayBaseSpeedRef = useRef<number>(1.0);
-  const [handoffTargetUrl, setHandoffTargetUrl] = useState<string>(
-    () => window.localStorage.getItem("nuvio_handoff_target_url") ?? ""
-  );
-  const [handoffStatusMsg, setHandoffStatusMsg] = useState<string | null>(null);
 
   const cancelSmartRewindSubtitles = useCallback(() => {
     if (smartRewindTimerRef.current) {
@@ -1805,57 +1824,6 @@ export function PlayerOverlay({
       void sendCommand({ type: "set_speed", speed: rates[step] });
     }, 900);
   }, [sendCommand]);
-
-  const handleSendHandoff = useCallback(async () => {
-    const clean = handoffTargetUrl.trim();
-    if (!clean) {
-      setHandoffStatusMsg("Enter your TV's Handoff URL (Settings → LAN Handoff on TV)");
-      return;
-    }
-    if (
-      target.url.startsWith("http://127.0.0.1") ||
-      target.url.startsWith("http://localhost") ||
-      target.url.startsWith("file://")
-    ) {
-      setHandoffStatusMsg("P2P / local loopback streams cannot be beamed over LAN — use a direct/debrid HTTP stream.");
-      return;
-    }
-    window.localStorage.setItem("nuvio_handoff_target_url", clean);
-    setHandoffStatusMsg("Beaming playback to device...");
-    try {
-      const snap = snapshotRef.current;
-      await invoke("handoff_send", {
-        targetUrl: clean,
-        payload: {
-          url: target.url,
-          headers: target.headers ?? {},
-          title: target.title,
-          subtitle: target.subtitle ?? null,
-          contentId: target.contentId,
-          contentType: target.contentType,
-          videoId: target.videoId,
-          imdbId: target.imdbId ?? null,
-          poster: target.poster ?? null,
-          backdrop: target.backdrop ?? null,
-          seasonNumber: target.seasonNumber ?? null,
-          episodeNumber: target.episodeNumber ?? null,
-          episodeTitle: target.episodeTitle ?? null,
-          positionMs: Math.max(0, Math.round(snap.position_sec * 1000)),
-          audioLang:
-            snap.audio_tracks.find((t) => t.id === snap.active_audio_id)?.language ?? null,
-          subLang:
-            snap.subtitle_tracks.find((t) => t.id === snap.active_sub_id)?.language ?? null,
-          sentAtMs: Date.now(),
-        },
-      });
-      setHandoffStatusMsg("Beamed! Playback handed off.");
-      if (!snap.paused) {
-        void sendCommand({ type: "toggle_pause" });
-      }
-    } catch (err) {
-      setHandoffStatusMsg(typeof err === "string" ? err : "Handoff failed");
-    }
-  }, [handoffTargetUrl, sendCommand, target]);
 
   const togglePopover = useCallback(
     (which: ActivePopover) => {
@@ -2446,9 +2414,18 @@ export function PlayerOverlay({
             if (next) broadcastWatchPartySync(next, next.paused, next.position_sec);
           });
         }
+      } else if (event.code === "ArrowUp" && activePopoverRef.current === null) {
+        event.preventDefault();
+        resetIdleTimer();
+        const nextVol = Math.min(100, Math.max(0, Math.round(snapshotRef.current.volume + 5)));
+        void sendCommand({ type: "set_volume", volume: nextVol });
+        showToast(`Volume ${nextVol}%`);
       } else if (event.code === "ArrowDown" && activePopoverRef.current === null) {
         event.preventDefault();
-        togglePopover("insight");
+        resetIdleTimer();
+        const nextVol = Math.min(100, Math.max(0, Math.round(snapshotRef.current.volume - 5)));
+        void sendCommand({ type: "set_volume", volume: nextVol });
+        showToast(`Volume ${nextVol}%`);
       } else if (event.key === "m" || event.key === "M") {
         event.preventDefault();
         resetIdleTimer();
@@ -4140,7 +4117,7 @@ export function PlayerOverlay({
             </div>
 
             {!miniMode && (
-              <div className="flex flex-wrap items-center gap-2">
+              <div className="flex flex-wrap items-center justify-end gap-1.5">
               {episodesQueue.length > 0 && onReplaceTarget && (
                 <button
                   type="button"
@@ -4200,20 +4177,18 @@ export function PlayerOverlay({
                 Subtitles
               </button>
 
-              {!miniMode && (
-                <button
-                  type="button"
-                  onClick={() => togglePopover("video")}
-                  className={`rounded-full px-3.5 py-1.5 text-xs font-medium transition ${
-                    activePopover === "video"
-                      ? "bg-white text-[#08090C]"
-                      : "bg-white/[0.08] text-white/85 hover:bg-white/[0.16]"
-                  }`}
-                  title="Picture Adjustments (V)"
-                >
-                  Picture
-                </button>
-              )}
+              <button
+                type="button"
+                onClick={() => togglePopover("video")}
+                className={`rounded-full px-3.5 py-1.5 text-xs font-medium transition ${
+                  activePopover === "video"
+                    ? "bg-white text-[#08090C]"
+                    : "bg-white/[0.08] text-white/85 hover:bg-white/[0.16]"
+                }`}
+                title="Picture Adjustments (V)"
+              >
+                Picture
+              </button>
 
               {nextEpisode && onReplaceTarget && (
                 <button
@@ -4252,22 +4227,9 @@ export function PlayerOverlay({
                     ? "bg-white text-[#08090C]"
                     : "bg-white/[0.08] text-white/85 hover:bg-white/[0.16]"
                 }`}
-                title="InSight Cast & Info (Down Arrow)"
+                title="InSight Cast & Info"
               >
                 InSight
-              </button>
-
-              <button
-                type="button"
-                onClick={() => togglePopover("handoff")}
-                className={`rounded-full px-3.5 py-1.5 text-xs font-medium transition ${
-                  activePopover === "handoff"
-                    ? "bg-white text-[#08090C]"
-                    : "bg-white/[0.08] text-white/85 hover:bg-white/[0.16]"
-                }`}
-                title="Send Playback to Nuvio TV on LAN"
-              >
-                Handoff
               </button>
 
               <button
@@ -4343,7 +4305,7 @@ export function PlayerOverlay({
 
       {/* Apple TV InSight / Cast Bottom Drawer */}
       {activePopover === "insight" && !miniMode && (
-        <div className="apple-glass fixed inset-x-10 bottom-28 z-40 max-h-[46vh] overflow-y-auto rounded-3xl p-6 shadow-2xl">
+        <div className="apple-glass fixed inset-x-10 bottom-32 z-40 max-h-[46vh] overflow-y-auto rounded-2xl p-6 shadow-2xl">
           <div className="mb-3 flex items-center justify-between">
             <div>
               <p className="text-[11px] font-bold uppercase tracking-wider text-white/55">
@@ -4389,44 +4351,6 @@ export function PlayerOverlay({
             </div>
           ) : (
             <p className="text-xs text-white/55">No cast credits provided by metadata addon.</p>
-          )}
-        </div>
-      )}
-
-      {/* Cross-Device LAN Handoff Popover */}
-      {activePopover === "handoff" && !miniMode && (
-        <div className="apple-glass fixed right-8 bottom-28 z-40 w-80 space-y-3 rounded-3xl p-5 shadow-2xl">
-          <div className="flex items-center justify-between">
-            <p className="text-xs font-bold uppercase tracking-wider text-white">
-              LAN Playback Handoff
-            </p>
-            <button
-              type="button"
-              onClick={() => setActivePopover(null)}
-              className="text-xs text-white/60 hover:text-white"
-            >
-              ✕
-            </button>
-          </div>
-          <p className="text-[11px] text-white/65">
-            Beam this stream and exact timestamp to Nuvio Android TV or another Desktop on your Wi-Fi.
-          </p>
-          <input
-            type="text"
-            value={handoffTargetUrl}
-            onChange={(e) => setHandoffTargetUrl(e.target.value)}
-            placeholder="http://192.168.1.50:PORT/handoff"
-            className="w-full rounded-xl border border-white/15 bg-black/50 px-3 py-2 text-xs text-white placeholder-white/40 outline-none focus:border-white"
-          />
-          <button
-            type="button"
-            onClick={() => void handleSendHandoff()}
-            className="apple-pill-cta w-full rounded-full py-2 text-xs font-bold"
-          >
-            Beam to Device Now
-          </button>
-          {handoffStatusMsg && (
-            <p className="text-[11px] text-white/80">{handoffStatusMsg}</p>
           )}
         </div>
       )}

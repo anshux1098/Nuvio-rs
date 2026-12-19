@@ -10,6 +10,7 @@ use axum::body::Body;
 use axum::extract::{Path, Query, State};
 use axum::http::header::{
     ACCEPT_RANGES, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, HOST, RANGE,
+    X_CONTENT_TYPE_OPTIONS,
 };
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -109,8 +110,9 @@ fn validate_loopback_host(headers: &HeaderMap, expected_port: Option<u16>) -> Re
         return Ok(());
     };
     let Some(host) = headers.get(HOST).and_then(|v| v.to_str().ok()) else {
-        eprintln!(
-            "[http-bridge] 403 Forbidden: missing or non-ASCII Host header (expected port {port})"
+        tracing::warn!(
+            expected_port = port,
+            "[http-bridge] 403 Forbidden: missing or non-ASCII Host header"
         );
         return Err(StatusCode::FORBIDDEN);
     };
@@ -119,8 +121,11 @@ fn validate_loopback_host(headers: &HeaderMap, expected_port: Option<u16>) -> Re
     if host.eq_ignore_ascii_case(&expected_ip) || host.eq_ignore_ascii_case(&expected_localhost) {
         Ok(())
     } else {
-        eprintln!(
-            "[http-bridge] 403 Forbidden: rejected Host '{host}' (expected '{expected_ip}' or '{expected_localhost}')"
+        tracing::warn!(
+            host = %host,
+            expected_ip = %expected_ip,
+            expected_localhost = %expected_localhost,
+            "[http-bridge] 403 Forbidden: rejected Host header"
         );
         Err(StatusCode::FORBIDDEN)
     }
@@ -223,7 +228,7 @@ impl LocalHttpBridge {
         Router::new()
             .route("/health", get(handle_health))
             .route("/image", get(handle_image))
-            .route("/stream/{session_id}", get(handle_stream))
+            .route("/stream/{session_id}", get(handle_stream).head(handle_stream_head))
             .route("/stats/{session_id}", get(handle_stats))
             .with_state(state)
     }
@@ -306,6 +311,23 @@ fn parse_byte_range(header_value: &str, total_len: u64) -> RangeParseOutcome {
     RangeParseOutcome::Partial(start, end)
 }
 
+async fn lookup_session_meta(
+    state: &BridgeState,
+    session_id: &str,
+) -> Result<(u64, &'static str), StatusCode> {
+    if let Some(custom) = state.custom_sources.read().await.get(session_id).cloned() {
+        return Ok((custom.len(), custom.content_type()));
+    }
+    let engine = { state.torrent_engine.read().await.clone() };
+    let Some(engine) = engine else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+    let Some((total_len, file_name)) = engine.stream_metadata(session_id).await else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+    Ok((total_len, infer_video_content_type(&file_name)))
+}
+
 async fn open_session_reader(
     state: &BridgeState,
     session_id: &str,
@@ -353,6 +375,7 @@ async fn handle_image(
             if let Ok(val) = HeaderValue::from_str(&mime) {
                 resp_headers.insert(CONTENT_TYPE, val);
             }
+            resp_headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
             resp_headers.insert(
                 CACHE_CONTROL,
                 HeaderValue::from_static("public, max-age=86400"),
@@ -370,6 +393,34 @@ async fn handle_health(State(state): State<BridgeState>, headers: HeaderMap) -> 
     (StatusCode::OK, "ok").into_response()
 }
 
+async fn handle_stream_head(
+    State(state): State<BridgeState>,
+    Path(session_id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(status) = validate_loopback_host(&headers, state.expected_port) {
+        return status.into_response();
+    }
+    let (total_len, content_type) = match lookup_session_meta(&state, &session_id).await {
+        Ok(res) => res,
+        Err(status) => {
+            if status == StatusCode::NOT_FOUND {
+                let prefix: String = session_id.chars().take(8).collect();
+                tracing::warn!(session_prefix = %prefix, "[http-bridge] 404 Not Found: HEAD /stream");
+            }
+            return status.into_response();
+        }
+    };
+    let mut resp_headers = HeaderMap::new();
+    resp_headers.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    resp_headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+    resp_headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    if let Ok(val) = HeaderValue::from_str(&total_len.to_string()) {
+        resp_headers.insert(CONTENT_LENGTH, val);
+    }
+    (StatusCode::OK, resp_headers).into_response()
+}
+
 async fn handle_stream(
     State(state): State<BridgeState>,
     Path(session_id): Path<String>,
@@ -385,7 +436,7 @@ async fn handle_stream(
         Err(status) => {
             if status == StatusCode::NOT_FOUND {
                 let prefix: String = session_id.chars().take(8).collect();
-                eprintln!("[http-bridge] 404 Not Found: GET /stream/{prefix}...");
+                tracing::warn!(session_prefix = %prefix, "[http-bridge] 404 Not Found: GET /stream");
             }
             return status.into_response();
         }
@@ -394,6 +445,7 @@ async fn handle_stream(
     let mut resp_headers = HeaderMap::new();
     resp_headers.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
     resp_headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+    resp_headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
 
     if let Some(range_header) = headers.get(RANGE).and_then(|v| v.to_str().ok()) {
         match parse_byte_range(range_header, total_len) {
@@ -460,7 +512,7 @@ async fn handle_stats(
         }
     }
     let prefix: String = session_id.chars().take(8).collect();
-    eprintln!("[http-bridge] 404 Not Found: GET /stats/{prefix}...");
+    tracing::warn!(session_prefix = %prefix, "[http-bridge] 404 Not Found: GET /stats");
     StatusCode::NOT_FOUND.into_response()
 }
 
