@@ -1434,6 +1434,66 @@ impl MobileCoreState {
                     repo.remove_item(profile_index, &item.content_type, &item.content_id)
                         .await
                         .map_err(|e| e.to_string())?;
+                    let cid = item.content_id.trim().to_string();
+                    let ct = item.content_type.trim().to_ascii_lowercase();
+                    if cid.starts_with("tt") && (ct == "movie" || ct == "series") {
+                        let db = self.db.clone();
+                        let service = Arc::clone(&self.trakt_service);
+                        tokio::spawn(async move {
+                            let settings_repo = SettingsRepository::new(db);
+                            let Ok(mut account) = settings_repo.get_trakt_account(profile_index).await else {
+                                return;
+                            };
+                            if !account.connected || account.access_token.trim().is_empty() {
+                                return;
+                            }
+                            let Ok((client_id, client_secret)) =
+                                resolve_trakt_credentials(Some(&account), None, None)
+                            else {
+                                return;
+                            };
+                            let tokens = TraktSessionTokens {
+                                access_token: account.access_token.clone(),
+                                refresh_token: account.refresh_token.clone(),
+                                expires_at_epoch_sec: account.expires_at_epoch_sec,
+                            };
+                            let payload = if ct == "movie" {
+                                TraktWatchlistPush {
+                                    movies: vec![cid],
+                                    shows: Vec::new(),
+                                }
+                            } else {
+                                TraktWatchlistPush {
+                                    movies: Vec::new(),
+                                    shows: vec![cid],
+                                }
+                            };
+                            if let Ok((_, Some(new_tokens))) = service
+                                .remove_watchlist_with_refresh(
+                                    &client_id,
+                                    &client_secret,
+                                    &tokens,
+                                    &payload,
+                                    now_epoch_secs(),
+                                )
+                                .await
+                            {
+                                account.access_token = new_tokens.access_token;
+                                account.refresh_token = new_tokens.refresh_token;
+                                account.expires_at_epoch_sec = new_tokens.expires_at_epoch_sec;
+                                if let Err(err) = settings_repo
+                                    .save_trakt_account(profile_index, &account)
+                                    .await
+                                {
+                                    tracing::warn!(
+                                        profile_index,
+                                        error = %err,
+                                        "[nuvio-mobile-ffi] failed to persist refreshed Trakt token after watchlist remove"
+                                    );
+                                }
+                            }
+                        });
+                    }
                     to_json(LibraryToggleResult {
                         saved: false,
                         item: None,
@@ -1443,6 +1503,63 @@ impl MobileCoreState {
                         .upsert_item(profile_index, item)
                         .await
                         .map_err(|e| e.to_string())?;
+                    let cid = saved.content_id.trim().to_string();
+                    let ct = saved.content_type.trim().to_ascii_lowercase();
+                    if cid.starts_with("tt") && (ct == "movie" || ct == "series") {
+                        let db = self.db.clone();
+                        let service = Arc::clone(&self.trakt_service);
+                        tokio::spawn(async move {
+                            let settings_repo = SettingsRepository::new(db);
+                            let Ok(mut account) = settings_repo.get_trakt_account(profile_index).await else {
+                                return;
+                            };
+                            if !account.connected || account.access_token.trim().is_empty() {
+                                return;
+                            }
+                            let Ok((client_id, client_secret)) =
+                                resolve_trakt_credentials(Some(&account), None, None)
+                            else {
+                                return;
+                            };
+                            let tokens = TraktSessionTokens {
+                                access_token: account.access_token.clone(),
+                                refresh_token: account.refresh_token.clone(),
+                                expires_at_epoch_sec: account.expires_at_epoch_sec,
+                            };
+                            let Ok((active_access, refreshed)) = service
+                                .ensure_valid_access_token(
+                                    &client_id,
+                                    &client_secret,
+                                    &tokens,
+                                    now_epoch_secs(),
+                                )
+                                .await
+                            else {
+                                return;
+                            };
+                            if let Some(new_tokens) = refreshed {
+                                account.access_token = new_tokens.access_token;
+                                account.refresh_token = new_tokens.refresh_token;
+                                account.expires_at_epoch_sec = new_tokens.expires_at_epoch_sec;
+                                let _ = settings_repo.save_trakt_account(profile_index, &account).await;
+                            }
+                            let payload = if ct == "movie" {
+                                TraktWatchlistPush {
+                                    movies: vec![cid],
+                                    shows: Vec::new(),
+                                }
+                            } else {
+                                TraktWatchlistPush {
+                                    movies: Vec::new(),
+                                    shows: vec![cid],
+                                }
+                            };
+                            let _ = service
+                                .client()
+                                .push_watchlist(&client_id, &active_access, &payload)
+                                .await;
+                        });
+                    }
                     to_json(LibraryToggleResult {
                         saved: true,
                         item: Some(saved),

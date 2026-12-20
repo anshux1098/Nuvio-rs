@@ -69,21 +69,21 @@ Think of **Nuvio** as a fast, modern **shell** for your media — inspired by th
 
 ## Download
 
-Grab the latest release (**v4.0.0**) from [**GitHub Releases**](https://github.com/anshux1098/Nuvio-rs/releases/latest):
+Grab the latest release (**v4.1.0**) from [**GitHub Releases**](https://github.com/anshux1098/Nuvio-rs/releases/latest):
 
 | Platform | Recommended Download | Alternative | Notes |
 | --- | --- | --- | --- |
-| **Windows PC (most laptops & desktops)** | [**`Nuvio_4.0.0_x64-setup.exe`**](https://github.com/anshux1098/Nuvio-rs/releases/latest/download/Nuvio_4.0.0_x64-setup.exe) | [**Portable ZIP**](https://github.com/anshux1098/Nuvio-rs/releases/latest/download/Nuvio_4.0.0_x64-portable.zip) | Installer adds Start Menu entry & `stremio://` link support |
-| **Windows ARM64 (Snapdragon X laptops)** | [**`Nuvio_4.0.0_arm64-setup.exe`**](https://github.com/anshux1098/Nuvio-rs/releases/latest/download/Nuvio_4.0.0_arm64-setup.exe) | [**Portable ZIP**](https://github.com/anshux1098/Nuvio-rs/releases/latest/download/Nuvio_4.0.0_arm64-portable.zip) | Native ARM64 build — no emulation needed |
-| **Android TV / Google TV / Fire TV** | [**`app-release.apk`**](https://github.com/anshux1098/Nuvio-rs/releases/latest/download/app-release.apk) | — | Android 8.0+ (`arm64-v8a` & `armeabi-v7a`) |
-| **Checksums (Windows)** | [**`SHA256SUMS.txt`**](https://github.com/anshux1098/Nuvio-rs/releases/latest/download/SHA256SUMS.txt) | — | Verify file integrity before installing |
+| **Windows PC (most laptops & desktops)** | [**`Nuvio_4.1.0_x64-setup.exe`**](https://github.com/anshux1098/Nuvio-rs/releases/latest/download/Nuvio_4.1.0_x64-setup.exe) | [**Portable ZIP**](https://github.com/anshux1098/Nuvio-rs/releases/latest/download/Nuvio_4.1.0_x64-portable.zip) | Installer adds Start Menu entry & `stremio://` link support |
+| **Windows ARM64 (Snapdragon X laptops)** | [**`Nuvio_4.1.0_arm64-setup.exe`**](https://github.com/anshux1098/Nuvio-rs/releases/latest/download/Nuvio_4.1.0_arm64-setup.exe) | [**Portable ZIP**](https://github.com/anshux1098/Nuvio-rs/releases/latest/download/Nuvio_4.1.0_arm64-portable.zip) | Native ARM64 build — no emulation needed |
+| **Android TV / Google TV / Fire TV** | [**`NuvioTV_4.1.0.apk`**](https://github.com/anshux1098/Nuvio-rs/releases/latest/download/NuvioTV_4.1.0.apk) | — | Android 8.0+ (`arm64-v8a` & `armeabi-v7a`, 16 KB aligned) |
+| **Checksums (Windows & Android TV)** | [**`SHA256SUMS.txt`**](https://github.com/anshux1098/Nuvio-rs/releases/latest/download/SHA256SUMS.txt) | [**`NuvioTV-SHA256SUMS.txt`**](https://github.com/anshux1098/Nuvio-rs/releases/latest/download/NuvioTV-SHA256SUMS.txt) | Verify file integrity before installing |
 
 <details>
 <summary><strong>First-time install tips (Windows SmartScreen & Android TV sideloading)</strong></summary>
 
 - **Windows SmartScreen:** Community builds are currently unsigned, so Windows may show *"Windows protected your PC"*. Click **More info → Run anyway** (you can optionally verify the SHA-256 hash against `SHA256SUMS.txt` first).
 - **Installer vs. Portable ZIP:** Pick the **`*-setup.exe`** installer if you want normal installation and `stremio://` links. Pick the **`*-portable.zip`** if you just want to unzip and run `Nuvio.exe` with no install.
-- **Android TV sideloading:** Transfer `app-release.apk` to your TV using **Downloader**, **Send Files to TV**, or `adb install app-release.apk`, allow *Install unknown apps* for that app, and open it. Note that CI APKs are currently debug-signed, so Play Protect may show a standard sideload warning.
+- **Android TV sideloading:** Transfer `NuvioTV_4.1.0.apk` to your TV using **Downloader**, **Send Files to TV**, or `adb install NuvioTV_4.1.0.apk`, allow *Install unknown apps* for that app, and open it. Note that CI APKs are currently debug-signed, so Play Protect may show a standard sideload warning.
 - **Not sure if your PC is x64 or ARM64?** Almost all Intel/AMD Windows PCs are **x64**. Only Snapdragon / ARM laptops need **ARM64**.
 
 </details>

@@ -107,6 +107,7 @@ fun PlayerScreen(
     var activeDrawer by remember { mutableStateOf(PlayerDrawer.NONE) }
     var scrubPreviewMs by remember { mutableStateOf<Long?>(null) }
     var trickPlayRate by remember { mutableStateOf<Float?>(null) }
+    var dpadRightStartedHidden by remember { mutableStateOf(false) }
     var preTrickPlaySpeed by remember { mutableFloatStateOf(1.0f) }
     var hudInteractionSeq by remember { mutableIntStateOf(0) }
     var selectedSleepTimerMin by remember { mutableIntStateOf(0) }
@@ -184,6 +185,7 @@ fun PlayerScreen(
                 if (native.action == KeyEvent.ACTION_UP &&
                     (native.keyCode == KeyEvent.KEYCODE_DPAD_RIGHT || native.keyCode == KeyEvent.KEYCODE_MEDIA_FAST_FORWARD)
                 ) {
+                    dpadRightStartedHidden = false
                     if (trickPlayRate != null) {
                         trickPlayRate = null
                         engine.setSpeed(preTrickPlaySpeed)
@@ -216,10 +218,13 @@ fun PlayerScreen(
                     }
                     KeyEvent.KEYCODE_DPAD_RIGHT,
                     KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> {
-                        val continuingTrickPlay = trickPlayRate != null && activeDrawer == PlayerDrawer.NONE
+                        if (native.repeatCount == 0) {
+                            dpadRightStartedHidden = !hudVisible && activeDrawer == PlayerDrawer.NONE
+                        }
+                        val continuingTrickPlay = (trickPlayRate != null || dpadRightStartedHidden) && activeDrawer == PlayerDrawer.NONE
                         if (continuingTrickPlay || (!hudVisible && activeDrawer == PlayerDrawer.NONE)) {
                             hudVisible = true
-                            if (native.repeatCount >= 2 || continuingTrickPlay) {
+                            if (native.repeatCount >= 2 || trickPlayRate != null) {
                                 scrubPreviewMs = null
                                 if (trickPlayRate == null) {
                                     preTrickPlaySpeed = snap.speed

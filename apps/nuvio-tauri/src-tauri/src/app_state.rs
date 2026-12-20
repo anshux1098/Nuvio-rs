@@ -47,7 +47,15 @@ use crate::updater::{check_github_release_update, UpdateCheckResult};
 
 pub const DEFAULT_CINEMETA_URL: &str = "https://v3-cinemeta.strem.io/manifest.json";
 pub const META_CATALOG_CACHE_TTL: Duration = Duration::from_secs(600);
+pub const MANIFEST_STALE_AFTER_MS: i64 = 6 * 60 * 60 * 1000;
 pub const IMAGE_CACHE_MAX_BYTES: i64 = 500 * 1024 * 1024;
+
+fn now_epoch_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
 pub const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
 pub const STREAMS_CHUNK_EVENT: &str = "nuvio://streams-chunk";
 pub const DOWNLOADS_UPDATED_EVENT: &str = "nuvio://downloads-updated";
@@ -814,24 +822,71 @@ async fn build_bootstrap_payload(
         .await
         .map_err(|e| e.to_string())?;
 
+    let now_ms = now_epoch_ms();
     let mut manifest_tasks = JoinSet::new();
+    let mut stale_refreshes: Vec<String> = Vec::new();
     for (idx, entry) in installed.iter().cloned().enumerate() {
         let client = state.addon_client.clone();
-        let cached = if force_refresh {
+        let addon_repo_task = addon_repo.clone();
+        let mem_cached = if force_refresh {
             None
         } else {
             let guard = state.manifest_cache.read().await;
             guard.get(&entry.manifest_url).cloned()
         };
+        let db_cached = if force_refresh || mem_cached.is_some() {
+            None
+        } else {
+            addon_repo
+                .get_cached_manifest(&entry.manifest_url)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|row| {
+                    serde_json::from_str::<Manifest>(&row.manifest_json)
+                        .ok()
+                        .map(|m| (m, row.updated_at_epoch_ms))
+                })
+        };
+        if let Some((_, updated_at)) = &db_cached {
+            if now_ms.saturating_sub(*updated_at) > MANIFEST_STALE_AFTER_MS {
+                stale_refreshes.push(entry.manifest_url.clone());
+            }
+        }
         manifest_tasks.spawn(async move {
-            if let Some(m) = cached {
+            if let Some(m) = mem_cached {
+                return (idx, entry, Ok(m));
+            }
+            if let Some((m, _)) = db_cached {
                 return (idx, entry, Ok(m));
             }
             let res = client
                 .fetch_manifest(&entry.manifest_url, force_refresh)
                 .await
                 .map_err(|e| e.to_string());
+            if let Ok(ref manifest) = res {
+                if let Ok(json) = serde_json::to_string(manifest) {
+                    let _ = addon_repo_task
+                        .upsert_cached_manifest(&entry.manifest_url, &json, now_epoch_ms())
+                        .await;
+                }
+            }
             (idx, entry, res)
+        });
+    }
+
+    // Refresh stale cached manifests in the background (SWR) without blocking startup
+    for stale_url in stale_refreshes {
+        let client = state.addon_client.clone();
+        let repo = addon_repo.clone();
+        tokio::spawn(async move {
+            if let Ok(manifest) = client.fetch_manifest(&stale_url, true).await {
+                if let Ok(json) = serde_json::to_string(&manifest) {
+                    let _ = repo
+                        .upsert_cached_manifest(&stale_url, &json, now_epoch_ms())
+                        .await;
+                }
+            }
         });
     }
 
@@ -1424,6 +1479,61 @@ pub async fn library_toggle(
         repo.remove_item(profile_index, &item.content_type, &item.content_id)
             .await
             .map_err(|e| e.to_string())?;
+        let cid = item.content_id.trim().to_string();
+        let ct = item.content_type.trim().to_ascii_lowercase();
+        if cid.starts_with("tt") && (ct == "movie" || ct == "series") {
+            let db = state.db.clone();
+            let service = Arc::clone(&state.trakt_service);
+            tokio::spawn(async move {
+                let settings_repo = SettingsRepository::new(db);
+                let Ok(mut account) = settings_repo.get_trakt_account(profile_index).await else {
+                    return;
+                };
+                if !account.connected || account.access_token.trim().is_empty() {
+                    return;
+                }
+                let Ok((client_id, client_secret)) =
+                    resolve_trakt_credentials(Some(&account), None, None)
+                else {
+                    return;
+                };
+                let tokens = TraktSessionTokens {
+                    access_token: account.access_token.clone(),
+                    refresh_token: account.refresh_token.clone(),
+                    expires_at_epoch_sec: account.expires_at_epoch_sec,
+                };
+                let payload = if ct == "movie" {
+                    TraktWatchlistPush {
+                        movies: vec![cid],
+                        shows: Vec::new(),
+                    }
+                } else {
+                    TraktWatchlistPush {
+                        movies: Vec::new(),
+                        shows: vec![cid],
+                    }
+                };
+                let now_sec = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
+                if let Ok((_, Some(new_tokens))) = service
+                    .remove_watchlist_with_refresh(
+                        &client_id,
+                        &client_secret,
+                        &tokens,
+                        &payload,
+                        now_sec,
+                    )
+                    .await
+                {
+                    account.access_token = new_tokens.access_token;
+                    account.refresh_token = new_tokens.refresh_token;
+                    account.expires_at_epoch_sec = new_tokens.expires_at_epoch_sec;
+                    let _ = settings_repo.save_trakt_account(profile_index, &account).await;
+                }
+            });
+        }
         Ok(LibraryToggleResult {
             saved: false,
             item: None,
