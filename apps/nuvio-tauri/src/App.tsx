@@ -816,11 +816,15 @@ export function App() {
   return (
     <>
       {playerTarget && (
-        <Suspense fallback={null}>
+        <Suspense fallback={<div className="fixed inset-0 z-50 bg-[#08090C]" />}>
           <PlayerOverlay
             target={playerTarget}
             settings={bootstrap?.settings ?? DEFAULT_PLAYER_SETTINGS}
+            profileIndex={bootstrap?.active_profile.profile_index ?? 1}
             traktConnected={bootstrap?.trakt_connected ?? false}
+            onSettingsChanged={(next) =>
+              setBootstrap((prev) => (prev ? { ...prev, settings: next } : prev))
+            }
             onReplaceTarget={(next) => launchPlayerTarget(next)}
             onClose={handleClosePlayer}
           />

@@ -384,7 +384,9 @@ interface AddonSubOption {
 interface PlayerOverlayProps {
   target: PlayerLaunchTarget;
   settings: PlayerSettings;
+  profileIndex?: number;
   traktConnected: boolean;
+  onSettingsChanged?: (next: PlayerSettings) => void;
   onReplaceTarget?: (next: PlayerLaunchTarget) => void;
   onClose: () => void;
 }
@@ -392,7 +394,9 @@ interface PlayerOverlayProps {
 export function PlayerOverlay({
   target,
   settings,
+  profileIndex = 1,
   traktConnected,
+  onSettingsChanged,
   onReplaceTarget,
   onClose,
 }: PlayerOverlayProps) {
@@ -406,6 +410,11 @@ export function PlayerOverlay({
   const [activePopover, setActivePopover] = useState<ActivePopover>(null);
   const [showShortcuts, setShowShortcuts] = useState<boolean>(false);
   const [hoverPreview, setHoverPreview] = useState<{ sec: number; pct: number } | null>(null);
+  const [liveSubFontSize, setLiveSubFontSize] = useState<number>(
+    settings.subtitle_style.font_size
+  );
+  const volumeStorageKey = `nuvio_volume_p${profileIndex}`;
+  const volumeRestoredRef = useRef<boolean>(false);
   const [playerError, setPlayerError] = useState<PlayerErrorPayload | null>(null);
   const [scrubSec, setScrubSec] = useState<number | null>(null);
   const [addonSubtitles, setAddonSubtitles] = useState<AddonSubOption[]>([]);
@@ -712,7 +721,7 @@ export function PlayerOverlay({
       if (!targetContentId || !activeUrlRef.current) return;
       const positionMs = Math.round(Math.max(0, snap.position_sec) * 1000);
       const durationMs = Math.round(Math.max(0, snap.duration_sec) * 1000);
-      if (positionMs < 1000) return;
+      if (!ended && positionMs < 1000) return;
 
       const payload: UpsertWatchProgress = {
         content_id: targetContentId,
@@ -2366,6 +2375,53 @@ export function PlayerOverlay({
     ]
   );
 
+  useEffect(() => {
+    setLiveSubFontSize(settings.subtitle_style.font_size);
+  }, [settings.subtitle_style.font_size]);
+
+  useEffect(() => {
+    if (!hasDuration || volumeRestoredRef.current) return;
+    volumeRestoredRef.current = true;
+    try {
+      const raw = window.localStorage.getItem(volumeStorageKey);
+      if (raw !== null) {
+        const parsed = Number(raw);
+        if (Number.isFinite(parsed) && parsed >= 0 && parsed <= 200 && Math.abs(parsed - 100) > 0.5) {
+          void sendCommand({ type: "set_volume", volume: parsed });
+        }
+      }
+    } catch {
+      // Ignore storage failures
+    }
+  }, [hasDuration, sendCommand, volumeStorageKey]);
+
+  useEffect(() => {
+    if (!hasDuration || !Number.isFinite(snapshot.volume)) return;
+    try {
+      window.localStorage.setItem(volumeStorageKey, String(Math.round(snapshot.volume)));
+    } catch {
+      // Ignore storage failures
+    }
+  }, [hasDuration, snapshot.volume, volumeStorageKey]);
+
+  const handleAdjustSubtitleSize = useCallback(
+    async (nextSize: number) => {
+      const clamped = Math.max(6, Math.min(40, Math.round(nextSize)));
+      setLiveSubFontSize(clamped);
+      const nextStyle = { ...settings.subtitle_style, font_size: clamped };
+      await sendCommand({ type: "apply_subtitle_style", style: nextStyle });
+      try {
+        const saved = await invoke<PlayerSettings>("settings_save", {
+          settings: { ...settings, subtitle_style: nextStyle },
+        });
+        onSettingsChanged?.(saved);
+      } catch {
+        // Keep live mpv change even if background save fails
+      }
+    },
+    [onSettingsChanged, sendCommand, settings]
+  );
+
   const handlePlayNextEpisode = useCallback(async () => {
     if (!nextEpisode) return;
     await jumpToEpisodeInQueue(nextEpisode, true);
@@ -2777,10 +2833,32 @@ export function PlayerOverlay({
       aria-label="Video Player"
       onMouseMove={resetIdleTimer}
       onMouseDown={resetIdleTimer}
-      className={`fixed inset-0 z-50 flex h-screen w-screen flex-col justify-between overflow-hidden bg-transparent ${
-        !hudVisible ? "cursor-none" : "cursor-default"
-      }`}
+      className={`fixed inset-0 z-50 flex h-screen w-screen flex-col justify-between overflow-hidden ${
+        playerError || !(hasDuration && (snapshot.position_sec > 0 || !snapshot.paused))
+          ? "bg-[#08090C]"
+          : "bg-transparent"
+      } ${!hudVisible ? "cursor-none" : "cursor-default"}`}
     >
+      {/* Opaque cinema loading curtain — prevents desktop wallpaper from bleeding through before frame 1 */}
+      {!playerError && !(hasDuration && (snapshot.position_sec > 0 || !snapshot.paused)) && (
+        <div className="pointer-events-none absolute inset-0 z-0 flex flex-col items-center justify-center bg-[#08090C]">
+          {(targetBackdrop || targetPoster) && (
+            <img
+              src={targetBackdrop ?? targetPoster ?? undefined}
+              alt=""
+              className="absolute inset-0 h-full w-full object-cover opacity-25 blur-2xl"
+            />
+          )}
+          <div className="absolute inset-0 bg-[#08090C]/70" />
+          <div className="relative z-10 flex flex-col items-center gap-4 px-6 text-center">
+            <div className="h-9 w-9 animate-spin rounded-full border-2 border-white/20 border-t-white" />
+            <div>
+              <p className="text-lg font-semibold text-white">{targetTitle}</p>
+              <p className="mt-1 text-xs text-white/60">Connecting to stream…</p>
+            </div>
+          </div>
+        </div>
+      )}
       {/* Top Vignette Bar */}
       <header
         data-tauri-drag-region={miniMode ? true : undefined}
@@ -2988,13 +3066,36 @@ export function PlayerOverlay({
                   </div>
                 )}
               </div>
-              <button
-                type="button"
-                onClick={() => setPlayerError(null)}
-                className="rounded-full bg-white/10 px-3 py-1 text-xs text-white/80 hover:bg-white/20"
-              >
-                Dismiss
-              </button>
+              <div className="flex shrink-0 flex-col gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const err = playerError;
+                    setPlayerError(null);
+                    void attemptFallbackStream(err);
+                  }}
+                  className="rounded-full bg-white px-3.5 py-1.5 text-xs font-semibold text-[#08090C] transition hover:bg-white/90"
+                >
+                  Try Next Source
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPlayerError(null);
+                    setActivePopover("sources");
+                  }}
+                  className="rounded-full bg-white/10 px-3 py-1 text-xs text-white/80 hover:bg-white/20"
+                >
+                  Choose Source
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPlayerError(null)}
+                  className="rounded-full bg-white/5 px-3 py-1 text-xs text-white/60 hover:bg-white/15"
+                >
+                  Dismiss
+                </button>
+              </div>
             </div>
           </div>
         )}
@@ -3308,6 +3409,55 @@ export function PlayerOverlay({
                 >
                   <IconClose size={13} />
                 </button>
+              </div>
+
+              {/* Inline Subtitle Size Controls (saved live to profile) */}
+              <div className="mb-2 rounded-xl bg-white/[0.06] px-3 py-2 text-xs">
+                <div className="mb-1.5 flex items-center justify-between">
+                  <span className="text-white/70">Text Size</span>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => void handleAdjustSubtitleSize(liveSubFontSize - 2)}
+                      className="rounded-full bg-white/10 px-2 py-0.5 text-[11px] text-white hover:bg-white/20"
+                    >
+                      −
+                    </button>
+                    <span className="w-9 text-center font-mono text-[11px] text-white">
+                      {liveSubFontSize}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void handleAdjustSubtitleSize(liveSubFontSize + 2)}
+                      className="rounded-full bg-white/10 px-2 py-0.5 text-[11px] text-white hover:bg-white/20"
+                    >
+                      +
+                    </button>
+                  </div>
+                </div>
+                <div className="flex gap-1">
+                  {(
+                    [
+                      [16, "S"],
+                      [22, "M"],
+                      [28, "L"],
+                      [34, "XL"],
+                    ] as const
+                  ).map(([sz, label]) => (
+                    <button
+                      key={label}
+                      type="button"
+                      onClick={() => void handleAdjustSubtitleSize(sz)}
+                      className={`flex-1 rounded-lg py-1 text-[11px] font-medium transition ${
+                        Math.abs(liveSubFontSize - sz) <= 2
+                          ? "bg-white text-[#08090C]"
+                          : "bg-white/[0.08] text-white/75 hover:bg-white/[0.16]"
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
               </div>
 
               {/* Inline Delay Controls */}
