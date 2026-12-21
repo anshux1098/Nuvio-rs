@@ -203,6 +203,40 @@ impl WatchProgressRepository {
                     ],
                 )?;
 
+                // Auto-add completed titles (>= 90% or ended) into Library so they appear under Library -> Watched.
+                if is_completed && !input.content_id.trim().is_empty() {
+                    let lib_name = if input.title.trim().is_empty() {
+                        input.content_id.clone()
+                    } else {
+                        input.title.clone()
+                    };
+                    let _ = conn.execute(
+                        "
+                        INSERT INTO library_items (
+                            profile_id, content_id, content_type, name, poster, banner, logo,
+                            description, release_info, imdb_rating, genres_json, addon_base_url,
+                            saved_at_epoch_ms
+                        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, NULL, NULL, NULL, '[]', NULL, ?7)
+                        ON CONFLICT(profile_id, content_type, content_id) DO UPDATE SET
+                            name = CASE
+                                WHEN TRIM(library_items.name) = '' THEN excluded.name
+                                ELSE library_items.name
+                            END,
+                            poster = COALESCE(library_items.poster, excluded.poster),
+                            banner = COALESCE(library_items.banner, excluded.banner)
+                        ",
+                        params![
+                            profile_index,
+                            input.content_id,
+                            input.content_type,
+                            lib_name,
+                            input.poster,
+                            input.backdrop,
+                            updated_at
+                        ],
+                    );
+                }
+
                 Ok(Some(WatchProgressEntry {
                     profile_id: profile_index,
                     progress_key,
@@ -251,7 +285,8 @@ impl WatchProgressRepository {
             .await
     }
 
-    /// Lists incomplete, resumable items ordered most-recently-watched first.
+    /// Lists incomplete, resumable items ordered most-recently-watched first,
+    /// deduplicated to at most one (most recent) entry per `content_id`.
     pub async fn list_continue_watching(
         &self,
         profile_index: i32,
@@ -270,7 +305,48 @@ impl WatchProgressRepository {
                     ",
                 )?;
                 let rows = stmt.query_map([profile_index], map_progress_row)?;
-                rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+                let all = rows.collect::<Result<Vec<_>, _>>()?;
+                let mut seen = std::collections::HashSet::new();
+                let mut deduped = Vec::with_capacity(all.len());
+                for entry in all {
+                    if seen.insert(entry.content_id.clone()) {
+                        deduped.push(entry);
+                    }
+                }
+                Ok(deduped)
+            })
+            .await
+    }
+
+    /// Lists completed (`is_completed = 1`) titles ordered most-recently-watched first,
+    /// deduplicated to one entry per `content_id`.
+    pub async fn list_watched_items(
+        &self,
+        profile_index: i32,
+    ) -> StorageResult<Vec<WatchProgressEntry>> {
+        self.db
+            .with_conn(move |conn| {
+                let mut stmt = conn.prepare(
+                    "
+                    SELECT profile_id, progress_key, content_id, content_type, video_id,
+                           title, poster, backdrop, season_number, episode_number, episode_title,
+                           position_ms, duration_ms, progress_percent, is_completed,
+                           last_updated_epoch_ms
+                    FROM watch_progress
+                    WHERE profile_id = ?1 AND is_completed = 1
+                    ORDER BY last_updated_epoch_ms DESC
+                    ",
+                )?;
+                let rows = stmt.query_map([profile_index], map_progress_row)?;
+                let all = rows.collect::<Result<Vec<_>, _>>()?;
+                let mut seen = std::collections::HashSet::new();
+                let mut deduped = Vec::with_capacity(all.len());
+                for entry in all {
+                    if seen.insert(entry.content_id.clone()) {
+                        deduped.push(entry);
+                    }
+                }
+                Ok(deduped)
             })
             .await
     }
@@ -375,7 +451,7 @@ impl WatchProgressRepository {
                     ],
                 )?;
 
-                conn.query_row(
+                let row = conn.query_row(
                     "
                     SELECT profile_id, progress_key, content_id, content_type, video_id,
                            title, poster, backdrop, season_number, episode_number, episode_title,
@@ -386,8 +462,43 @@ impl WatchProgressRepository {
                     ",
                     params![profile_index, progress_key],
                     map_progress_row,
-                )
-                .map_err(Into::into)
+                )?;
+
+                // Auto-add manually marked watched titles into Library so they appear under Library -> Watched.
+                if !row.content_id.trim().is_empty() {
+                    let lib_name = if row.title.trim().is_empty() {
+                        row.content_id.clone()
+                    } else {
+                        row.title.clone()
+                    };
+                    let _ = conn.execute(
+                        "
+                        INSERT INTO library_items (
+                            profile_id, content_id, content_type, name, poster, banner, logo,
+                            description, release_info, imdb_rating, genres_json, addon_base_url,
+                            saved_at_epoch_ms
+                        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, NULL, NULL, NULL, '[]', NULL, ?7)
+                        ON CONFLICT(profile_id, content_type, content_id) DO UPDATE SET
+                            name = CASE
+                                WHEN TRIM(library_items.name) = '' THEN excluded.name
+                                ELSE library_items.name
+                            END,
+                            poster = COALESCE(library_items.poster, excluded.poster),
+                            banner = COALESCE(library_items.banner, excluded.banner)
+                        ",
+                        params![
+                            profile_index,
+                            row.content_id,
+                            row.content_type,
+                            lib_name,
+                            row.poster,
+                            row.backdrop,
+                            updated_at
+                        ],
+                    );
+                }
+
+                Ok(row)
             })
             .await
     }

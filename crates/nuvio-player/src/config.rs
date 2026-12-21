@@ -185,6 +185,14 @@ impl MpvLaunchConfig {
             "demuxer-seekable-cache".to_string(),
             json!(self.demuxer_seekable_cache),
         );
+        // Fast startup & resilient HTTP stream reconnection
+        opts.insert("cache-pause-initial".to_string(), json!("yes"));
+        opts.insert("cache-pause-wait".to_string(), json!(1));
+        opts.insert("network-timeout".to_string(), json!(15));
+        opts.insert(
+            "stream-lavf-o".to_string(),
+            json!("reconnect=1,reconnect_streamed=1,reconnect_delay_max=3"),
+        );
 
         let effective_hwdec = if self.hwdec_mode == HwdecMode::Software || self.hwdec == "no" {
             "no"

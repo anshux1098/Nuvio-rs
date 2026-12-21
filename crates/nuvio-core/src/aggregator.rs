@@ -184,7 +184,8 @@ impl AddonAggregator {
         results.into_iter().map(|(_, _, group)| group).collect()
     }
 
-    /// Resolves metadata sequentially in priority order, falling through failed addons.
+    /// Resolves metadata concurrently across matching addons, returning the first valid
+    /// response so slow or dead addons never stall Detail page loading.
     pub async fn fetch_meta(
         &self,
         targets: &[AddonTarget],
@@ -194,19 +195,50 @@ impl AddonAggregator {
         let mut ordered: Vec<(usize, &AddonTarget)> = targets.iter().enumerate().collect();
         ordered.sort_by_key(|(idx, t)| (t.sort_order, *idx));
 
-        let mut last_error: Option<String> = None;
-        for (_, target) in ordered {
-            if !target.manifest.supports_resource("meta", media_type, id) {
-                continue;
-            }
-            match self
+        let matching: Vec<&AddonTarget> = ordered
+            .into_iter()
+            .map(|(_, t)| t)
+            .filter(|t| t.manifest.supports_resource("meta", media_type, id))
+            .collect();
+
+        if matching.is_empty() {
+            return Err(CoreError::Protocol(format!(
+                "No enabled meta addon supports '{media_type}:{id}'"
+            )));
+        }
+
+        if matching.len() == 1 {
+            return self
                 .client
-                .fetch_meta(&target.manifest_url, media_type, id, false)
-                .await
-            {
-                Ok(meta) => return Ok(meta),
-                Err(err) => {
-                    last_error = Some(format!("{}: {err}", target.manifest.name));
+                .fetch_meta(&matching[0].manifest_url, media_type, id, false)
+                .await;
+        }
+
+        let mut join_set = JoinSet::new();
+        for target in matching {
+            let client = self.client.clone();
+            let manifest_url = target.manifest_url.clone();
+            let addon_name = target.manifest.name.clone();
+            let mt = media_type.to_string();
+            let item_id = id.to_string();
+            join_set.spawn(async move {
+                let res = client.fetch_meta(&manifest_url, &mt, &item_id, false).await;
+                (addon_name, res)
+            });
+        }
+
+        let mut last_error: Option<String> = None;
+        while let Some(joined) = join_set.join_next().await {
+            match joined {
+                Ok((_, Ok(meta))) => {
+                    join_set.abort_all();
+                    return Ok(meta);
+                }
+                Ok((addon_name, Err(err))) => {
+                    last_error = Some(format!("{addon_name}: {err}"));
+                }
+                Err(join_err) => {
+                    last_error = Some(format!("meta task failed: {join_err}"));
                 }
             }
         }
