@@ -41,6 +41,7 @@ interface HomeViewProps {
   onSettingsChanged?: (next: PlayerSettings) => void;
   onRetry: () => void;
   onOpenAddons: () => void;
+  onOpenWatched?: () => void;
   onFeaturedItemsChange?: (items: MetaPreview[]) => void;
 }
 
@@ -466,6 +467,7 @@ export function HomeView({
   onProgressChanged,
   onRetry,
   onOpenAddons,
+  onOpenWatched,
   onFeaturedItemsChange,
 }: HomeViewProps) {
   const prevCatalogRef = useRef<{ sig: string; defs: HomeCatalogDef[] }>({
@@ -558,6 +560,7 @@ export function HomeView({
   const [heroPaused, setHeroPaused] = useState(false);
   const [onboardingDismissed, setOnboardingDismissed] = useState(false);
   const [failedHeroLogos, setFailedHeroLogos] = useState<Record<string, boolean>>({});
+  const [homeFilter, setHomeFilter] = useState<"all" | "movie" | "series">("all");
   const [discoveryFeed, setDiscoveryFeed] = useState<HomeDiscoveryFeed | null>(null);
   const [becauseYouWatched, setBecauseYouWatched] = useState<{
     seedTitle: string;
@@ -571,6 +574,59 @@ export function HomeView({
   const librarySet = useMemo(
     () => new Set(libraryItems.map((it) => `${it.content_type}:${it.content_id}`)),
     [libraryItems],
+  );
+
+  const matchesHomeFilter = useCallback(
+    (mediaType: string) => {
+      if (homeFilter === "all") return true;
+      const lower = mediaType.toLowerCase();
+      if (homeFilter === "series") {
+        return lower === "series" || lower === "tv" || lower === "anime";
+      }
+      return lower === "movie";
+    },
+    [homeFilter]
+  );
+
+  const filteredContinueWatching = useMemo(
+    () => continueWatching.filter((cw) => matchesHomeFilter(cw.content_type)),
+    [continueWatching, matchesHomeFilter]
+  );
+
+  const watchedLibraryMetas = useMemo<MetaPreview[]>(() => {
+    return libraryItems
+      .filter((item) => {
+        if (!matchesHomeFilter(item.content_type)) return false;
+        const isSeries = ["series", "tv", "anime"].includes(item.content_type.toLowerCase());
+        return isSeries
+          ? watchedKeys.some((k) => k === item.content_id || k.startsWith(`${item.content_id}_s`))
+          : watchedKeys.includes(item.content_id);
+      })
+      .sort((a, b) => b.saved_at_epoch_ms - a.saved_at_epoch_ms)
+      .slice(0, 12)
+      .map((item) => ({
+        id: item.content_id,
+        type: item.content_type,
+        name: item.name,
+        poster: item.poster,
+        banner: item.banner,
+        background: item.banner,
+        landscapePoster: item.banner,
+        logo: item.logo,
+        posterShape: "poster" as const,
+        description: item.description,
+        releaseInfo: item.release_info,
+        released: null,
+        imdbRating: item.imdb_rating,
+        genres: item.genres ?? [],
+        runtime: null,
+        status: null,
+      }));
+  }, [libraryItems, matchesHomeFilter, watchedKeys]);
+
+  const filteredCatalogDefs = useMemo(
+    () => catalogDefs.filter((def) => matchesHomeFilter(def.mediaType)),
+    [catalogDefs, matchesHomeFilter]
   );
 
   const allLoadedMetas = useMemo(() => {
@@ -767,6 +823,15 @@ export function HomeView({
         : null,
     [activeHero, continueWatching]
   );
+  const heroResumeLabel = useMemo(() => {
+    if (!heroProgress) return "Play";
+    const remaining = formatRemainingTime(heroProgress.position_ms, heroProgress.duration_ms);
+    const epTag =
+      heroProgress.season_number != null && heroProgress.episode_number != null
+        ? ` S${heroProgress.season_number}E${heroProgress.episode_number}`
+        : "";
+    return `Resume${epTag}${remaining ? ` · ${remaining}` : ""}`;
+  }, [heroProgress]);
   const isHeroSaved = useMemo(
     () =>
       activeHero
@@ -900,7 +965,7 @@ export function HomeView({
                   className="apple-pill-cta flex items-center gap-2 rounded-full px-6 py-2.5 text-sm font-semibold shadow-xl focus:outline-none focus-visible:ring-2 focus-visible:ring-[#0A84FF]"
                 >
                   <span aria-hidden="true">▶</span>
-                  <span>{heroProgress ? "Resume" : "Play"}</span>
+                  <span>{heroResumeLabel}</span>
                 </button>
 
                 <button
@@ -981,10 +1046,46 @@ export function HomeView({
         </div>
       )}
 
+      {/* Quick Home Filter Pills & Watched Jump Chip */}
+      <div className="flex flex-wrap items-center justify-between gap-3 px-10">
+        <div className="inline-flex items-center gap-1 rounded-full border border-white/[0.1] bg-white/[0.05] p-1">
+          {(
+            [
+              { id: "all", label: "All" },
+              { id: "movie", label: "Movies" },
+              { id: "series", label: "Series" },
+            ] as const
+          ).map((pill) => (
+            <button
+              key={pill.id}
+              type="button"
+              onClick={() => setHomeFilter(pill.id)}
+              className={`rounded-full px-4 py-1 text-xs font-medium transition ${
+                homeFilter === pill.id
+                  ? "bg-white text-[#08090C] font-semibold"
+                  : "text-white/70 hover:text-white"
+              }`}
+            >
+              {pill.label}
+            </button>
+          ))}
+        </div>
+
+        {watchedLibraryMetas.length > 0 && onOpenWatched && (
+          <button
+            type="button"
+            onClick={onOpenWatched}
+            className="apple-glass rounded-full px-3.5 py-1.5 text-xs font-medium text-emerald-300 transition hover:bg-emerald-500/20"
+          >
+            ✓ {watchedLibraryMetas.length} Watched →
+          </button>
+        )}
+      </div>
+
       {/* Up Next / Continue Watching (16:9 widescreen 3D parallax cards) */}
-      {continueWatching.length > 0 && (
+      {filteredContinueWatching.length > 0 && (
         <ShelfRow title="Up Next" subtitle="Continue Watching">
-          {continueWatching.map((entry) => (
+          {filteredContinueWatching.map((entry) => (
             <UpNextCard
               key={entry.progress_key}
               entry={entry}
@@ -995,10 +1096,37 @@ export function HomeView({
         </ShelfRow>
       )}
 
+      {/* Recently Watched Shelf */}
+      {watchedLibraryMetas.length > 0 && (
+        <VirtualizedPosterShelf
+          title="Recently Watched"
+          subtitle="Completed"
+          items={watchedLibraryMetas}
+          watchedSet={watchedSet}
+          librarySet={librarySet}
+          onQuickToggleWatchlist={handleQuickToggleWatchlist}
+          onSelect={onOpenDetail}
+          trailing={
+            onOpenWatched ? (
+              <button
+                type="button"
+                onClick={onOpenWatched}
+                className="text-xs font-medium text-white/60 transition hover:text-white"
+              >
+                View all in Library →
+              </button>
+            ) : undefined
+          }
+        />
+      )}
+
       {/* Top 10 Today Ranked Shelf */}
-      {discoveryFeed && discoveryFeed.topTen.length > 0 && (
+      {discoveryFeed &&
+        discoveryFeed.topTen.filter((p) => matchesHomeFilter(p.item.type)).length > 0 && (
         <ShelfRow title="Top 10 Today" subtitle="Charts">
-          {discoveryFeed.topTen.map((pick) => (
+          {discoveryFeed.topTen
+            .filter((p) => matchesHomeFilter(p.item.type))
+            .map((pick) => (
             <PosterCard
               key={`top10:${pick.item.type}:${pick.item.id}`}
               item={pick.item}
@@ -1017,12 +1145,13 @@ export function HomeView({
       )}
 
       {/* Because You Watched Row */}
-      {becauseYouWatched && becauseYouWatched.items.length > 0 && (
+      {becauseYouWatched &&
+        becauseYouWatched.items.filter((i) => matchesHomeFilter(i.type)).length > 0 && (
         <VirtualizedPosterShelf
           title={`Because You Watched ${becauseYouWatched.seedTitle}`}
           subtitle="For You"
           variant="landscape"
-          items={becauseYouWatched.items}
+          items={becauseYouWatched.items.filter((i) => matchesHomeFilter(i.type))}
           watchedSet={watchedSet}
           librarySet={librarySet}
           onQuickToggleWatchlist={handleQuickToggleWatchlist}
@@ -1032,19 +1161,23 @@ export function HomeView({
 
       {/* Genius Browse Mood Shelves */}
       {discoveryFeed &&
-        discoveryFeed.moodRows.map((shelf, idx) => (
-          <VirtualizedPosterShelf
-            key={`mood:${shelf.id}`}
-            title={shelf.title}
-            subtitle={shelf.subtitle}
-            variant={idx % 2 === 0 ? "landscape" : "poster"}
-            items={shelf.items}
-            watchedSet={watchedSet}
-            librarySet={librarySet}
-            onQuickToggleWatchlist={handleQuickToggleWatchlist}
-            onSelect={onOpenDetail}
-          />
-        ))}
+        discoveryFeed.moodRows.map((shelf, idx) => {
+          const shelfItems = shelf.items.filter((i) => matchesHomeFilter(i.type));
+          if (shelfItems.length === 0) return null;
+          return (
+            <VirtualizedPosterShelf
+              key={`mood:${shelf.id}`}
+              title={shelf.title}
+              subtitle={shelf.subtitle}
+              variant={idx % 2 === 0 ? "landscape" : "poster"}
+              items={shelfItems}
+              watchedSet={watchedSet}
+              librarySet={librarySet}
+              onQuickToggleWatchlist={handleQuickToggleWatchlist}
+              onSelect={onOpenDetail}
+            />
+          );
+        })}
 
       {/* Manifest Error Banner */}
       {catalogDefs.length > 0 && failedEnabledAddons.length > 0 && (
@@ -1145,7 +1278,7 @@ export function HomeView({
           )}
         </div>
       ) : (
-        catalogDefs.map((def, defIdx) => {
+        filteredCatalogDefs.map((def, defIdx) => {
           const state = catalogData[def.key];
           const allMetas = state?.metas ?? [];
           const expanded = Boolean(expandedRows[def.key]);

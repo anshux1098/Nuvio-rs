@@ -345,6 +345,7 @@ export function DetailView({
   const [instantCurtainActive, setInstantCurtainActive] = useState(false);
   const [relatedItems, setRelatedItems] = useState<MetaPreview[]>([]);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [batchBusy, setBatchBusy] = useState<string | null>(null);
   const streamsSectionRef = useRef<HTMLElement | null>(null);
   const detailContainerRef = useRef<HTMLDivElement | null>(null);
   const continueWatchingRef = useRef(continueWatching);
@@ -661,6 +662,205 @@ export function DetailView({
       onProgressChanged();
     } catch (err) {
       setActionError(typeof err === "string" ? err : "Failed to update watched state");
+    }
+  };
+
+  const isCurrentTitleWatched = useMemo(() => {
+    if (!meta) return false;
+    if (meta.videos.length === 0) {
+      return (
+        watchedKeys.includes(meta.id) ||
+        (meta.imdbId ? watchedKeys.includes(meta.imdbId) : false)
+      );
+    }
+    if (selectedEpisode) {
+      const resolvedEp = resolveEpisodeIdentity({
+        imdbId: meta.imdbId,
+        contentId: meta.id,
+        videoId: selectedEpisode.id,
+        seasonNumber: selectedEpisode.season ?? null,
+        episodeNumber: selectedEpisode.episode ?? null,
+      });
+      const epKey = buildEpisodeKey(meta.id, resolvedEp.season, resolvedEp.episode);
+      const imdbEpKey = resolvedEp.imdbId
+        ? buildEpisodeKey(resolvedEp.imdbId, resolvedEp.season, resolvedEp.episode)
+        : null;
+      return (
+        watchedKeys.includes(epKey) ||
+        (imdbEpKey !== null && watchedKeys.includes(imdbEpKey))
+      );
+    }
+    return watchedKeys.some((k) => k === meta.id || k.startsWith(`${meta.id}_s`));
+  }, [meta, selectedEpisode, watchedKeys]);
+
+  const handleToggleHeroWatched = async () => {
+    if (!meta) return;
+    if (meta.videos.length > 0 && selectedEpisode) {
+      const fakeEvent = { stopPropagation: () => {} } as React.MouseEvent;
+      await handleToggleEpisodeWatched(fakeEvent, selectedEpisode, isCurrentTitleWatched);
+      return;
+    }
+    setActionError(null);
+    try {
+      if (isCurrentTitleWatched) {
+        await invoke("watch_progress_remove", { progressKey: meta.id });
+        if (meta.imdbId && meta.imdbId !== meta.id) {
+          await invoke("watch_progress_remove", { progressKey: meta.imdbId }).catch(() => {});
+        }
+      } else {
+        const runtimeMins = meta.runtime ? Number.parseInt(meta.runtime, 10) : NaN;
+        const payload: MarkWatchedInput = {
+          content_id: meta.id,
+          content_type: meta.type,
+          video_id: meta.id,
+          title: meta.name,
+          poster: meta.poster,
+          backdrop: meta.background,
+          season_number: null,
+          episode_number: null,
+          episode_title: null,
+          duration_ms: Number.isFinite(runtimeMins) && runtimeMins > 0 ? runtimeMins * 60_000 : null,
+        };
+        await invoke("watch_progress_mark_watched", { entry: payload });
+      }
+      onProgressChanged();
+      onLibraryChanged();
+    } catch (err) {
+      setActionError(typeof err === "string" ? err : "Failed to update watched state");
+    }
+  };
+
+  const allSeasonEpisodesWatched = useMemo(() => {
+    if (!meta || episodesForSeason.length === 0) return false;
+    return episodesForSeason.every((ep) => {
+      const resolvedEp = resolveEpisodeIdentity({
+        imdbId: meta.imdbId,
+        contentId: meta.id,
+        videoId: ep.id,
+        seasonNumber: ep.season ?? null,
+        episodeNumber: ep.episode ?? null,
+      });
+      const epKey = buildEpisodeKey(meta.id, resolvedEp.season, resolvedEp.episode);
+      const imdbEpKey = resolvedEp.imdbId
+        ? buildEpisodeKey(resolvedEp.imdbId, resolvedEp.season, resolvedEp.episode)
+        : null;
+      return (
+        watchedKeys.includes(epKey) ||
+        (imdbEpKey !== null && watchedKeys.includes(imdbEpKey))
+      );
+    });
+  }, [episodesForSeason, meta, watchedKeys]);
+
+  const handleToggleSeasonWatched = async () => {
+    if (!meta || episodesForSeason.length === 0) return;
+    setActionError(null);
+    setBatchBusy("Marking season...");
+    try {
+      for (const ep of episodesForSeason) {
+        const resolvedEp = resolveEpisodeIdentity({
+          imdbId: meta.imdbId,
+          contentId: meta.id,
+          videoId: ep.id,
+          seasonNumber: ep.season ?? null,
+          episodeNumber: ep.episode ?? null,
+        });
+        const epKey = buildEpisodeKey(meta.id, resolvedEp.season, resolvedEp.episode);
+        if (allSeasonEpisodesWatched) {
+          await invoke("watch_progress_remove", { progressKey: epKey }).catch(() => {});
+        } else {
+          const payload: MarkWatchedInput = {
+            content_id: meta.id,
+            content_type: meta.type,
+            video_id: ep.id,
+            title: meta.name,
+            poster: meta.poster,
+            backdrop: ep.thumbnail ?? meta.background,
+            season_number: resolvedEp.season,
+            episode_number: resolvedEp.episode,
+            episode_title: ep.title,
+            duration_ms: ep.runtimeMinutes ? ep.runtimeMinutes * 60_000 : null,
+          };
+          await invoke("watch_progress_mark_watched", { entry: payload });
+        }
+      }
+      onProgressChanged();
+      onLibraryChanged();
+    } catch (err) {
+      setActionError(typeof err === "string" ? err : "Failed to update season watched state");
+    } finally {
+      setBatchBusy(null);
+    }
+  };
+
+  const handleDownloadSeason = async () => {
+    if (!meta || episodesForSeason.length === 0) return;
+    setStreamNotice(null);
+    setStreamError(null);
+    let queued = 0;
+    let skipped = 0;
+    try {
+      for (let i = 0; i < episodesForSeason.length; i += 1) {
+        const ep = episodesForSeason[i];
+        setBatchBusy(`Queueing ${i + 1}/${episodesForSeason.length}...`);
+        let bestStream: StreamItem | null = null;
+        if (ep.streams && ep.streams.length > 0) {
+          bestStream = selectAutoPlayStream(ep.streams, settings, p2pEnabled !== false);
+        } else {
+          const groups = await invoke<AddonStreamGroup[]>("streams_fetch", {
+            mediaType: meta.type,
+            videoId: ep.id,
+          }).catch(() => []);
+          const all = groups.flatMap((g) => g.streams);
+          bestStream = selectAutoPlayStream(all, settings, p2pEnabled !== false);
+        }
+        if (!bestStream) {
+          skipped += 1;
+          continue;
+        }
+        const classified = classifyStream(bestStream);
+        const resolvedEp = resolveEpisodeIdentity({
+          imdbId: meta.imdbId,
+          contentId: meta.id,
+          videoId: ep.id,
+          seasonNumber: ep.season ?? null,
+          episodeNumber: ep.episode ?? null,
+        });
+        const input: StartDownloadInput = {
+          contentId: meta.id,
+          contentType: meta.type,
+          videoId: ep.id,
+          title: meta.name,
+          episodeTitle: ep.title,
+          seasonNumber: resolvedEp.season ?? ep.season ?? null,
+          episodeNumber: resolvedEp.episode ?? ep.episode ?? null,
+          poster: meta.poster,
+          backdrop: ep.thumbnail ?? meta.background,
+          url: classified.playableUrl ?? bestStream.url ?? null,
+          headers: bestStream.behaviorHints?.proxyHeaders?.request ?? null,
+          infoHash: bestStream.infoHash ?? null,
+          fileIdx: bestStream.fileIdx ?? null,
+          fileMustInclude:
+            bestStream.fileMustInclude ?? bestStream.behaviorHints?.filename ?? null,
+          sources: bestStream.sources ?? null,
+          suggestedFileName:
+            bestStream.behaviorHints?.filename ??
+            bestStream.title ??
+            bestStream.name ??
+            null,
+          totalBytes: bestStream.score?.size_bytes ?? null,
+        };
+        await invoke<OfflineDownloadRecord>("downloads_start", { input });
+        queued += 1;
+      }
+      setStreamNotice(
+        `Queued ${queued} episode${queued === 1 ? "" : "s"} for offline download${
+          skipped > 0 ? ` (${skipped} skipped — no matching stream)` : ""
+        }.`
+      );
+    } catch (err) {
+      setStreamError(typeof err === "string" ? err : "Failed to queue season downloads");
+    } finally {
+      setBatchBusy(null);
     }
   };
 
@@ -1151,6 +1351,20 @@ export function DetailView({
               {isSaved ? "✓ In Library" : "+ Add to Library"}
             </button>
 
+            <button
+              type="button"
+              data-focusable="true"
+              disabled={batchBusy !== null}
+              onClick={() => void handleToggleHeroWatched()}
+              className={`rounded-full px-5 py-2.5 text-sm font-medium transition focus:outline-none focus-visible:ring-2 focus-visible:ring-white disabled:opacity-50 ${
+                isCurrentTitleWatched
+                  ? "bg-emerald-500/85 text-white hover:bg-emerald-500"
+                  : "apple-glass text-white hover:bg-white hover:text-[#08090C]"
+              }`}
+            >
+              {isCurrentTitleWatched ? "✓ Watched" : "Mark as Watched"}
+            </button>
+
             {meta.trailers.length > 0 && (
               <button
                 type="button"
@@ -1174,9 +1388,35 @@ export function DetailView({
       {meta.videos.length > 0 && (
         <section className="space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-4 px-10">
-            <h2 className="text-[20px] font-semibold tracking-[-0.015em] text-[#F5F5F7]">
-              Episodes
-            </h2>
+            <div className="flex flex-wrap items-center gap-3">
+              <h2 className="text-[20px] font-semibold tracking-[-0.015em] text-[#F5F5F7]">
+                Episodes
+              </h2>
+              {episodesForSeason.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={batchBusy !== null}
+                    onClick={() => void handleToggleSeasonWatched()}
+                    className={`rounded-full px-3 py-1 text-[11px] font-medium transition disabled:opacity-50 ${
+                      allSeasonEpisodesWatched
+                        ? "bg-emerald-500/25 text-emerald-300 hover:bg-emerald-500/35"
+                        : "bg-white/[0.08] text-white/80 hover:bg-white/[0.16] hover:text-white"
+                    }`}
+                  >
+                    {allSeasonEpisodesWatched ? "✓ Season Watched" : "Mark Season Watched"}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={batchBusy !== null}
+                    onClick={() => void handleDownloadSeason()}
+                    className="rounded-full bg-white/[0.08] px-3 py-1 text-[11px] font-medium text-white/80 transition hover:bg-white/[0.16] hover:text-white disabled:opacity-50"
+                  >
+                    {batchBusy ?? `Download Season ↓`}
+                  </button>
+                </div>
+              )}
+            </div>
             <div className="flex flex-wrap gap-1.5">
               {seasons.map((seasonNum) => (
                 <button

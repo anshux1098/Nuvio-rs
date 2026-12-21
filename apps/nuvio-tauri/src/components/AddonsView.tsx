@@ -19,6 +19,45 @@ interface HomeCatalogRowItem {
   title: string;
 }
 
+interface StarterAddonDef {
+  id: string;
+  name: string;
+  category: string;
+  description: string;
+  manifestUrl: string;
+}
+
+const STARTER_PUBLIC_ADDONS: StarterAddonDef[] = [
+  {
+    id: "cinemeta",
+    name: "Cinemeta",
+    category: "Metadata",
+    description: "Official movie & series catalogs, artwork, and episode guides.",
+    manifestUrl: "https://v3-cinemeta.strem.io/manifest.json",
+  },
+  {
+    id: "opensubtitles-v3",
+    name: "OpenSubtitles v3",
+    category: "Subtitles",
+    description: "Community-curated subtitle tracks across dozens of languages.",
+    manifestUrl: "https://opensubtitles-v3.strem.io/manifest.json",
+  },
+  {
+    id: "public-domain",
+    name: "Public Domain Movies",
+    category: "Free Streams",
+    description: "Legal catalog and direct streams for 500+ public domain classics.",
+    manifestUrl: "https://caching.stremio.net/publicdomainmovies.now.sh/manifest.json",
+  },
+  {
+    id: "watchhub",
+    name: "WatchHub",
+    category: "Where to Watch",
+    description: "Links to official streaming, rental, and subscription platforms.",
+    manifestUrl: "https://watchhub.strem.io/manifest.json",
+  },
+];
+
 export function AddonsView({
   addons,
   usesPrimaryAddons,
@@ -30,9 +69,42 @@ export function AddonsView({
 }: AddonsViewProps) {
   const [urlInput, setUrlInput] = useState("");
   const [installing, setInstalling] = useState(false);
+  const [installingStarterUrl, setInstallingStarterUrl] = useState<string | null>(null);
+  const [copiedUrl, setCopiedUrl] = useState<string | null>(null);
   const [reordering, setReordering] = useState(false);
   const [savingCatalogs, setSavingCatalogs] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const installedUrlsLower = useMemo(
+    () => new Set(addons.map((a) => a.addon.manifest_url.trim().toLowerCase())),
+    [addons]
+  );
+
+  const handleInstallStarter = async (manifestUrl: string) => {
+    if (usesPrimaryAddons) return;
+    setInstallingStarterUrl(manifestUrl);
+    setError(null);
+    try {
+      await invoke("addon_install", { url: manifestUrl });
+      onAddonsChanged();
+    } catch (err) {
+      setError(typeof err === "string" ? err : "Failed to install starter addon");
+    } finally {
+      setInstallingStarterUrl(null);
+    }
+  };
+
+  const handleCopyUrl = async (manifestUrl: string) => {
+    try {
+      await navigator.clipboard.writeText(manifestUrl);
+      setCopiedUrl(manifestUrl);
+      window.setTimeout(() => {
+        setCopiedUrl((prev) => (prev === manifestUrl ? null : prev));
+      }, 1800);
+    } catch {
+      setError("Could not copy URL to clipboard");
+    }
+  };
 
   const homeCatalogs = useMemo<HomeCatalogRowItem[]>(() => {
     const items: HomeCatalogRowItem[] = [];
@@ -247,6 +319,52 @@ export function AddonsView({
         </p>
       )}
 
+      {/* Starter Public Addons Shelf */}
+      <section className="space-y-3">
+        <div className="flex flex-wrap items-baseline justify-between gap-2">
+          <div>
+            <h2 className="text-lg font-semibold text-white">Starter Public Addons</h2>
+            <p className="text-xs text-white/50">
+              Official metadata, subtitles, public domain cinema, and legal platform directories.
+            </p>
+          </div>
+        </div>
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          {STARTER_PUBLIC_ADDONS.map((starter) => {
+            const isInstalled = installedUrlsLower.has(starter.manifestUrl.toLowerCase());
+            const isBusy = installingStarterUrl === starter.manifestUrl;
+            return (
+              <div
+                key={starter.id}
+                className="flex items-start justify-between gap-3 rounded-2xl bg-white/[0.04] p-4 ring-1 ring-white/[0.08]"
+              >
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-2">
+                    <p className="truncate text-sm font-semibold text-white">{starter.name}</p>
+                    <span className="shrink-0 rounded-full bg-white/[0.08] px-2 py-0.5 text-[10px] font-medium text-white/70">
+                      {starter.category}
+                    </span>
+                  </div>
+                  <p className="mt-1 text-xs text-white/55">{starter.description}</p>
+                </div>
+                <button
+                  type="button"
+                  disabled={usesPrimaryAddons || isInstalled || isBusy}
+                  onClick={() => void handleInstallStarter(starter.manifestUrl)}
+                  className={`shrink-0 rounded-full px-3.5 py-1.5 text-xs font-semibold transition ${
+                    isInstalled
+                      ? "bg-emerald-500/20 text-emerald-300"
+                      : "apple-pill-cta disabled:opacity-50"
+                  }`}
+                >
+                  {isInstalled ? "Installed ✓" : isBusy ? "Adding..." : "Install"}
+                </button>
+              </div>
+            );
+          })}
+        </div>
+      </section>
+
       <div className="overflow-hidden rounded-2xl bg-white/[0.04] ring-1 ring-white/[0.08] divide-y divide-white/[0.06]">
         {addons.map(({ addon, manifest, error: manifestError }, index) => {
           const resources = manifest?.resources ?? [];
@@ -302,10 +420,45 @@ export function AddonsView({
                         v{manifest.version}
                       </span>
                     )}
+                    <span
+                      className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                        manifestError
+                          ? "bg-amber-500/20 text-amber-200"
+                          : "bg-emerald-500/15 text-emerald-300"
+                      }`}
+                    >
+                      <span
+                        className={`h-1.5 w-1.5 rounded-full ${
+                          manifestError ? "bg-amber-400" : "bg-emerald-400"
+                        }`}
+                      />
+                      {manifestError ? "Issue" : "OK"}
+                    </span>
                   </div>
-                  <p className="mt-0.5 truncate font-mono text-[11px] text-white/45">
-                    {addon.manifest_url}
-                  </p>
+                  <div className="mt-0.5 flex flex-wrap items-center gap-2">
+                    <p className="max-w-md truncate font-mono text-[11px] text-white/45">
+                      {addon.manifest_url}
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyUrl(addon.manifest_url)}
+                      className="text-[10px] font-medium text-white/45 transition hover:text-white"
+                    >
+                      {copiedUrl === addon.manifest_url ? "Copied!" : "Copy"}
+                    </button>
+                    {!usesPrimaryAddons && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setUrlInput(addon.manifest_url);
+                          window.scrollTo({ top: 0, behavior: "smooth" });
+                        }}
+                        className="text-[10px] font-medium text-white/45 transition hover:text-white"
+                      >
+                        Edit
+                      </button>
+                    )}
+                  </div>
                   {manifest?.description && (
                     <p className="mt-1 line-clamp-1 text-xs text-white/60">
                       {manifest.description}

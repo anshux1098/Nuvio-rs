@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type {
@@ -48,12 +48,33 @@ function statusPillClasses(status: string): string {
   }
 }
 
+function formatSpeed(bytesPerSec: number | undefined): string | null {
+  if (!bytesPerSec || !Number.isFinite(bytesPerSec) || bytesPerSec <= 0) return null;
+  return `${formatBytes(bytesPerSec)}/s`;
+}
+
+function formatEta(remainingBytes: number, bytesPerSec: number | undefined): string | null {
+  if (!bytesPerSec || !Number.isFinite(bytesPerSec) || bytesPerSec < 1024 || remainingBytes <= 0) {
+    return null;
+  }
+  const secs = Math.max(1, Math.round(remainingBytes / bytesPerSec));
+  if (secs < 60) return `${secs}s left`;
+  const mins = Math.floor(secs / 60);
+  if (mins < 60) return `${mins}m ${secs % 60}s left`;
+  const hrs = Math.floor(mins / 60);
+  return `${hrs}h ${mins % 60}m left`;
+}
+
 export function DownloadsView({ continueWatching = [], onPlayTarget }: DownloadsViewProps) {
   const [snapshot, setSnapshot] = useState<DownloadsSnapshotDto | null>(null);
   const [loading, setLoading] = useState(true);
   const [filter, setFilter] = useState<DownloadFilter>("all");
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [bulkBusy, setBulkBusy] = useState(false);
+  const [confirmRemoveId, setConfirmRemoveId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [speedMap, setSpeedMap] = useState<Record<string, number>>({});
+  const samplesRef = useRef<Record<string, { bytes: number; ts: number }>>({});
 
   const loadSnapshot = useCallback(async () => {
     try {
@@ -73,6 +94,34 @@ export function DownloadsView({ continueWatching = [], onPlayTarget }: Downloads
       "nuvio://downloads-updated",
       (event) => {
         const updated = event.payload;
+        const now = Date.now();
+        if (updated.status === "downloading") {
+          const prevSample = samplesRef.current[updated.id];
+          if (prevSample && now - prevSample.ts >= 400) {
+            const deltaBytes = updated.bytes_downloaded - prevSample.bytes;
+            const deltaSec = (now - prevSample.ts) / 1000;
+            if (deltaBytes >= 0 && deltaSec > 0) {
+              const instantBps = deltaBytes / deltaSec;
+              setSpeedMap((prev) => ({
+                ...prev,
+                [updated.id]: prev[updated.id]
+                  ? prev[updated.id] * 0.55 + instantBps * 0.45
+                  : instantBps,
+              }));
+            }
+            samplesRef.current[updated.id] = { bytes: updated.bytes_downloaded, ts: now };
+          } else if (!prevSample) {
+            samplesRef.current[updated.id] = { bytes: updated.bytes_downloaded, ts: now };
+          }
+        } else {
+          delete samplesRef.current[updated.id];
+          setSpeedMap((prev) => {
+            if (!(updated.id in prev)) return prev;
+            const next = { ...prev };
+            delete next[updated.id];
+            return next;
+          });
+        }
         setSnapshot((prev) => {
           if (!prev) return prev;
           const exists = prev.items.some((item) => item.id === updated.id);
@@ -135,6 +184,7 @@ export function DownloadsView({ continueWatching = [], onPlayTarget }: Downloads
 
   const handleRemove = async (id: string) => {
     setBusyId(id);
+    setConfirmRemoveId(null);
     setError(null);
     try {
       await invoke("downloads_remove", { id });
@@ -143,6 +193,61 @@ export function DownloadsView({ continueWatching = [], onPlayTarget }: Downloads
       setError(String(err));
     } finally {
       setBusyId(null);
+    }
+  };
+
+  const handleBulkPause = async () => {
+    const targets = (snapshot?.items ?? []).filter(
+      (i) => i.status === "downloading" || i.status === "queued"
+    );
+    if (targets.length === 0) return;
+    setBulkBusy(true);
+    setError(null);
+    try {
+      await Promise.allSettled(
+        targets.map((i) => invoke("downloads_pause", { id: i.id }))
+      );
+      await loadSnapshot();
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBulkBusy(false);
+    }
+  };
+
+  const handleBulkResume = async () => {
+    const targets = (snapshot?.items ?? []).filter(
+      (i) => i.status === "paused" || i.status === "failed"
+    );
+    if (targets.length === 0) return;
+    setBulkBusy(true);
+    setError(null);
+    try {
+      await Promise.allSettled(
+        targets.map((i) => invoke("downloads_resume", { id: i.id }))
+      );
+      await loadSnapshot();
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBulkBusy(false);
+    }
+  };
+
+  const handleClearCompleted = async () => {
+    const targets = (snapshot?.items ?? []).filter((i) => i.status === "completed");
+    if (targets.length === 0) return;
+    setBulkBusy(true);
+    setError(null);
+    try {
+      await Promise.allSettled(
+        targets.map((i) => invoke("downloads_remove", { id: i.id }))
+      );
+      await loadSnapshot();
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBulkBusy(false);
     }
   };
 
@@ -194,9 +299,25 @@ export function DownloadsView({ continueWatching = [], onPlayTarget }: Downloads
     }
   };
 
-  const totalCount = snapshot?.items.length ?? 0;
-  const completedCount =
-    snapshot?.items.filter((i) => i.status === "completed").length ?? 0;
+  const items = snapshot?.items ?? [];
+  const totalCount = items.length;
+  const completedCount = items.filter((i) => i.status === "completed").length;
+  const activeCount = items.filter(
+    (i) => i.status === "downloading" || i.status === "queued"
+  ).length;
+  const pausedOrFailedCount = items.filter(
+    (i) => i.status === "paused" || i.status === "failed"
+  ).length;
+  const totalSpeedBps = Object.values(speedMap).reduce((sum, v) => sum + v, 0);
+  const totalExpectedBytes = items.reduce(
+    (sum, i) => sum + (i.total_bytes ?? i.bytes_downloaded ?? 0),
+    0
+  );
+  const storedBytes = snapshot?.totalDiskBytes ?? 0;
+  const storagePct =
+    totalExpectedBytes > 0
+      ? Math.min(100, (storedBytes / Math.max(storedBytes, totalExpectedBytes)) * 100)
+      : 0;
 
   return (
     <div className="mx-auto max-w-6xl space-y-6 px-10 pb-24 pt-16">
@@ -206,7 +327,9 @@ export function DownloadsView({ continueWatching = [], onPlayTarget }: Downloads
           <p className="mt-1 text-sm text-white/55">
             {totalCount === 0
               ? "Download Direct/HTTP or P2P streams from any title page to watch offline anytime."
-              : `${completedCount} ready offline · ${formatBytes(snapshot?.totalDiskBytes)} stored locally`}
+              : `${completedCount} ready offline · ${formatBytes(storedBytes)} stored locally${
+                  totalSpeedBps > 0 ? ` · ${formatSpeed(totalSpeedBps)}` : ""
+                }`}
           </p>
         </div>
 
@@ -244,6 +367,62 @@ export function DownloadsView({ continueWatching = [], onPlayTarget }: Downloads
           </button>
         </div>
       </div>
+
+      {/* Disk Storage & Bulk Controls Bar */}
+      {totalCount > 0 && (
+        <div className="apple-glass flex flex-wrap items-center justify-between gap-4 rounded-2xl px-5 py-4">
+          <div className="min-w-[220px] flex-1 space-y-1.5">
+            <div className="flex items-center justify-between text-xs">
+              <span className="font-medium text-white/80">Local Offline Storage</span>
+              <span className="font-mono text-white/60">
+                {formatBytes(storedBytes)}
+                {totalExpectedBytes > storedBytes
+                  ? ` / ${formatBytes(totalExpectedBytes)} queued`
+                  : ""}
+              </span>
+            </div>
+            <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/[0.08]">
+              <div
+                className="h-full rounded-full bg-gradient-to-r from-[#0A84FF] to-emerald-400 transition-all duration-300"
+                style={{ width: `${Math.max(storagePct, storedBytes > 0 ? 4 : 0)}%` }}
+              />
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {activeCount > 0 && (
+              <button
+                type="button"
+                disabled={bulkBusy}
+                onClick={() => void handleBulkPause()}
+                className="rounded-full bg-white/[0.09] px-3.5 py-1.5 text-xs font-medium text-white/90 transition hover:bg-white/[0.18] disabled:opacity-50"
+              >
+                Pause All ({activeCount})
+              </button>
+            )}
+            {pausedOrFailedCount > 0 && (
+              <button
+                type="button"
+                disabled={bulkBusy}
+                onClick={() => void handleBulkResume()}
+                className="rounded-full bg-[#0A84FF]/25 px-3.5 py-1.5 text-xs font-semibold text-[#8CC8FF] transition hover:bg-[#0A84FF]/40 disabled:opacity-50"
+              >
+                Resume All ({pausedOrFailedCount})
+              </button>
+            )}
+            {completedCount > 0 && (
+              <button
+                type="button"
+                disabled={bulkBusy}
+                onClick={() => void handleClearCompleted()}
+                className="rounded-full bg-white/[0.06] px-3.5 py-1.5 text-xs font-medium text-white/65 transition hover:bg-red-500/20 hover:text-red-200 disabled:opacity-50"
+              >
+                Clear Completed
+              </button>
+            )}
+          </div>
+        </div>
+      )}
 
       {error && (
         <div className="rounded-2xl border border-red-500/30 bg-red-950/30 px-4 py-3 text-xs text-red-200">
@@ -335,6 +514,14 @@ export function DownloadsView({ continueWatching = [], onPlayTarget }: Downloads
                         {formatBytes(item.bytes_downloaded)}
                         {item.total_bytes ? ` / ${formatBytes(item.total_bytes)}` : ""}
                         {item.total_bytes ? ` (${pct.toFixed(0)}%)` : ""}
+                        {item.status === "downloading" && formatSpeed(speedMap[item.id])
+                          ? ` · ${formatSpeed(speedMap[item.id])}`
+                          : ""}
+                        {item.status === "downloading" &&
+                        item.total_bytes &&
+                        formatEta(item.total_bytes - item.bytes_downloaded, speedMap[item.id])
+                          ? ` · ${formatEta(item.total_bytes - item.bytes_downloaded, speedMap[item.id])}`
+                          : ""}
                       </span>
                     </div>
 
@@ -370,18 +557,38 @@ export function DownloadsView({ continueWatching = [], onPlayTarget }: Downloads
                       onClick={() => void handleResume(item.id)}
                       className="rounded-full bg-[#0A84FF]/25 px-4 py-1.5 text-xs font-semibold text-[#8CC8FF] hover:bg-[#0A84FF]/40 disabled:opacity-50"
                     >
-                      Resume
+                      {item.status === "failed" ? "Retry" : "Resume"}
                     </button>
                   )}
 
-                  <button
-                    type="button"
-                    disabled={isBusy}
-                    onClick={() => void handleRemove(item.id)}
-                    className="rounded-full bg-white/[0.06] px-3.5 py-1.5 text-xs font-medium text-white/70 hover:bg-red-500/20 hover:text-red-200 disabled:opacity-50"
-                  >
-                    Remove
-                  </button>
+                  {confirmRemoveId === item.id ? (
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => void handleRemove(item.id)}
+                        className="rounded-full bg-red-500 px-3 py-1.5 text-xs font-semibold text-white hover:bg-red-400 disabled:opacity-50"
+                      >
+                        Confirm
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmRemoveId(null)}
+                        className="rounded-full bg-white/[0.08] px-3 py-1.5 text-xs font-medium text-white/75 hover:bg-white/[0.16] hover:text-white"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={isBusy}
+                      onClick={() => setConfirmRemoveId(item.id)}
+                      className="rounded-full bg-white/[0.06] px-3.5 py-1.5 text-xs font-medium text-white/70 hover:bg-red-500/20 hover:text-red-200 disabled:opacity-50"
+                    >
+                      Remove
+                    </button>
+                  )}
                 </div>
               </div>
             );

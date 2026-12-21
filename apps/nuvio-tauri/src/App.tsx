@@ -12,7 +12,7 @@ import { DetailView } from "./components/DetailView";
 import { DiscoverView } from "./components/DiscoverView";
 import { DownloadsView } from "./components/DownloadsView";
 import { HomeView } from "./components/HomeView";
-import { LibraryView } from "./components/LibraryView";
+import { LibraryView, type LibraryFilterType } from "./components/LibraryView";
 import { SearchView } from "./components/SearchView";
 import type { SettingsSection } from "./components/SettingsView";
 import { Titlebar, type NavTab } from "./components/Titlebar";
@@ -111,6 +111,9 @@ export function App() {
   const [screensaverActive, setScreensaverActive] = useState(false);
   const [dragOverlayActive, setDragOverlayActive] = useState(false);
   const [globalToast, setGlobalToast] = useState<string | null>(null);
+  const [libraryInitialFilter, setLibraryInitialFilter] =
+    useState<LibraryFilterType>("all");
+  const [libraryFilterNonce, setLibraryFilterNonce] = useState(0);
 
   const scrollContainerRef = useRef<HTMLElement | null>(null);
   const globalToastTimerRef = useRef<number | null>(null);
@@ -955,6 +958,12 @@ export function App() {
                     setDetailRoute(null);
                     setActiveTab("addons");
                   }}
+                  onOpenWatched={() => {
+                    setDetailRoute(null);
+                    setLibraryInitialFilter("watched");
+                    setLibraryFilterNonce((n) => n + 1);
+                    setActiveTab("library");
+                  }}
                   onFeaturedItemsChange={setFeaturedItems}
                 />
               </div>
@@ -996,7 +1005,10 @@ export function App() {
                   key={`library-p${bootstrap.active_profile.profile_index}`}
                   items={bootstrap.library_items}
                   watchedKeys={bootstrap.watched_keys ?? []}
+                  continueWatching={bootstrap.continue_watching}
                   initialSubTab={activeTab === "calendar" ? "calendar" : "watchlist"}
+                  initialFilter={libraryInitialFilter}
+                  filterNonce={libraryFilterNonce}
                   onSubTabChange={(sub) =>
                     setActiveTab(sub === "calendar" ? "calendar" : "library")
                   }

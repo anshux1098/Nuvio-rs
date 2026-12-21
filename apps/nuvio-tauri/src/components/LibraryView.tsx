@@ -7,21 +7,40 @@ import type {
   LibraryToggleResult,
   LocalMediaPlayResult,
   PlayerLaunchTarget,
+  WatchProgressEntry,
 } from "../types/stremio";
 import { useParallaxTilt } from "../hooks/useParallaxTilt";
 import { useSpatialNav } from "../hooks/useSpatialNav";
 import { optimizeImageUrl } from "../utils/imageUrl";
 
+function isLibraryItemWatched(item: LibraryItem, watchedKeys: string[]): boolean {
+  const isSeries = ["series", "tv", "anime"].includes(item.content_type.toLowerCase());
+  if (isSeries) {
+    const prefix = `${item.content_id}_s`;
+    return watchedKeys.some((k) => k === item.content_id || k.startsWith(prefix));
+  }
+  return watchedKeys.includes(item.content_id);
+}
+
 interface LibraryCardProps {
   item: LibraryItem;
+  isWatched?: boolean;
+  progressEntry?: WatchProgressEntry;
   onOpenDetail: (mediaType: string, id: string) => void;
   onRemove: (item: LibraryItem) => void;
 }
 
-function LibraryCard({ item, onOpenDetail, onRemove }: LibraryCardProps) {
+function LibraryCard({
+  item,
+  isWatched = false,
+  progressEntry,
+  onOpenDetail,
+  onRemove,
+}: LibraryCardProps) {
   const { cardRef, onPointerEnter, onPointerMove, onPointerLeave } =
     useParallaxTilt<HTMLDivElement>();
   const posterUrl = optimizeImageUrl(item.poster, "poster");
+  const showProgressBar = !isWatched && progressEntry && progressEntry.progress_percent > 0;
 
   return (
     <div className="flex flex-col">
@@ -52,6 +71,26 @@ function LibraryCard({ item, onOpenDetail, onRemove }: LibraryCardProps) {
             </div>
           )}
           <div className="tvos-card-glare pointer-events-none absolute inset-0 rounded-2xl" />
+          {isWatched && (
+            <span className="pointer-events-none absolute top-2 right-2 rounded-full bg-emerald-500/90 px-2 py-0.5 text-[10px] font-semibold text-white shadow">
+              ✓ Watched
+            </span>
+          )}
+          {showProgressBar && progressEntry && (
+            <>
+              <span className="pointer-events-none absolute top-2 right-2 rounded-full bg-black/75 px-2 py-0.5 font-mono text-[10px] font-medium text-white/95 backdrop-blur-md">
+                {progressEntry.season_number != null && progressEntry.episode_number != null
+                  ? `S${progressEntry.season_number}E${progressEntry.episode_number}`
+                  : `${Math.round(progressEntry.progress_percent)}%`}
+              </span>
+              <div className="absolute inset-x-0 bottom-0 h-[3px] bg-white/20">
+                <div
+                  className="h-full bg-[#0A84FF]"
+                  style={{ width: `${Math.min(100, Math.max(4, progressEntry.progress_percent))}%` }}
+                />
+              </div>
+            </>
+          )}
         </div>
       </button>
       <div className="mt-2.5 flex items-start justify-between gap-2">
@@ -73,14 +112,17 @@ function LibraryCard({ item, onOpenDetail, onRemove }: LibraryCardProps) {
   );
 }
 
-type LibraryFilterType = "all" | "movie" | "series" | "unwatched";
+export type LibraryFilterType = "all" | "movie" | "series" | "unwatched" | "watched";
 type LibrarySortMode = "recent" | "title" | "rating";
 type LibrarySubTab = "watchlist" | "calendar";
 
 interface LibraryViewProps {
   items: LibraryItem[];
   watchedKeys?: string[];
+  continueWatching?: WatchProgressEntry[];
   initialSubTab?: LibrarySubTab;
+  initialFilter?: LibraryFilterType;
+  filterNonce?: number;
   onSubTabChange?: (tab: LibrarySubTab) => void;
   onOpenDetail: (mediaType: string, id: string) => void;
   onLibraryChanged: () => void;
@@ -90,14 +132,17 @@ interface LibraryViewProps {
 export function LibraryView({
   items,
   watchedKeys = [],
+  continueWatching = [],
   initialSubTab = "watchlist",
+  initialFilter = "all",
+  filterNonce = 0,
   onSubTabChange,
   onOpenDetail,
   onLibraryChanged,
   onPlayTarget,
 }: LibraryViewProps) {
   const [subTab, setSubTab] = useState<LibrarySubTab>(initialSubTab);
-  const [filterType, setFilterType] = useState<LibraryFilterType>("all");
+  const [filterType, setFilterType] = useState<LibraryFilterType>(initialFilter);
   const [sortBy, setSortBy] = useState<LibrarySortMode>("recent");
   const [showOpenMedia, setShowOpenMedia] = useState(false);
   const [openInput, setOpenInput] = useState("");
@@ -111,6 +156,13 @@ export function LibraryView({
     setSubTab(initialSubTab);
   }, [initialSubTab]);
 
+  useEffect(() => {
+    if (filterNonce > 0) {
+      setFilterType(initialFilter);
+      setSubTab("watchlist");
+    }
+  }, [initialFilter, filterNonce]);
+
   const selectSubTab = (next: LibrarySubTab) => {
     setSubTab(next);
     onSubTabChange?.(next);
@@ -122,14 +174,10 @@ export function LibraryView({
     .filter((item) => {
       if (filterType === "all") return true;
       if (filterType === "unwatched") {
-        const isSeries = ["series", "tv", "anime"].includes(item.content_type.toLowerCase());
-        if (isSeries) {
-          const prefix = `${item.content_id}_s`;
-          return !watchedKeys.some(
-            (k) => k === item.content_id || k.startsWith(prefix)
-          );
-        }
-        return !watchedKeys.includes(item.content_id);
+        return !isLibraryItemWatched(item, watchedKeys);
+      }
+      if (filterType === "watched") {
+        return isLibraryItemWatched(item, watchedKeys);
       }
       if (filterType === "series") {
         return ["series", "tv", "anime"].includes(item.content_type.toLowerCase());
@@ -283,7 +331,7 @@ export function LibraryView({
         {subTab === "watchlist" && (
         <div className="flex flex-wrap items-center gap-3">
           <div className="flex gap-1 rounded-full border border-white/[0.1] bg-white/[0.05] p-1">
-            {(["all", "movie", "series", "unwatched"] as const).map((tab) => (
+            {(["all", "movie", "series", "unwatched", "watched"] as const).map((tab) => (
               <button
                 key={tab}
                 type="button"
@@ -405,19 +453,29 @@ export function LibraryView({
       {filtered.length === 0 ? (
         <div className="apple-glass rounded-2xl p-10 text-center text-sm text-white/55">
           {items.length === 0
-            ? 'Your library is empty. Open any title and click "Add to Library".'
-            : "No saved items match the active filter."}
+            ? 'Your library is empty. Open any title and click "Add to Library", or finish watching a movie/show to auto-add it under Watched.'
+            : filterType === "watched"
+              ? "Nothing marked as watched yet. Titles reaching 90% completion or marked watched appear here."
+              : "No saved items match the active filter."}
         </div>
       ) : (
         <div className="grid grid-cols-2 gap-6 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6">
-          {filtered.map((item) => (
-            <LibraryCard
-              key={item.item_key}
-              item={item}
-              onOpenDetail={onOpenDetail}
-              onRemove={(entry) => void handleRemove(entry)}
-            />
-          ))}
+          {filtered.map((item) => {
+            const watched = isLibraryItemWatched(item, watchedKeys);
+            const progressEntry = continueWatching.find(
+              (cw) => cw.content_id === item.content_id
+            );
+            return (
+              <LibraryCard
+                key={item.item_key}
+                item={item}
+                isWatched={watched}
+                progressEntry={progressEntry}
+                onOpenDetail={onOpenDetail}
+                onRemove={(entry) => void handleRemove(entry)}
+              />
+            );
+          })}
         </div>
       )}
         </>
