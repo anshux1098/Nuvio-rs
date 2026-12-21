@@ -33,8 +33,10 @@ import androidx.tv.material3.Icon
 import androidx.tv.material3.Text
 import coil3.compose.AsyncImage
 import com.nuvio.tv.model.MetaPreview
+import com.nuvio.tv.model.WatchProgressEntry
 import com.nuvio.tv.state.NuvioAppState
 import com.nuvio.tv.ui.components.TvActionButton
+import com.nuvio.tv.ui.components.TvChip
 import com.nuvio.tv.ui.components.TvPosterCard
 import com.nuvio.tv.ui.theme.NuvioColors
 import kotlinx.coroutines.delay
@@ -93,7 +95,29 @@ fun HomeScreen(app: NuvioAppState) {
     var pendingFocusPreview by remember { mutableStateOf<MetaPreview?>(null) }
     var focusedPreview by remember { mutableStateOf<MetaPreview?>(null) }
     var quickActionItem by remember { mutableStateOf<MetaPreview?>(null) }
+    var cwActionItem by remember { mutableStateOf<WatchProgressEntry?>(null) }
+    var homeFilter by remember { mutableStateOf("all") }
     val trailerKeyCache = remember { mutableStateMapOf<String, String?>() }
+
+    val matchesHomeFilter: (String) -> Boolean = remember(homeFilter) {
+        { mediaType ->
+            when (homeFilter) {
+                "movie" -> mediaType.equals("movie", ignoreCase = true)
+                "series" -> mediaType.lowercase() in listOf("series", "tv", "anime")
+                else -> true
+            }
+        }
+    }
+    val filteredCw = remember(continueWatching, matchesHomeFilter) {
+        continueWatching.filter { matchesHomeFilter(it.contentType) }
+    }
+    val filteredCatalogKeys = remember(orderedCatalogKeys, matchesHomeFilter) {
+        if (homeFilter == "all") orderedCatalogKeys
+        else orderedCatalogKeys.mapNotNull { (key, title, metas) ->
+            val kept = metas.filter { matchesHomeFilter(it.type) }
+            if (kept.isEmpty()) null else Triple(key, title, kept)
+        }
+    }
 
     // Debounce rapid D-pad card sweeps so the hero backdrop doesn't churn on every key tick
     LaunchedEffect(pendingFocusPreview) {
@@ -303,8 +327,20 @@ fun HomeScreen(app: NuvioAppState) {
             }
         }
 
+        // Quick Filter Pills (All · Movies · Series)
+        item(key = "home_filter_pills") {
+            Row(
+                modifier = Modifier.padding(horizontal = 48.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                TvChip("All", homeFilter == "all", { homeFilter = "all" })
+                TvChip("Movies", homeFilter == "movie", { homeFilter = "movie" })
+                TvChip("Series", homeFilter == "series", { homeFilter = "series" })
+            }
+        }
+
         // Continue Watching
-        if (continueWatching.isNotEmpty()) {
+        if (filteredCw.isNotEmpty()) {
             item(key = "continue_watching") {
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Text(
@@ -318,7 +354,7 @@ fun HomeScreen(app: NuvioAppState) {
                         contentPadding = PaddingValues(horizontal = 48.dp, vertical = 10.dp),
                         horizontalArrangement = Arrangement.spacedBy(18.dp),
                     ) {
-                        items(continueWatching.distinctBy { it.progressKey }, key = { it.progressKey }) { entry ->
+                        items(filteredCw.distinctBy { it.progressKey }, key = { it.progressKey }) { entry ->
                             val sub = buildString {
                                 if (entry.seasonNumber != null && entry.episodeNumber != null) {
                                     append("S${entry.seasonNumber}E${entry.episodeNumber}")
@@ -345,6 +381,7 @@ fun HomeScreen(app: NuvioAppState) {
                                         description = sub,
                                     )
                                 },
+                                onLongClick = { cwActionItem = entry },
                                 onClick = { app.resumeContinueWatching(entry) },
                             )
                         }
@@ -453,7 +490,7 @@ fun HomeScreen(app: NuvioAppState) {
         }
 
         // Addon Catalog Rows
-        itemsIndexed(orderedCatalogKeys.distinctBy { it.first }, key = { _, triple -> triple.first }) { idx, (_, title, metas) ->
+        itemsIndexed(filteredCatalogKeys.distinctBy { it.first }, key = { _, triple -> triple.first }) { idx, (_, title, metas) ->
             val landscape = idx % 3 == 1
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text(
@@ -485,6 +522,55 @@ fun HomeScreen(app: NuvioAppState) {
                         )
                     }
                 }
+            }
+        }
+    }
+
+    // Continue Watching Long-Press Quick Actions
+    cwActionItem?.let { entry ->
+        Dialog(onDismissRequest = { cwActionItem = null }) {
+            Column(
+                modifier = Modifier
+                    .width(420.dp)
+                    .clip(RoundedCornerShape(20.dp))
+                    .background(NuvioColors.BgSurface)
+                    .border(1.5.dp, NuvioColors.BorderSubtle, RoundedCornerShape(20.dp))
+                    .padding(24.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Text(entry.title, fontSize = 20.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                Text("${entry.progressPercent.toInt()}% watched", fontSize = 13.sp, color = NuvioColors.TextSecondary)
+                TvActionButton(
+                    text = "Resume Playback",
+                    primary = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    onClick = {
+                        cwActionItem = null
+                        app.resumeContinueWatching(entry)
+                    },
+                )
+                TvActionButton(
+                    text = "✓ Mark as Watched",
+                    modifier = Modifier.fillMaxWidth(),
+                    onClick = {
+                        app.markWatchProgressWatched(entry)
+                        cwActionItem = null
+                    },
+                )
+                TvActionButton(
+                    text = "Remove from Continue Watching",
+                    danger = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    onClick = {
+                        app.removeWatchProgressEntry(entry.progressKey)
+                        cwActionItem = null
+                    },
+                )
+                TvActionButton(
+                    text = "Cancel",
+                    modifier = Modifier.fillMaxWidth(),
+                    onClick = { cwActionItem = null },
+                )
             }
         }
     }

@@ -901,6 +901,31 @@ class NuvioExoPlayerEngine(
         }
     }
 
+    val hasNextSource: Boolean
+        get() = fallbackCursor < currentTarget.fallbackStreams.size
+
+    fun tryNextSource(): Boolean {
+        val curTarget = currentTarget
+        while (fallbackCursor < curTarget.fallbackStreams.size) {
+            val nextStream = curTarget.fallbackStreams[fallbackCursor++]
+            val direct = nextStream.url?.trim()?.takeIf { it.isNotEmpty() }
+            if (direct != null) {
+                app.showToast("Trying next source...")
+                val nextTarget = curTarget.copy(
+                    url = direct,
+                    headers = nextStream.effectiveHeaders(),
+                    linkCacheKey = null,
+                    resumePositionMs = (player?.currentPosition ?: curTarget.resumePositionMs),
+                )
+                currentTarget = nextTarget
+                snapshot.value = snapshot.value.copy(error = null, isBuffering = true)
+                buildPlayer(nextTarget)
+                return true
+            }
+        }
+        return false
+    }
+
     fun switchSourceStream(stream: StreamItem) {
         val exo = player ?: return
         val pos = exo.currentPosition

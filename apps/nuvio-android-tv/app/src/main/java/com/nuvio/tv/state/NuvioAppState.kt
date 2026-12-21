@@ -1044,6 +1044,149 @@ class NuvioAppState(
         runCatching { rust.removeDownload(id); refreshDownloads() }
             .onFailure { showToast("Remove failed: ${it.message}") }
     }
+    fun pauseAllDownloads() = scope.launch {
+        val targets = downloads.value.items.filter { it.status == "downloading" || it.status == "queued" }
+        targets.forEach { runCatching { rust.pauseDownload(it.id) } }
+        refreshDownloads()
+    }
+    fun resumeAllDownloads() = scope.launch {
+        val targets = downloads.value.items.filter { it.status == "paused" || it.status == "failed" }
+        targets.forEach { runCatching { rust.resumeDownload(it.id) } }
+        refreshDownloads()
+    }
+    fun clearCompletedDownloads() = scope.launch {
+        val targets = downloads.value.items.filter { it.status == "completed" }
+        targets.forEach { runCatching { rust.removeDownload(it.id) } }
+        refreshDownloads()
+    }
+    fun markWatchProgressWatched(entry: WatchProgressEntry) = scope.launch {
+        runCatching {
+            rust.markWatched(
+                MarkWatchedInput(
+                    contentId = entry.contentId,
+                    contentType = entry.contentType,
+                    videoId = entry.videoId,
+                    title = entry.title,
+                    poster = entry.poster,
+                    backdrop = entry.backdrop,
+                    seasonNumber = entry.seasonNumber,
+                    episodeNumber = entry.episodeNumber,
+                    episodeTitle = entry.episodeTitle,
+                    durationMs = entry.durationMs.takeIf { it > 0L },
+                )
+            )
+            refreshBootstrap(forceRefresh = false)
+            showToast("Marked as watched")
+        }.onFailure { showToast("Failed: ${it.message}") }
+    }
+    fun removeWatchProgressEntry(progressKey: String) = scope.launch {
+        runCatching {
+            rust.removeWatchProgress(progressKey)
+            refreshBootstrap(forceRefresh = false)
+        }.onFailure { showToast("Failed: ${it.message}") }
+    }
+    fun toggleWatchedForMeta(meta: MetaDetail, currentlyWatched: Boolean, episodeVideoId: String? = null) = scope.launch {
+        val ep = episodeVideoId?.let { vid -> meta.videos.firstOrNull { it.id == vid } }
+        val progressKey = if (ep?.season != null && ep.episode != null) {
+            "${meta.id}_s${ep.season}e${ep.episode}"
+        } else meta.id
+        runCatching {
+            if (currentlyWatched) {
+                rust.removeWatchProgress(progressKey)
+                meta.imdbId?.takeIf { it != meta.id && ep == null }?.let {
+                    runCatching { rust.removeWatchProgress(it) }
+                }
+                showToast("Removed from Watched")
+            } else {
+                val parsedMins = meta.runtime?.filter { it.isDigit() }?.toLongOrNull()
+                rust.markWatched(
+                    MarkWatchedInput(
+                        contentId = meta.id,
+                        contentType = meta.type,
+                        videoId = ep?.id ?: meta.id,
+                        title = meta.name,
+                        poster = meta.poster,
+                        backdrop = ep?.thumbnail ?: meta.background,
+                        seasonNumber = ep?.season,
+                        episodeNumber = ep?.episode,
+                        episodeTitle = ep?.title,
+                        durationMs = ep?.runtimeMinutes?.toLong()?.times(60_000L)
+                            ?: parsedMins?.times(60_000L),
+                    )
+                )
+                showToast("Marked as watched")
+            }
+            refreshBootstrap(forceRefresh = false)
+        }.onFailure { showToast("Failed: ${it.message}") }
+    }
+    fun toggleWatchedForSeason(meta: MetaDetail, episodes: List<VideoItem>, markWatched: Boolean) = scope.launch {
+        runCatching {
+            episodes.forEach { ep ->
+                val epKey = if (ep.season != null && ep.episode != null) {
+                    "${meta.id}_s${ep.season}e${ep.episode}"
+                } else ep.id
+                if (markWatched) {
+                    rust.markWatched(
+                        MarkWatchedInput(
+                            contentId = meta.id,
+                            contentType = meta.type,
+                            videoId = ep.id,
+                            title = meta.name,
+                            poster = meta.poster,
+                            backdrop = ep.thumbnail ?: meta.background,
+                            seasonNumber = ep.season,
+                            episodeNumber = ep.episode,
+                            episodeTitle = ep.title,
+                            durationMs = ep.runtimeMinutes?.toLong()?.times(60_000L),
+                        )
+                    )
+                } else {
+                    runCatching { rust.removeWatchProgress(epKey) }
+                }
+            }
+            refreshBootstrap(forceRefresh = false)
+            showToast(if (markWatched) "Season marked watched" else "Season unmarked")
+        }.onFailure { showToast("Failed: ${it.message}") }
+    }
+    fun downloadSeason(meta: MetaDetail, episodes: List<VideoItem>) = scope.launch {
+        var queued = 0
+        episodes.forEach { ep ->
+            val stream = runCatching {
+                val groups = rust.fetchStreamsProgressive("dl_${ep.id}", meta.type, ep.id)
+                groups.flatMap { it.streams }
+                    .filter { !it.url.isNullOrBlank() || !it.infoHash.isNullOrBlank() }
+                    .maxByOrNull { it.score?.score ?: 0 }
+            }.getOrNull()
+            if (stream != null) {
+                runCatching {
+                    rust.startDownload(
+                        StartDownloadInput(
+                            contentId = meta.id,
+                            contentType = meta.type,
+                            videoId = ep.id,
+                            title = meta.name,
+                            episodeTitle = ep.title,
+                            seasonNumber = ep.season,
+                            episodeNumber = ep.episode,
+                            poster = meta.poster,
+                            backdrop = ep.thumbnail ?: meta.background ?: meta.poster,
+                            url = stream.url,
+                            headers = stream.effectiveHeaders().takeIf { it.isNotEmpty() },
+                            infoHash = stream.infoHash,
+                            fileIdx = stream.fileIdx,
+                            fileMustInclude = stream.fileMustInclude ?: stream.behaviorHints?.filename,
+                            sources = stream.sources.takeIf { it.isNotEmpty() },
+                            suggestedFileName = stream.behaviorHints?.filename,
+                            totalBytes = stream.score?.sizeBytes ?: stream.behaviorHints?.videoSize,
+                        )
+                    )
+                    queued++
+                }
+            }
+        }
+        refreshDownloads()
+        showToast("Queued $queued episode${if (queued == 1) "" else "s"} for offline download")
+    }
     fun playOfflineDownload(rec: OfflineDownloadRecord) = scope.launch {
         runCatching { rust.playDownload(rec.id) }.onSuccess { local ->
             launchResolvedTarget(

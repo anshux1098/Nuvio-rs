@@ -56,6 +56,7 @@ fun DetailScreen(app: NuvioAppState) {
     val resolvingInstant by app.resolvingInstantPlay.collectAsState()
     var showInfoDialog by remember { mutableStateOf(false) }
     var instantCurtainDismissed by remember { mutableStateOf(false) }
+    var streamFilter by remember { mutableStateOf("all") }
     val inLibrary = remember(library, state.id, state.mediaType) {
         library.any { it.contentId == state.id && it.contentType == state.mediaType }
     }
@@ -67,9 +68,48 @@ fun DetailScreen(app: NuvioAppState) {
             .filter { state.selectedSeason == null || it.season == state.selectedSeason }
             .sortedBy { it.episode ?: 0 }
     }
+    val isHeroWatched = remember(meta, state.activeVideoId, watchedKeys) {
+        if (meta == null) false
+        else if (meta.videos.isEmpty()) {
+            meta.id in watchedKeys || (meta.imdbId != null && meta.imdbId in watchedKeys)
+        } else {
+            val activeEp = state.activeVideoId?.let { vid -> meta.videos.firstOrNull { it.id == vid } }
+            if (activeEp?.season != null && activeEp.episode != null) {
+                "${meta.id}_s${activeEp.season}e${activeEp.episode}" in watchedKeys || activeEp.id in watchedKeys
+            } else {
+                watchedKeys.any { it == meta.id || it.startsWith("${meta.id}_s") }
+            }
+        }
+    }
+    val allSeasonWatched = remember(meta, seasonEpisodes, watchedKeys) {
+        meta != null && seasonEpisodes.isNotEmpty() && seasonEpisodes.all { ep ->
+            (ep.season != null && ep.episode != null && "${meta.id}_s${ep.season}e${ep.episode}" in watchedKeys) ||
+                ep.id in watchedKeys
+        }
+    }
 
     val flattenedStreams = remember(state.streamGroups) {
         state.streamGroups.flatMap { grp -> grp.streams.map { grp.addonName to it } }
+    }
+    val filteredStreams = remember(flattenedStreams, streamFilter) {
+        when (streamFilter) {
+            "4k" -> flattenedStreams.filter { (_, s) ->
+                val res = s.score?.resolution?.lowercase().orEmpty()
+                val text = "${s.displayTitle()} ${s.detailLine()}".lowercase()
+                res == "2160p" || res == "4k" || "2160p" in text || "4k" in text || "uhd" in text
+            }
+            "1080p" -> flattenedStreams.filter { (_, s) ->
+                val res = s.score?.resolution?.lowercase().orEmpty()
+                val text = "${s.displayTitle()} ${s.detailLine()}".lowercase()
+                res == "1080p" || "1080p" in text
+            }
+            "cached" -> flattenedStreams.filter { (_, s) -> s.score?.isCached == true }
+            "direct" -> flattenedStreams.filter { (_, s) ->
+                val u = s.url?.lowercase().orEmpty()
+                s.score?.isDirect == true || u.startsWith("http://") || u.startsWith("https://")
+            }
+            else -> flattenedStreams
+        }
     }
 
     LazyColumn(
@@ -188,6 +228,12 @@ fun DetailScreen(app: NuvioAppState) {
                                     },
                                     onClick = { app.toggleLibraryForMeta(meta) },
                                 )
+                                TvActionButton(
+                                    text = if (isHeroWatched) "✓ Watched" else "Mark Watched",
+                                    onClick = {
+                                        app.toggleWatchedForMeta(meta, isHeroWatched, state.activeVideoId)
+                                    },
+                                )
                                 val firstTrailer = meta.trailers.firstOrNull { it.key.isNotBlank() }
                                 if (firstTrailer != null) {
                                     TvActionButton(
@@ -243,7 +289,26 @@ fun DetailScreen(app: NuvioAppState) {
                     modifier = Modifier.padding(horizontal = 28.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Text("Episodes", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = NuvioColors.TextPrimary)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("Episodes", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = NuvioColors.TextPrimary)
+                        if (meta != null && seasonEpisodes.isNotEmpty()) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                TvActionButton(
+                                    text = if (allSeasonWatched) "✓ Season Watched" else "Mark Season Watched",
+                                    onClick = { app.toggleWatchedForSeason(meta, seasonEpisodes, !allSeasonWatched) },
+                                )
+                                TvActionButton(
+                                    text = "Download Season",
+                                    leadingIcon = { Icon(Icons.Default.Download, null) },
+                                    onClick = { app.downloadSeason(meta, seasonEpisodes) },
+                                )
+                            }
+                        }
+                    }
                     LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         items(seasons) { s ->
                             TvChip(
@@ -378,42 +443,60 @@ fun DetailScreen(app: NuvioAppState) {
         }
 
         item(key = "streams_header") {
-            Row(
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 28.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
+                verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Text(
-                    text = if (state.loadingStreams) "Streams (Resolving addons...)" else "Available Streams (${flattenedStreams.size})",
-                    fontSize = 20.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = NuvioColors.TextPrimary,
-                )
-                if (state.subtitles.isNotEmpty()) {
-                    val totalSubs = state.subtitles.sumOf { it.subtitles.size }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
                     Text(
-                        text = "$totalSubs external subtitles indexed",
-                        fontSize = 12.sp,
-                        color = NuvioColors.Accent,
+                        text = if (state.loadingStreams) "Streams (Resolving addons...)" else "Available Streams (${filteredStreams.size} / ${flattenedStreams.size})",
+                        fontSize = 20.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = NuvioColors.TextPrimary,
                     )
+                    if (state.subtitles.isNotEmpty()) {
+                        val totalSubs = state.subtitles.sumOf { it.subtitles.size }
+                        Text(
+                            text = "$totalSubs external subtitles indexed",
+                            fontSize = 12.sp,
+                            color = NuvioColors.Accent,
+                        )
+                    }
+                }
+                if (flattenedStreams.isNotEmpty()) {
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        item { TvChip("All", streamFilter == "all", { streamFilter = "all" }) }
+                        item { TvChip("4K", streamFilter == "4k", { streamFilter = "4k" }) }
+                        item { TvChip("1080p", streamFilter == "1080p", { streamFilter = "1080p" }) }
+                        item { TvChip("Cached", streamFilter == "cached", { streamFilter = "cached" }) }
+                        item { TvChip("Direct", streamFilter == "direct", { streamFilter = "direct" }) }
+                    }
                 }
             }
         }
 
-        if (flattenedStreams.isEmpty() && !state.loadingStreams) {
+        if (filteredStreams.isEmpty() && !state.loadingStreams) {
             item {
                 Text(
-                    text = "No streams returned by enabled addons for this selection.",
+                    text = if (flattenedStreams.isEmpty()) {
+                        "No streams returned by enabled addons for this selection."
+                    } else {
+                        "No streams match the selected filter."
+                    },
                     color = NuvioColors.TextSecondary,
                     modifier = Modifier.padding(horizontal = 28.dp),
                 )
             }
         }
 
-        items(flattenedStreams.size, key = { idx -> "stream_$idx" }) { idx ->
-            val (addonName, stream) = flattenedStreams[idx]
+        items(filteredStreams.size, key = { idx -> "stream_${streamFilter}_$idx" }) { idx ->
+            val (addonName, stream) = filteredStreams[idx]
             StreamRowCard(
                 addonName = addonName,
                 stream = stream,

@@ -33,11 +33,41 @@ import kotlinx.coroutines.withContext
 fun DownloadsScreen(app: NuvioAppState) {
     val snapshot by app.downloads.collectAsState()
     var freeSpace by remember { mutableStateOf("") }
+    var confirmDeleteId by remember { mutableStateOf<String?>(null) }
+    val samples = remember { mutableStateMapOf<String, Pair<Long, Long>>() }
+    val speedBps = remember { mutableStateMapOf<String, Long>() }
+
+    LaunchedEffect(snapshot.items) {
+        val now = System.currentTimeMillis()
+        snapshot.items.forEach { rec ->
+            if (rec.status == "downloading") {
+                val prev = samples[rec.id]
+                if (prev != null && now - prev.second >= 400L) {
+                    val deltaBytes = (rec.bytesDownloaded - prev.first).coerceAtLeast(0L)
+                    val deltaMs = (now - prev.second).coerceAtLeast(1L)
+                    speedBps[rec.id] = (deltaBytes * 1000L) / deltaMs
+                    samples[rec.id] = rec.bytesDownloaded to now
+                } else if (prev == null) {
+                    samples[rec.id] = rec.bytesDownloaded to now
+                }
+            } else {
+                samples.remove(rec.id)
+                speedBps.remove(rec.id)
+            }
+        }
+    }
+
     LaunchedEffect(snapshot.downloadsDir, snapshot.totalDiskBytes) {
         freeSpace = if (snapshot.downloadsDir.isNotBlank()) {
             withContext(Dispatchers.IO) { app.getFreeSpaceLabel(snapshot.downloadsDir) }
         } else ""
     }
+
+    val activeCount = snapshot.items.count { it.status == "downloading" || it.status == "queued" }
+    val pausedOrFailedCount = snapshot.items.count { it.status == "paused" || it.status == "failed" }
+    val completedCount = snapshot.items.count { it.status == "completed" }
+    val totalExpected = snapshot.items.sumOf { it.totalBytes ?: it.bytesDownloaded }
+    val storageFrac = if (totalExpected > 0L) (snapshot.totalDiskBytes.toFloat() / totalExpected.coerceAtLeast(snapshot.totalDiskBytes).toFloat()).coerceIn(0f, 1f) else 0f
 
     Column(
         modifier = Modifier
@@ -59,10 +89,40 @@ fun DownloadsScreen(app: NuvioAppState) {
                     color = NuvioColors.TextSecondary,
                 )
             }
-            TvActionButton(
-                text = "Refresh",
-                leadingIcon = { Icon(Icons.Default.Refresh, null) },
-                onClick = { app.scope.launch { app.refreshDownloads() } },
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                if (activeCount > 0) {
+                    TvActionButton(
+                        text = "Pause All ($activeCount)",
+                        onClick = { app.pauseAllDownloads() },
+                    )
+                }
+                if (pausedOrFailedCount > 0) {
+                    TvActionButton(
+                        text = "Resume All ($pausedOrFailedCount)",
+                        onClick = { app.resumeAllDownloads() },
+                    )
+                }
+                if (completedCount > 0) {
+                    TvActionButton(
+                        text = "Clear Completed",
+                        danger = true,
+                        onClick = { app.clearCompletedDownloads() },
+                    )
+                }
+                TvActionButton(
+                    text = "Refresh",
+                    leadingIcon = { Icon(Icons.Default.Refresh, null) },
+                    onClick = { app.scope.launch { app.refreshDownloads() } },
+                )
+            }
+        }
+
+        if (snapshot.items.isNotEmpty()) {
+            LinearProgressIndicator(
+                progress = { storageFrac.coerceAtLeast(if (snapshot.totalDiskBytes > 0L) 0.04f else 0f) },
+                modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(3.dp)),
+                color = NuvioColors.Accent,
+                trackColor = NuvioColors.BgElevated,
             )
         }
 
@@ -102,8 +162,14 @@ fun DownloadsScreen(app: NuvioAppState) {
                                 fontWeight = FontWeight.Bold,
                                 color = NuvioColors.TextPrimary,
                             )
+                            val bps = speedBps[item.id] ?: 0L
+                            val speedLabel = if (item.status == "downloading" && bps > 0L) " • ${formatBytes(bps)}/s" else ""
+                            val etaLabel = if (item.status == "downloading" && bps > 1024L && item.totalBytes != null && item.totalBytes > item.bytesDownloaded) {
+                                val secs = ((item.totalBytes - item.bytesDownloaded) / bps).coerceAtLeast(1L)
+                                if (secs < 60L) " • ${secs}s left" else " • ${secs / 60L}m ${secs % 60L}s left"
+                            } else ""
                             Text(
-                                text = "${item.status.uppercase()} • ${formatBytes(item.bytesDownloaded)}${item.totalBytes?.let { " / ${formatBytes(it)}" }.orEmpty()}",
+                                text = "${item.status.uppercase()} • ${formatBytes(item.bytesDownloaded)}${item.totalBytes?.let { " / ${formatBytes(it)}" }.orEmpty()}$speedLabel$etaLabel",
                                 fontSize = 12.sp,
                                 color = if (item.status == "failed") NuvioColors.Danger else NuvioColors.Accent,
                             )
@@ -133,18 +199,33 @@ fun DownloadsScreen(app: NuvioAppState) {
                             )
                         } else {
                             TvActionButton(
-                                text = "Resume",
+                                text = if (item.status == "failed") "Retry" else "Resume",
                                 primary = true,
                                 leadingIcon = { Icon(Icons.Default.PlayArrow, null) },
                                 onClick = { app.resumeDownload(item.id) },
                             )
                         }
-                        TvActionButton(
-                            text = "Delete",
-                            danger = true,
-                            leadingIcon = { Icon(Icons.Default.Delete, null) },
-                            onClick = { app.removeDownload(item.id) },
-                        )
+                        if (confirmDeleteId == item.id) {
+                            TvActionButton(
+                                text = "Confirm",
+                                danger = true,
+                                onClick = {
+                                    confirmDeleteId = null
+                                    app.removeDownload(item.id)
+                                },
+                            )
+                            TvActionButton(
+                                text = "Cancel",
+                                onClick = { confirmDeleteId = null },
+                            )
+                        } else {
+                            TvActionButton(
+                                text = "Delete",
+                                danger = true,
+                                leadingIcon = { Icon(Icons.Default.Delete, null) },
+                                onClick = { confirmDeleteId = item.id },
+                            )
+                        }
                     }
                 }
             }

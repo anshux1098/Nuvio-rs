@@ -29,8 +29,21 @@ import com.nuvio.tv.ui.theme.NuvioColors
 fun LibraryScreen(app: NuvioAppState) {
     val context = LocalContext.current
     val library by app.libraryItems.collectAsState()
+    val watchedKeys by app.watchedKeys.collectAsState()
+    val continueWatching by app.continueWatching.collectAsState()
     var filterType by remember { mutableStateOf("all") }
     var sortBy by remember { mutableStateOf("recent") }
+
+    val isWatched: (String, String) -> Boolean = remember(watchedKeys) {
+        { contentType, contentId ->
+            val isSeries = contentType.lowercase() in listOf("series", "tv", "anime")
+            if (isSeries) {
+                watchedKeys.any { it == contentId || it.startsWith("${contentId}_s") }
+            } else {
+                contentId in watchedKeys
+            }
+        }
+    }
 
     val openLocalMediaLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
@@ -44,10 +57,12 @@ fun LibraryScreen(app: NuvioAppState) {
         }
     }
 
-    val filtered = remember(library, filterType, sortBy) {
+    val filtered = remember(library, filterType, sortBy, watchedKeys) {
         val base = when (filterType) {
             "movie" -> library.filter { it.contentType == "movie" }
-            "series" -> library.filter { it.contentType == "series" }
+            "series" -> library.filter { it.contentType in listOf("series", "tv", "anime") }
+            "unwatched" -> library.filter { !isWatched(it.contentType, it.contentId) }
+            "watched" -> library.filter { isWatched(it.contentType, it.contentId) }
             else -> library
         }
         when (sortBy) {
@@ -90,6 +105,8 @@ fun LibraryScreen(app: NuvioAppState) {
             TvChip("All (${library.size})", filterType == "all", { filterType = "all" })
             TvChip("Movies", filterType == "movie", { filterType = "movie" })
             TvChip("Series", filterType == "series", { filterType = "series" })
+            TvChip("Unwatched", filterType == "unwatched", { filterType = "unwatched" })
+            TvChip("Watched", filterType == "watched", { filterType = "watched" })
             Spacer(modifier = Modifier.width(12.dp))
             TvChip("Recent", sortBy == "recent", { sortBy = "recent" })
             TvChip("A - Z", sortBy == "az", { sortBy = "az" })
@@ -97,7 +114,11 @@ fun LibraryScreen(app: NuvioAppState) {
 
         if (filtered.isEmpty()) {
             Text(
-                text = "Your library is empty. Save shows/movies from Detail view or open a local USB video file.",
+                text = if (filterType == "watched") {
+                    "Nothing marked watched yet. Titles reaching 90% completion or marked watched appear here."
+                } else {
+                    "Your library is empty. Save shows/movies from Detail view or open a local USB video file."
+                },
                 color = NuvioColors.TextSecondary,
                 fontSize = 15.sp,
             )
@@ -110,11 +131,22 @@ fun LibraryScreen(app: NuvioAppState) {
                 modifier = Modifier.weight(1f),
             ) {
                 items(filtered.distinctBy { it.itemKey }, key = { it.itemKey }) { item ->
+                    val watched = isWatched(item.contentType, item.contentId)
+                    val cwEntry = continueWatching.firstOrNull { it.contentId == item.contentId }
                     TvPosterCard(
                         title = item.name,
                         subtitle = item.releaseInfo ?: item.contentType.uppercase(),
                         imageUrl = app.rust.resolveProxiedImageUrl(item.poster ?: item.banner),
-                        badge = item.imdbRating?.let { "★ $it" },
+                        isWatched = watched,
+                        progressFraction = if (!watched && cwEntry != null) (cwEntry.progressPercent / 100.0).toFloat() else null,
+                        badge = when {
+                            watched -> "✓ WATCHED"
+                            cwEntry != null && cwEntry.seasonNumber != null && cwEntry.episodeNumber != null ->
+                                "S${cwEntry.seasonNumber}E${cwEntry.episodeNumber}"
+                            cwEntry != null && cwEntry.progressPercent > 0 ->
+                                "${cwEntry.progressPercent.toInt()}%"
+                            else -> item.imdbRating?.let { "★ $it" }
+                        },
                         onClick = { app.openDetail(item.contentType, item.contentId, item.name, item.poster) },
                     )
                 }

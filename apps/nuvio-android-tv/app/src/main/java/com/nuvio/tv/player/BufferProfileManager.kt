@@ -48,24 +48,24 @@ object BufferProfileManager {
             TvBufferProfile.LOW_RAM -> BufferProfileSpec(
                 minBufferMs = 12_000,
                 maxBufferMs = 32_000,
-                bufferForPlaybackMs = 2_500,
-                bufferForPlaybackAfterRebufferMs = 5_000,
+                bufferForPlaybackMs = 1_200,
+                bufferForPlaybackAfterRebufferMs = 4_000,
                 backBufferDurationMs = 15_000,
                 targetBufferBytes = 48 * 1024 * 1024,
             )
             TvBufferProfile.STANDARD -> BufferProfileSpec(
                 minBufferMs = 18_000,
                 maxBufferMs = 45_000,
-                bufferForPlaybackMs = 2_500,
-                bufferForPlaybackAfterRebufferMs = 5_000,
+                bufferForPlaybackMs = 1_500,
+                bufferForPlaybackAfterRebufferMs = 4_500,
                 backBufferDurationMs = 25_000,
                 targetBufferBytes = 96 * 1024 * 1024,
             )
             TvBufferProfile.HIGH_END_4K, TvBufferProfile.AUTO -> BufferProfileSpec(
                 minBufferMs = 25_000,
                 maxBufferMs = 75_000,
-                bufferForPlaybackMs = 3_000,
-                bufferForPlaybackAfterRebufferMs = 6_000,
+                bufferForPlaybackMs = 1_800,
+                bufferForPlaybackAfterRebufferMs = 5_000,
                 backBufferDurationMs = 40_000,
                 targetBufferBytes = 160 * 1024 * 1024,
             )

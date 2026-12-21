@@ -467,7 +467,15 @@ fun PlayerScreen(
                 Text("Playback Error", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = NuvioColors.Danger)
                 Text(err, fontSize = 14.sp, color = NuvioColors.TextPrimary)
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    TvActionButton("Switch Source", primary = true, onClick = { activeDrawer = PlayerDrawer.SOURCES; hudVisible = true })
+                    if (engine.hasNextSource) {
+                        TvActionButton("Try Next Source", primary = true, onClick = {
+                            if (!engine.tryNextSource()) {
+                                activeDrawer = PlayerDrawer.SOURCES
+                                hudVisible = true
+                            }
+                        })
+                    }
+                    TvActionButton("Switch Source", primary = !engine.hasNextSource, onClick = { activeDrawer = PlayerDrawer.SOURCES; hudVisible = true })
                     TvActionButton("Exit Player", onClick = { app.closePlayer() })
                 }
             }
@@ -769,6 +777,33 @@ private fun PlayerSideDrawer(
                     }
                 }
                 PlayerDrawer.SUBTITLES -> {
+                    item(key = "sub_size_controls") {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            val currentSize = settings.subtitleStyle.fontSize
+                            Text(
+                                text = "Text Size: ${currentSize.toInt()}sp",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = NuvioColors.Accent,
+                            )
+                            val applySize: (Float) -> Unit = { raw ->
+                                val clamped = raw.coerceIn(14f, 48f)
+                                app.saveSettings(
+                                    settings.copy(
+                                        subtitleStyle = settings.subtitleStyle.copy(fontSize = clamped)
+                                    )
+                                )
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                TvActionButton("−", onClick = { applySize(currentSize - 2f) })
+                                TvChip("S", currentSize <= 19f, { applySize(18f) })
+                                TvChip("M", currentSize in 20f..26f, { applySize(24f) })
+                                TvChip("L", currentSize in 27f..33f, { applySize(30f) })
+                                TvChip("XL", currentSize >= 34f, { applySize(38f) })
+                                TvActionButton("+", onClick = { applySize(currentSize + 2f) })
+                            }
+                        }
+                    }
                     item {
                         TvChip(
                             label = "Disable Subtitles",

@@ -27,11 +27,25 @@ import com.nuvio.tv.state.NuvioAppState
 import com.nuvio.tv.ui.components.TvActionButton
 import com.nuvio.tv.ui.theme.NuvioColors
 
+private data class StarterAddon(
+    val name: String,
+    val category: String,
+    val manifestUrl: String,
+)
+
+private val STARTER_PUBLIC_ADDONS = listOf(
+    StarterAddon("Cinemeta", "Metadata", "https://v3-cinemeta.strem.io/manifest.json"),
+    StarterAddon("OpenSubtitles v3", "Subtitles", "https://opensubtitles-v3.strem.io/manifest.json"),
+    StarterAddon("Public Domain Movies", "Free Streams", "https://caching.stremio.net/publicdomainmovies.now.sh/manifest.json"),
+    StarterAddon("WatchHub", "Where to Watch", "https://watchhub.strem.io/manifest.json"),
+)
+
 @Composable
 fun AddonsScreen(app: NuvioAppState) {
     val addons by app.addons.collectAsState()
     var manifestUrlInput by remember { mutableStateOf("") }
     var showManualUrl by remember { mutableStateOf(false) }
+    val installedLower = remember(addons) { addons.map { it.addon.manifestUrl.trim().lowercase() }.toSet() }
 
     Column(
         modifier = Modifier
@@ -94,6 +108,22 @@ fun AddonsScreen(app: NuvioAppState) {
                         }
                     },
                 )
+            }
+        }
+
+        // Starter Public Addons quick-install row (legal public addons only)
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("Starter Public Addons", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = NuvioColors.TextSecondary)
+            androidx.compose.foundation.lazy.LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                items(STARTER_PUBLIC_ADDONS.size) { idx ->
+                    val starter = STARTER_PUBLIC_ADDONS[idx]
+                    val alreadyInstalled = starter.manifestUrl.lowercase() in installedLower
+                    TvActionButton(
+                        text = if (alreadyInstalled) "${starter.name} ✓" else "+ ${starter.name} (${starter.category})",
+                        enabled = !alreadyInstalled,
+                        onClick = { app.installAddon(starter.manifestUrl) },
+                    )
+                }
             }
         }
 
