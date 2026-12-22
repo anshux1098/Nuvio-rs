@@ -69,13 +69,13 @@ Think of **Nuvio** as a fast, modern **shell** for your media — inspired by th
 
 ## Download
 
-Grab the latest release (**v4.1.0**) from [**GitHub Releases**](https://github.com/anshux1098/Nuvio-rs/releases/latest):
+Grab the latest release (**v4.2.0**) from [**GitHub Releases**](https://github.com/anshux1098/Nuvio-rs/releases/latest):
 
 | Platform | Recommended Download | Alternative | Notes |
 | --- | --- | --- | --- |
-| **Windows PC (most laptops & desktops)** | [**`Nuvio_4.1.0_x64-setup.exe`**](https://github.com/anshux1098/Nuvio-rs/releases/latest/download/Nuvio_4.1.0_x64-setup.exe) | [**Portable ZIP**](https://github.com/anshux1098/Nuvio-rs/releases/latest/download/Nuvio_4.1.0_x64-portable.zip) | Installer adds Start Menu entry & `stremio://` link support |
-| **Windows ARM64 (Snapdragon X laptops)** | [**`Nuvio_4.1.0_arm64-setup.exe`**](https://github.com/anshux1098/Nuvio-rs/releases/latest/download/Nuvio_4.1.0_arm64-setup.exe) | [**Portable ZIP**](https://github.com/anshux1098/Nuvio-rs/releases/latest/download/Nuvio_4.1.0_arm64-portable.zip) | Native ARM64 build — no emulation needed |
-| **Android TV / Google TV / Fire TV** | [**`NuvioTV_4.1.0.apk`**](https://github.com/anshux1098/Nuvio-rs/releases/latest/download/NuvioTV_4.1.0.apk) | — | Android 8.0+ (`arm64-v8a` & `armeabi-v7a`, 16 KB aligned) |
+| **Windows PC (most laptops & desktops)** | [**`Nuvio_4.2.0_x64-setup.exe`**](https://github.com/anshux1098/Nuvio-rs/releases/latest/download/Nuvio_4.2.0_x64-setup.exe) | [**Portable ZIP**](https://github.com/anshux1098/Nuvio-rs/releases/latest/download/Nuvio_4.2.0_x64-portable.zip) | Installer adds Start Menu entry & `stremio://` link support |
+| **Windows ARM64 (Snapdragon X laptops)** | [**`Nuvio_4.2.0_arm64-setup.exe`**](https://github.com/anshux1098/Nuvio-rs/releases/latest/download/Nuvio_4.2.0_arm64-setup.exe) | [**Portable ZIP**](https://github.com/anshux1098/Nuvio-rs/releases/latest/download/Nuvio_4.2.0_arm64-portable.zip) | Native ARM64 build — no emulation needed |
+| **Android TV / Google TV / Fire TV** | [**`NuvioTV_4.2.0.apk`**](https://github.com/anshux1098/Nuvio-rs/releases/latest/download/NuvioTV_4.2.0.apk) | — | Android 8.0+ (`arm64-v8a` & `armeabi-v7a`, 16 KB aligned) |
 | **Checksums (Windows & Android TV)** | [**`SHA256SUMS.txt`**](https://github.com/anshux1098/Nuvio-rs/releases/latest/download/SHA256SUMS.txt) | [**`NuvioTV-SHA256SUMS.txt`**](https://github.com/anshux1098/Nuvio-rs/releases/latest/download/NuvioTV-SHA256SUMS.txt) | Verify file integrity before installing |
 
 <details>
@@ -83,7 +83,7 @@ Grab the latest release (**v4.1.0**) from [**GitHub Releases**](https://github.c
 
 - **Windows SmartScreen:** Community builds are currently unsigned, so Windows may show *"Windows protected your PC"*. Click **More info → Run anyway** (you can optionally verify the SHA-256 hash against `SHA256SUMS.txt` first).
 - **Installer vs. Portable ZIP:** Pick the **`*-setup.exe`** installer if you want normal installation and `stremio://` links. Pick the **`*-portable.zip`** if you just want to unzip and run `Nuvio.exe` with no install.
-- **Android TV sideloading:** Transfer `NuvioTV_4.1.0.apk` to your TV using **Downloader**, **Send Files to TV**, or `adb install NuvioTV_4.1.0.apk`, allow *Install unknown apps* for that app, and open it. Note that CI APKs are currently debug-signed, so Play Protect may show a standard sideload warning.
+- **Android TV sideloading:** Transfer `NuvioTV_4.2.0.apk` to your TV using **Downloader**, **Send Files to TV**, or `adb install NuvioTV_4.2.0.apk`, allow *Install unknown apps* for that app, and open it. Note that CI APKs are currently debug-signed, so Play Protect may show a standard sideload warning.
 - **Not sure if your PC is x64 or ARM64?** Almost all Intel/AMD Windows PCs are **x64**. Only Snapdragon / ARM laptops need **ARM64**.
 
 </details>
@@ -107,17 +107,31 @@ Grab the latest release (**v4.1.0**) from [**GitHub Releases**](https://github.c
 
 ---
 
+## What's New in v4.2.0
+
+- **Watched Library & Smart Continue Watching:** Titles reaching **90% completion** (or marked watched manually) automatically appear in **Library → Watched** with reversible 1-click toggles for movies, episodes, and full seasons. Home deduplicates Continue Watching to one card per show, adds `All · Movies · Series` filter pills, Hero resume labels (`Resume S1E3 · Xm left`), and a **Recently Watched** row.
+- **Smoother, Faster Playback:** Opaque cinema loading curtain on Windows (zero wallpaper bleed before frame 1), fast-start & reconnect `libmpv` defaults, parallel metadata lookups, lower Android TV startup buffers (`1.2–1.8s`), and remembered volume per desktop profile.
+- **Live Subtitle Size & Audio-Only Mode:** Resize subtitles live (`S / M / L / XL` + `− / +`) directly inside the player on both Windows and Android TV, or switch to **Audio-Only Mode** to blank the screen and stop video decoding while keeping audio & sleep timer running.
+- **Smarter Stream Switching & Season Packs:** One-click **Try Next Source** on playback errors, subtle **Fallback Reason Chips** explaining why a stream switched (e.g. `Switched to 1080p Direct (timed out)`), Android TV stream filter chips (`All · 4K · 1080p · Cached · Direct`), and **`⚡ Instant Pack` / `Pack`** badges for multi-episode season packs.
+- **Downloads Overhaul & Starter Public Addons:** Live speed (`MB/s`), ETA, storage bar, **Pause All / Resume All / Clear Completed**, **Retry**, delete confirmation, and **Download Season** batch queueing — plus a one-click **Starter Public Addons** shelf (Cinemeta, OpenSubtitles v3, Public Domain Movies, WatchHub).
+
+---
+
 <a id="features"></a>
 
 ## Features
 
 | | Feature | What it actually does for you |
 | :---: | --- | --- |
-| 🎨 | **Apple TV–Style Browse** | Full-bleed spotlight hero, Continue Watching, **Top 10**, mood-based rows, "Because You Watched" picks, and **Surprise Me** when you can't decide. |
-| 🎬 | **Fast Native Playback** | Hardware-accelerated `libmpv` on Windows (with HDR/DV options, screenshots, mini-player PiP, picture tuning, Night Mode & Voice Boost) and Media3 + FFmpeg audio on Android TV. |
-| 💬 | **Subtitles Done Right** | Clean size/color/box presets, **dual subtitles** (two languages at once), delay nudge (`G`/`H`), and **Smart Rewind** (auto-turns subtitles on for 15s when you jump back 10s). |
+| 🎨 | **Apple TV–Style Browse** | Full-bleed spotlight hero, deduplicated Continue Watching, `All · Movies · Series` filters, **Top 10**, mood-based rows, "Because You Watched" picks, **Recently Watched**, and **Surprise Me**. |
+| ✅ | **Auto-Watched Library** | Movies & episodes auto-move to **Library → Watched** at **90%** completion, with 1-click reversible **Mark as Watched** toggles for movies, episodes, and full seasons. |
+| 🎬 | **Fast Native Playback** | Hardware-accelerated `libmpv` on Windows (opaque loading curtain, HDR/DV options, screenshots, mini-player PiP, picture tuning, remembered volume, Night Mode & Voice Boost) and Media3 + FFmpeg audio on Android TV. |
+| 🎧 | **Audio-Only Mode** | One-tap toggle inside the player to pause video decoding and blank the screen for documentaries, concerts, or stand-up specials while keeping audio & sleep timer running. |
+| 💬 | **Subtitles Done Right** | Live in-player **Text Size** (`S / M / L / XL` + `− / +`), clean color/box presets, **dual subtitles** (two languages at once), delay nudge (`G`/`H`), and **Smart Rewind** (auto-turns subtitles on for 15s when you jump back 10s). |
+| 🔀 | **Smart Fallback & Pack Badges** | One-click **Try Next Source** on errors, subtle **Fallback Reason Chips** explaining auto-switches, and **`⚡ Instant Pack` / `Pack`** indicators for reusable season packs. |
 | ⏭️ | **Skip Intros & Auto-Next** | One-click or automatic skipping for intros, recaps, and credits (IntroDB + AniSkip), plus seamless next-episode playback. |
-| 💾 | **Offline Downloads** | Save direct HTTP streams (pause & resume anytime) or local copies to watch without Wi-Fi. |
+| 💾 | **Downloads Overhaul** | Save direct HTTP/P2P streams or queue entire seasons with live speed (`MB/s`), ETA, storage bar, **Pause All / Resume All / Clear Completed**, **Retry**, and delete confirmation. |
+| 🧩 | **Starter Public Addons** | Optional one-click shelf for official public metadata/subtitle/free-catalog addons (Cinemeta, OpenSubtitles v3, Public Domain Movies, WatchHub) — zero piracy addons — plus addon health badges, Copy URL & Edit URL. |
 | 👥 | **Watch Party & Profiles** | Up to **6 separate profiles** with their own history, library, and subtitle settings — plus synced Watch Party rooms with live chat on LAN or a relay. |
 | 📡 | **PC ↔ TV Handoff** | Beam an active stream (and exact timestamp) from Windows to Android TV or back over your home Wi-Fi. |
 | 🙈 | **Spoiler Protection** | Optional toggle to blur episode thumbnails and hide descriptions until you've watched them. |
