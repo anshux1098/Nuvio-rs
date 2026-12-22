@@ -1202,6 +1202,13 @@ pub async fn player_command<R: Runtime>(
                     mpv.set_property(prop, &json!(val), MAIN_WINDOW_LABEL)?;
                 }
             }
+            PlayerCommand::SetVideoDisabled { disabled } => {
+                mpv.set_property(
+                    "vid",
+                    &json!(if disabled { "no" } else { "auto" }),
+                    MAIN_WINDOW_LABEL,
+                )?;
+            }
             PlayerCommand::Stop => {
                 mpv.command("stop", &Vec::new(), MAIN_WINDOW_LABEL)?;
             }

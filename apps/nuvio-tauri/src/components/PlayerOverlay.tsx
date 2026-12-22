@@ -441,6 +441,10 @@ export function PlayerOverlay({
   const [switchingSourceKey, setSwitchingSourceKey] = useState<string | null>(null);
   const [sleepMode, setSleepMode] = useState<SleepTimerMode>("off");
   const [sleepRemainingSec, setSleepRemainingSec] = useState<number | null>(null);
+  const [audioOnlyMode, setAudioOnlyMode] = useState<boolean>(false);
+  const audioOnlyRef = useRef<boolean>(false);
+  audioOnlyRef.current = audioOnlyMode;
+  const [fallbackReasonPill, setFallbackReasonPill] = useState<string | null>(null);
   const [drawerSeason, setDrawerSeason] = useState<number | null>(null);
   const [episodeSwitchId, setEpisodeSwitchId] = useState<string | null>(null);
   const [holdSpeedActive, setHoldSpeedActive] = useState<boolean>(false);
@@ -549,9 +553,25 @@ export function PlayerOverlay({
     setDismissedSkipKeys({});
     setSkipSegments([]);
     setHoverPreview(null);
+    if (audioOnlyRef.current) {
+      audioOnlyRef.current = false;
+      void invoke("player_command", { command: { type: "set_video_disabled", disabled: false } }).catch(() => {});
+    }
+    setAudioOnlyMode(false);
     autoPlayTriggeredForRef.current = null;
     fallbackInFlightRef.current = false;
   }, [targetUrl, targetVideoId]);
+
+  useEffect(() => {
+    const reason = target.fallbackReason?.trim();
+    if (!reason) {
+      setFallbackReasonPill(null);
+      return;
+    }
+    setFallbackReasonPill(reason);
+    const timer = window.setTimeout(() => setFallbackReasonPill(null), 9000);
+    return () => window.clearTimeout(timer);
+  }, [target.fallbackReason, targetUrl]);
 
   // Lazily fetch series episode list when launched without episodesQueue (e.g. from Home CW)
   useEffect(() => {
@@ -801,6 +821,26 @@ export function PlayerOverlay({
     }
   }, []);
 
+  useEffect(() => {
+    return () => {
+      if (audioOnlyRef.current) {
+        audioOnlyRef.current = false;
+        void sendCommand({ type: "set_video_disabled", disabled: false }).catch(() => {});
+      }
+    };
+  }, [sendCommand]);
+
+  const handleToggleAudioOnly = useCallback(() => {
+    setAudioOnlyMode((prev) => {
+      const next = !prev;
+      void sendCommand({ type: "set_video_disabled", disabled: next }).catch(() => {});
+      showToast(
+        next ? "Audio-Only Mode ON (video decoding paused)" : "Audio-Only Mode OFF"
+      );
+      return next;
+    });
+  }, [sendCommand, showToast]);
+
   const attemptFallbackStream = useCallback(
     async (errPayload: PlayerErrorPayload) => {
       if (
@@ -853,7 +893,26 @@ export function PlayerOverlay({
         }
 
         const remaining = candidates.slice(1, 6);
-        showToast("Stream failed — switching to fallback source...");
+        const nextRes = nextStream.score?.resolution || "";
+        const nextKind = isHttpPlayableStream(nextStream)
+          ? nextStream.score?.is_cached
+            ? "Cached"
+            : "Direct"
+          : "P2P";
+        const shortErr = (errPayload.message || "")
+          .replace(/^MPV_[A-Z_]+:\s*/i, "")
+          .trim()
+          .toLowerCase();
+        const cause = shortErr.includes("timeout") || shortErr.includes("timed out")
+          ? "timed out"
+          : shortErr.includes("404") || shortErr.includes("not found")
+            ? "source unavailable"
+            : shortErr.includes("403") || shortErr.includes("forbidden")
+              ? "access denied"
+              : "primary stream failed";
+        const nextLabel = [nextRes, nextKind].filter(Boolean).join(" ") || "alternate source";
+        const fallbackReason = `Switched to ${nextLabel} (${cause})`;
+        showToast(fallbackReason);
 
         let nextUrl = "";
         let nextHeaders: Record<string, string> | null = null;
@@ -896,6 +955,7 @@ export function PlayerOverlay({
           url: nextUrl,
           headers: nextHeaders,
           fallbackStreams: remaining,
+          fallbackReason,
           p2pSessionId: nextP2pSessionId,
           localSessionId: null,
           preferredStreamHint: {
@@ -2834,11 +2894,50 @@ export function PlayerOverlay({
       onMouseMove={resetIdleTimer}
       onMouseDown={resetIdleTimer}
       className={`fixed inset-0 z-50 flex h-screen w-screen flex-col justify-between overflow-hidden ${
-        playerError || !(hasDuration && (snapshot.position_sec > 0 || !snapshot.paused))
+        audioOnlyMode || playerError || !(hasDuration && (snapshot.position_sec > 0 || !snapshot.paused))
           ? "bg-[#08090C]"
           : "bg-transparent"
       } ${!hudVisible ? "cursor-none" : "cursor-default"}`}
     >
+      {/* Audio-Only Background Mode Screen */}
+      {audioOnlyMode && !playerError && (
+        <div className="absolute inset-0 z-10 flex flex-col items-center justify-center bg-[#08090C]">
+          {(targetBackdrop || targetPoster) && (
+            <img
+              src={targetBackdrop ?? targetPoster ?? undefined}
+              alt=""
+              className="pointer-events-none absolute inset-0 h-full w-full object-cover opacity-15 blur-3xl"
+            />
+          )}
+          <div className="pointer-events-none absolute inset-0 bg-[#08090C]/75" />
+          <div className="relative z-10 flex max-w-md flex-col items-center gap-4 px-6 text-center">
+            <div className="flex h-16 w-16 items-center justify-center rounded-full bg-white/10 text-2xl ring-1 ring-white/20">
+              🎧
+            </div>
+            <div>
+              <p className="text-[11px] font-semibold uppercase tracking-widest text-[#8CC8FF]">
+                Audio-Only Mode · Video Decoding Paused
+              </p>
+              <p className="mt-1 text-xl font-bold text-white">{targetTitle}</p>
+              {target.subtitle && (
+                <p className="mt-0.5 text-xs text-white/60">{target.subtitle}</p>
+              )}
+              {sleepBadgeLabel && (
+                <p className="mt-2 font-mono text-xs text-amber-300">
+                  Sleep timer: {sleepBadgeLabel}
+                </p>
+              )}
+            </div>
+            <button
+              type="button"
+              onClick={handleToggleAudioOnly}
+              className="rounded-full bg-white px-5 py-2 text-xs font-semibold text-[#08090C] shadow-lg transition hover:bg-white/90"
+            >
+              Return to Video
+            </button>
+          </div>
+        </div>
+      )}
       {/* Opaque cinema loading curtain — prevents desktop wallpaper from bleeding through before frame 1 */}
       {!playerError && !(hasDuration && (snapshot.position_sec > 0 || !snapshot.paused)) && (
         <div className="pointer-events-none absolute inset-0 z-0 flex flex-col items-center justify-center bg-[#08090C]">
@@ -2893,6 +2992,20 @@ export function PlayerOverlay({
             <p className="truncate text-xs text-white/70">{target.subtitle}</p>
           )}
         </div>
+
+        {fallbackReasonPill && !miniMode && (
+          <div className="apple-glass flex items-center gap-2 rounded-full border border-amber-400/35 bg-amber-950/50 px-3.5 py-1 text-[11px] font-medium text-amber-200">
+            <span>⇄ {fallbackReasonPill}</span>
+            <button
+              type="button"
+              onClick={() => setFallbackReasonPill(null)}
+              aria-label="Dismiss source switch notice"
+              className="text-amber-200/70 hover:text-white"
+            >
+              ×
+            </button>
+          </div>
+        )}
 
         {smartRewindSubBadge && !miniMode && (
           <div className="apple-glass rounded-full border border-white/25 px-3.5 py-1 text-[11px] font-semibold text-white">
@@ -4273,6 +4386,27 @@ export function PlayerOverlay({
                   </span>
                   <span className="text-[10px] text-white/65">
                     {formatAspectLabel(snapshot.aspect_mode)}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    handleToggleAudioOnly();
+                    setActivePopover(null);
+                  }}
+                  className={`flex w-full items-center justify-between gap-3 rounded-xl px-2.5 py-2 text-left transition ${
+                    audioOnlyMode
+                      ? "bg-[#0A84FF]/20 text-[#8CC8FF] hover:bg-[#0A84FF]/30"
+                      : "text-white/90 hover:bg-white/12"
+                  }`}
+                >
+                  <span className="flex items-center gap-2.5 font-medium">
+                    <span className="text-sm leading-none">🎧</span>
+                    <span>Audio-Only Mode</span>
+                  </span>
+                  <span className="font-mono text-[10px] opacity-75">
+                    {audioOnlyMode ? "ON" : "Off"}
                   </span>
                 </button>
 

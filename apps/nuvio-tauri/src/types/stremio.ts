@@ -690,6 +690,7 @@ export interface PlayerLaunchTarget {
   headers?: Record<string, string> | null;
   linkCacheKey?: string | null;
   fallbackStreams?: StreamItem[];
+  fallbackReason?: string | null;
   title: string;
   subtitle?: string;
   contentId: string;

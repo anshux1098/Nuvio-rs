@@ -146,6 +146,9 @@ pub enum PlayerCommand {
     ApplySubtitleStyle {
         style: SubtitleStyle,
     },
+    SetVideoDisabled {
+        disabled: bool,
+    },
     Stop,
 }
 

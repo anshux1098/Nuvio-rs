@@ -119,6 +119,13 @@ fun PlayerScreen(
         }
     }
 
+    LaunchedEffect(snap.fallbackReason) {
+        if (snap.fallbackReason != null) {
+            delay(9_000L)
+            engine.clearFallbackReason()
+        }
+    }
+
     // Reclaim focus on root container whenever HUD auto-hides so D-pad events stay captured
     LaunchedEffect(hudVisible, activeDrawer) {
         if (!hudVisible && activeDrawer == PlayerDrawer.NONE) {
@@ -452,6 +459,36 @@ fun PlayerScreen(
             }
         }
 
+        // Audio-Only Background Mode Cover
+        if (snap.audioOnlyMode && snap.error == null) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(NuvioColors.BgRoot),
+                contentAlignment = Alignment.Center,
+            ) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    modifier = Modifier.padding(48.dp),
+                ) {
+                    Text("HEADPHONES / AUDIO-ONLY", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = NuvioColors.Accent)
+                    Text(engine.currentTarget.title, fontSize = 26.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                    engine.currentTarget.subtitle?.let {
+                        Text(it, fontSize = 14.sp, color = NuvioColors.TextSecondary)
+                    }
+                    if (snap.sleepTimerRemainingSec > 0) {
+                        Text("Sleep timer: ${snap.sleepTimerRemainingSec / 60}m left", fontSize = 13.sp, color = NuvioColors.AccentWarm)
+                    }
+                    TvActionButton(
+                        text = "Return to Video",
+                        primary = true,
+                        onClick = { engine.toggleAudioOnlyMode() },
+                    )
+                }
+            }
+        }
+
         // Error Banner
         snap.error?.let { err ->
             Column(
@@ -519,6 +556,17 @@ fun PlayerScreen(
                     }
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                    snap.fallbackReason?.let { reason ->
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(Color(0xB3422006))
+                                .border(1.dp, Color(0x80F59E0B), RoundedCornerShape(999.dp))
+                                .padding(horizontal = 12.dp, vertical = 4.dp),
+                        ) {
+                            Text("⇄ $reason", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFFFDE68A))
+                        }
+                    }
                     if (snap.smartRewindSubActive) {
                         Box(
                             modifier = Modifier
@@ -939,6 +987,14 @@ private fun PlayerSideDrawer(
                                 TvChip(if (m == 0) "Off" else "${m}m", isActive, { onSelectSleepTimer(m) })
                             }
                         }
+                    }
+                    item {
+                        TvChip(
+                            label = if (snap.audioOnlyMode) "Audio-Only Mode: ON" else "Audio-Only Mode: OFF",
+                            selected = snap.audioOnlyMode,
+                            onClick = { engine.toggleAudioOnlyMode() },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
                     }
                     item {
                         TvActionButton("Watch Party Drawer", onClick = { onSelectDrawer(PlayerDrawer.WATCH_PARTY) })

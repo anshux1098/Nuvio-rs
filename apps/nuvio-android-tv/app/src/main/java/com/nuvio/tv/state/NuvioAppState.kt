@@ -229,6 +229,21 @@ class NuvioAppState(
         }
     }
 
+    fun saveLastPackHint(contentId: String, stream: StreamItem) {
+        val hash = stream.infoHash?.trim()?.lowercase().orEmpty()
+        val binge = stream.behaviorHints?.bingeGroup?.trim().orEmpty()
+        if (hash.isEmpty() && binge.isEmpty()) return
+        prefs.edit {
+            putString("pack_hash_$contentId", hash)
+            putString("pack_binge_$contentId", binge)
+        }
+    }
+
+    fun getLastPackHint(contentId: String): Pair<String, String> {
+        return (prefs.getString("pack_hash_$contentId", "").orEmpty()) to
+            (prefs.getString("pack_binge_$contentId", "").orEmpty())
+    }
+
     private fun loadTvPrefs(): TvDevicePrefs {
         val raw = prefs.getString("tv_prefs_json", null) ?: return TvDevicePrefs()
         return runCatching { rust.json.decodeFromString<TvDevicePrefs>(raw) }.getOrDefault(TvDevicePrefs())
@@ -693,6 +708,9 @@ class NuvioAppState(
         val queue = buildEpisodeQueue(meta, vid)
         val resumeMs = continueWatching.value.firstOrNull { it.videoId == vid }?.positionMs ?: 0L
         val fallbacks = d.streamGroups.flatMap { it.streams }.filter { it !== stream }
+        if (meta.videos.isNotEmpty()) {
+            saveLastPackHint(meta.id, stream)
+        }
 
         val target = resolveStreamToLaunchTarget(
             stream = stream,

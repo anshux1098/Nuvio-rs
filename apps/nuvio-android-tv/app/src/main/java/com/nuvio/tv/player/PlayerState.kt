@@ -96,6 +96,8 @@ data class PlayerUiSnapshot(
     val nightMode: Boolean = false,
     val dialogueBoost: Boolean = false,
     val smartRewindSubActive: Boolean = false,
+    val audioOnlyMode: Boolean = false,
+    val fallbackReason: String? = null,
     val sleepTimerRemainingSec: Int = 0,
     val audioTracks: List<TvTrackInfo> = emptyList(),
     val subtitleTracks: List<TvTrackInfo> = emptyList(),

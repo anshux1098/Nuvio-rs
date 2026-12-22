@@ -497,9 +497,24 @@ fun DetailScreen(app: NuvioAppState) {
 
         items(filteredStreams.size, key = { idx -> "stream_${streamFilter}_$idx" }) { idx ->
             val (addonName, stream) = filteredStreams[idx]
+            val isEpisodic = !meta?.videos.isNullOrEmpty()
+            val packKind = if (isEpisodic && meta != null) {
+                val (lastHash, lastBinge) = app.getLastPackHint(meta.id)
+                val streamHash = stream.infoHash?.trim()?.lowercase().orEmpty()
+                val streamBinge = stream.behaviorHints?.bingeGroup?.trim().orEmpty()
+                val text = "${stream.displayTitle()} ${stream.detailLine()} ${stream.behaviorHints?.filename.orEmpty()}"
+                when {
+                    (lastHash.isNotEmpty() && streamHash == lastHash) ||
+                        (lastBinge.isNotEmpty() && streamBinge == lastBinge) -> "instant_pack"
+                    (streamHash.isNotEmpty() && stream.fileIdx != null) ||
+                        Regex("""\b(s\d{1,2}(?!\s*e\d{1,3})\b|season\s*\d{1,2}|complete\s*(?:series|season|collection)|batch|pack)\b""", RegexOption.IGNORE_CASE).containsMatchIn(text) -> "pack"
+                    else -> null
+                }
+            } else null
             StreamRowCard(
                 addonName = addonName,
                 stream = stream,
+                packKind = packKind,
                 onPlay = { app.playStreamFromDetail(stream) },
                 onDownload = {
                     val targetMeta = meta ?: return@StreamRowCard
@@ -612,10 +627,13 @@ fun DetailScreen(app: NuvioAppState) {
 private fun StreamRowCard(
     addonName: String,
     stream: StreamItem,
+    packKind: String? = null,
     onPlay: () -> Unit,
     onDownload: () -> Unit,
 ) {
     val badges = buildList {
+        if (packKind == "instant_pack") add("⚡ INSTANT PACK")
+        else if (packKind == "pack") add("PACK")
         stream.score?.resolution?.let { add(it) }
         if (stream.score?.isCached == true) add("CACHED")
         if (stream.score?.isP2p == true || !stream.infoHash.isNullOrBlank()) add("P2P")

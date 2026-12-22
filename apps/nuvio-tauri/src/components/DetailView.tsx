@@ -267,6 +267,69 @@ function formatStreamSize(bytes: number | null | undefined): string | null {
   return `${Math.round(mib)} MB`;
 }
 
+interface PackReuseHint {
+  infoHash?: string | null;
+  bingeGroup?: string | null;
+}
+
+const SEASON_PACK_REGEX =
+  /\b(s\d{1,2}(?!\s*e\d{1,3})\b|season\s*\d{1,2}|complete\s*(?:series|season|collection)|batch|pack)\b/i;
+
+function readLastPackHint(contentId: string): PackReuseHint | null {
+  try {
+    const raw = window.localStorage.getItem(`nuvio_last_pack_${contentId}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as PackReuseHint;
+    return parsed && typeof parsed === "object" ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function saveLastPackHint(contentId: string, stream: StreamItem): void {
+  const infoHash = stream.infoHash?.trim().toLowerCase() || null;
+  const bingeGroup = stream.behaviorHints?.bingeGroup?.trim() || null;
+  if (!infoHash && !bingeGroup) return;
+  try {
+    window.localStorage.setItem(
+      `nuvio_last_pack_${contentId}`,
+      JSON.stringify({ infoHash, bingeGroup })
+    );
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function classifyPackReuse(
+  stream: StreamItem,
+  isEpisodic: boolean,
+  lastPack: PackReuseHint | null
+): "instant_pack" | "pack" | null {
+  if (!isEpisodic) return null;
+  const streamHash = stream.infoHash?.trim().toLowerCase() || null;
+  const streamBinge = stream.behaviorHints?.bingeGroup?.trim() || null;
+  if (
+    lastPack &&
+    ((lastPack.infoHash && streamHash && lastPack.infoHash === streamHash) ||
+      (lastPack.bingeGroup && streamBinge && lastPack.bingeGroup === streamBinge))
+  ) {
+    return "instant_pack";
+  }
+  const combined = [
+    stream.name ?? "",
+    stream.title ?? "",
+    stream.description ?? "",
+    stream.behaviorHints?.filename ?? "",
+  ].join(" ");
+  if (
+    (streamHash && stream.fileIdx != null) ||
+    SEASON_PACK_REGEX.test(combined)
+  ) {
+    return "pack";
+  }
+  return null;
+}
+
 function selectAutoPlayStream(
   streams: StreamItem[],
   settings: PlayerSettings | undefined,
@@ -1063,6 +1126,9 @@ export function DetailView({
       .slice(0, 6);
 
     if (classified.kind === "p2p") {
+      if (meta.videos.length > 0) {
+        saveLastPackHint(meta.id, stream);
+      }
       if (p2pEnabled === false) {
         setInstantCurtainActive(false);
         setStreamNotice("P2P torrent streaming is disabled in Settings.");
@@ -1135,6 +1201,9 @@ export function DetailView({
     }
 
     setStreamNotice(null);
+    if (meta.videos.length > 0) {
+      saveLastPackHint(meta.id, stream);
+    }
     void invoke("stream_link_cache_set", {
       entry: {
         cache_key: linkCacheKey,
@@ -1623,6 +1692,11 @@ export function DetailView({
                       const info = classifyStream(stream);
                       const badges = stream.score?.badges ?? [];
                       const sizeLabel = formatStreamSize(stream.score?.size_bytes);
+                      const packKind = classifyPackReuse(
+                        stream,
+                        meta.videos.length > 0,
+                        meta.videos.length > 0 ? readLastPackHint(meta.id) : null
+                      );
                       const canExternal =
                         externalPlayerEnabled &&
                         (info.kind === "http" || (info.kind === "p2p" && p2pEnabled !== false));
@@ -1649,8 +1723,24 @@ export function DetailView({
                                   {stream.description ?? stream.title}
                                 </p>
                               )}
-                              {(badges.length > 0 || sizeLabel) && (
+                              {(badges.length > 0 || sizeLabel || packKind) && (
                                 <div className="mt-2 flex flex-wrap gap-1.5">
+                                  {packKind === "instant_pack" && (
+                                    <span
+                                      title="Matches your last-used pack or binge group for this series — fast reuse"
+                                      className="rounded-full bg-emerald-500/20 px-2 py-0.5 text-[10px] font-semibold text-emerald-300 ring-1 ring-emerald-400/30"
+                                    >
+                                      ⚡ Instant Pack
+                                    </span>
+                                  )}
+                                  {packKind === "pack" && (
+                                    <span
+                                      title="Multi-episode season pack — subsequent episodes may reuse this torrent"
+                                      className="rounded-full bg-sky-500/20 px-2 py-0.5 text-[10px] font-semibold text-sky-300 ring-1 ring-sky-400/30"
+                                    >
+                                      Pack
+                                    </span>
+                                  )}
                                   {sizeLabel && (
                                     <span className="rounded-full bg-white/[0.1] px-2 py-0.5 font-mono text-[10px] font-medium text-white/85">
                                       {sizeLabel}

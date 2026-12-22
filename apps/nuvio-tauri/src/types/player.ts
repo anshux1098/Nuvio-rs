@@ -132,4 +132,5 @@ export type PlayerCommand =
   | { type: "set_audio_enhancement"; night_mode: boolean; dialogue_boost: boolean }
   | { type: "set_video_adjustments"; adjustments: VideoAdjustments }
   | { type: "apply_subtitle_style"; style: SubtitleStyle }
+  | { type: "set_video_disabled"; disabled: boolean }
   | { type: "stop" };

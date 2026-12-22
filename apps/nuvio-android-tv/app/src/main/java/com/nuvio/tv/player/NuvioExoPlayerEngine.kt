@@ -333,7 +333,8 @@ class NuvioExoPlayerEngine(
                 val nextStream = curTarget.fallbackStreams[fallbackCursor++]
                 val direct = nextStream.url?.trim()?.takeIf { it.isNotEmpty() }
                 if (direct != null) {
-                    app.showToast("Primary stream failed, switching to fallback...")
+                    val reason = formatFallbackReason(error.errorCodeName, nextStream)
+                    app.showToast(reason)
                     val nextTarget = curTarget.copy(
                         url = direct,
                         headers = nextStream.effectiveHeaders(),
@@ -341,6 +342,7 @@ class NuvioExoPlayerEngine(
                         resumePositionMs = (player?.currentPosition ?: curTarget.resumePositionMs),
                     )
                     currentTarget = nextTarget
+                    snapshot.value = snapshot.value.copy(fallbackReason = reason)
                     buildPlayer(nextTarget)
                     return
                 }
@@ -904,13 +906,47 @@ class NuvioExoPlayerEngine(
     val hasNextSource: Boolean
         get() = fallbackCursor < currentTarget.fallbackStreams.size
 
+    private fun formatFallbackReason(errorCode: String?, nextStream: StreamItem): String {
+        val nextRes = nextStream.score?.resolution.orEmpty()
+        val nextKind = when {
+            nextStream.score?.isCached == true -> "Cached"
+            nextStream.url?.startsWith("http", ignoreCase = true) == true -> "Direct"
+            else -> "P2P"
+        }
+        val cause = when {
+            errorCode?.contains("TIMEOUT", ignoreCase = true) == true -> "timed out"
+            errorCode?.contains("BAD_HTTP", ignoreCase = true) == true -> "source unavailable"
+            errorCode?.contains("NETWORK", ignoreCase = true) == true -> "network error"
+            else -> "primary stream failed"
+        }
+        val label = listOf(nextRes, nextKind).filter { it.isNotBlank() }.joinToString(" ").ifBlank { "next source" }
+        return "Switched to $label ($cause)"
+    }
+
+    fun clearFallbackReason() {
+        snapshot.value = snapshot.value.copy(fallbackReason = null)
+    }
+
+    fun toggleAudioOnlyMode() {
+        val next = !snapshot.value.audioOnlyMode
+        player?.let { exo ->
+            exo.trackSelectionParameters = exo.trackSelectionParameters
+                .buildUpon()
+                .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, next)
+                .build()
+        }
+        snapshot.value = snapshot.value.copy(audioOnlyMode = next)
+        app.showToast(if (next) "Audio-Only Mode ON" else "Audio-Only Mode OFF")
+    }
+
     fun tryNextSource(): Boolean {
         val curTarget = currentTarget
         while (fallbackCursor < curTarget.fallbackStreams.size) {
             val nextStream = curTarget.fallbackStreams[fallbackCursor++]
             val direct = nextStream.url?.trim()?.takeIf { it.isNotEmpty() }
             if (direct != null) {
-                app.showToast("Trying next source...")
+                val reason = formatFallbackReason(snapshot.value.error, nextStream)
+                app.showToast(reason)
                 val nextTarget = curTarget.copy(
                     url = direct,
                     headers = nextStream.effectiveHeaders(),
@@ -918,7 +954,7 @@ class NuvioExoPlayerEngine(
                     resumePositionMs = (player?.currentPosition ?: curTarget.resumePositionMs),
                 )
                 currentTarget = nextTarget
-                snapshot.value = snapshot.value.copy(error = null, isBuffering = true)
+                snapshot.value = snapshot.value.copy(error = null, isBuffering = true, fallbackReason = reason)
                 buildPlayer(nextTarget)
                 return true
             }
