@@ -1,9 +1,11 @@
-# Screenshots Guide
+# Screenshots
 
-Drop real app screenshots into this folder using these filenames so they can be linked directly in the root `README.md`:
+- `desktop-home.png` — Windows Home screen with spotlight hero, Continue Watching, and filters
+- `desktop-detail.png` — Title Detail page with Mark as Watched toggle, metadata, and trailer action
+- `desktop-library.png` — Library with Watchlist, Airing Schedule, Watched badges, and sorting
+- `desktop-addons.png` — Addons page with legal Starter Public Addons shelf and Home catalog controls
 
-- `desktop-home.png` — Windows Home screen with spotlight hero & shelves
-- `desktop-detail.png` — Title Detail page (Episodes, Watched toggle, stream filters / Pack badges)
+Optional additions to drop in later:
 - `desktop-player.png` — Active video playback HUD with subtitle controls
 - `android-tv-home.png` — Android TV Home screen with D-pad spotlight
 

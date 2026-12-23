@@ -28,6 +28,7 @@ Apple TV–inspired browsing · Zero bloat · Built-in hardware video player · 
 
 <p align="center">
   <a href="#what-is-nuvio"><strong>What is Nuvio?</strong></a> ·
+  <a href="#screenshots">Screenshots</a> ·
   <a href="#download">Download</a> ·
   <a href="#quick-start">Quick Start</a> ·
   <a href="#features">Features</a> ·
@@ -63,6 +64,22 @@ Think of **Nuvio** as a fast, modern **shell** for your media — inspired by th
 - **Same core everywhere:** Both apps share the same Rust backbone for profiles, catalogs, search, Trakt sync, subtitles, downloads, and Watch Party.
 
 *(Nuvio is an independent open-source project and is not affiliated with Stremio or Apple.)*
+
+---
+
+<a id="screenshots"></a>
+
+## Screenshots
+
+| Home & Spotlight | Title Detail & Actions |
+| :---: | :---: |
+| <img src="docs/screenshots/desktop-home.png" alt="Nuvio Home screen with spotlight hero, Continue Watching, and filter pills" width="100%" /> | <img src="docs/screenshots/desktop-detail.png" alt="Nuvio Title Detail screen with Mark as Watched and metadata" width="100%" /> |
+
+| Library & Watched Tracking | Addons & Starter Public Directory |
+| :---: | :---: |
+| <img src="docs/screenshots/desktop-library.png" alt="Nuvio Library with Watched badges, progress pills, and sorting" width="100%" /> | <img src="docs/screenshots/desktop-addons.png" alt="Nuvio Addons page with legal Starter Public Addons shelf" width="100%" /> |
+
+<sub>Captured from the Windows React UI with public Cinemeta metadata (no streaming/piracy addons bundled).</sub>
 
 ---
 
