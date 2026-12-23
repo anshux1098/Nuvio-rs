@@ -1779,10 +1779,17 @@ pub async fn engine_stop_session(
     let Some(ref rt) = *guard else {
         return Ok(false);
     };
-    rt.engine
+    let res = rt
+        .engine
         .stop_session(&session_id)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    tracing::info!(
+        session_id = %session_id,
+        stopped = res,
+        "[nuvio-p2p] engine_stop_session completed"
+    );
+    Ok(res)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

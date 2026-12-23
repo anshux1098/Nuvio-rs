@@ -104,6 +104,17 @@ pub fn run() {
 
             let db_path = app_data_dir.join("nuvio.db");
             let torrent_cache_dir = app_cache_dir.join("torrents");
+            // Sweep any leftover torrent files from a prior unclean exit before warmup.
+            if let Ok(reclaimed) = tauri::async_runtime::block_on(
+                nuvio_engine::sweep_orphan_cache(&torrent_cache_dir),
+            ) {
+                if reclaimed > 0 {
+                    tracing::info!(
+                        reclaimed_bytes = reclaimed,
+                        "[nuvio-tauri] startup sweep reclaimed stale torrent cache"
+                    );
+                }
+            }
             let state = tauri::async_runtime::block_on(AppState::initialize(
                 &db_path,
                 &torrent_cache_dir,

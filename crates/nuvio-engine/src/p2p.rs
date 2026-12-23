@@ -322,6 +322,7 @@ fn dir_size_excluding_dht(dir: &Path) -> std::io::Result<u64> {
 }
 
 /// Removes orphaned files and subdirectories in `cache_dir` while preserving `dht.json`.
+/// Continues past individual locked files on Windows instead of aborting the whole sweep.
 pub async fn sweep_orphan_cache(cache_dir: impl AsRef<Path>) -> EngineResult<u64> {
     let dir = cache_dir.as_ref().to_path_buf();
     tokio::task::spawn_blocking(move || -> std::io::Result<u64> {
@@ -330,18 +331,45 @@ pub async fn sweep_orphan_cache(cache_dir: impl AsRef<Path>) -> EngineResult<u64
         }
         let mut reclaimed = 0u64;
         for entry in std::fs::read_dir(&dir)? {
-            let entry = entry?;
+            let entry = match entry {
+                Ok(e) => e,
+                Err(err) => {
+                    tracing::warn!("[nuvio-p2p] cache sweep read_dir entry error: {err}");
+                    continue;
+                }
+            };
             let path = entry.path();
             if path.file_name().and_then(|n| n.to_str()) == Some("dht.json") {
                 continue;
             }
-            let meta = entry.metadata()?;
+            let meta = match entry.metadata() {
+                Ok(m) => m,
+                Err(err) => {
+                    tracing::warn!(
+                        path = %path.display(),
+                        "[nuvio-p2p] cache sweep metadata error: {err}"
+                    );
+                    continue;
+                }
+            };
             if meta.is_dir() {
-                reclaimed = reclaimed.saturating_add(dir_size_excluding_dht(&path).unwrap_or(0));
-                std::fs::remove_dir_all(&path)?;
+                let size = dir_size_excluding_dht(&path).unwrap_or(0);
+                match std::fs::remove_dir_all(&path) {
+                    Ok(()) => reclaimed = reclaimed.saturating_add(size),
+                    Err(err) => tracing::warn!(
+                        path = %path.display(),
+                        "[nuvio-p2p] failed to remove cached directory (will retry on next sweep): {err}"
+                    ),
+                }
             } else {
-                reclaimed = reclaimed.saturating_add(meta.len());
-                std::fs::remove_file(&path)?;
+                let size = meta.len();
+                match std::fs::remove_file(&path) {
+                    Ok(()) => reclaimed = reclaimed.saturating_add(size),
+                    Err(err) => tracing::warn!(
+                        path = %path.display(),
+                        "[nuvio-p2p] failed to remove cached file (will retry on next sweep): {err}"
+                    ),
+                }
             }
         }
         Ok(reclaimed)
@@ -382,7 +410,7 @@ pub struct TorrentEngine {
     dht_enabled: bool,
     metadata_timeout: Duration,
     active: Arc<RwLock<HashMap<String, TorrentSessionHandle>>>,
-    start_lock: Mutex<()>,
+    start_lock: Arc<Mutex<()>>,
 }
 
 impl std::fmt::Debug for TorrentEngine {
@@ -455,7 +483,7 @@ impl TorrentEngine {
             dht_enabled: true,
             metadata_timeout,
             active: Arc::new(RwLock::new(HashMap::new())),
-            start_lock: Mutex::new(()),
+            start_lock: Arc::new(Mutex::new(())),
         })
     }
 
@@ -830,22 +858,105 @@ impl TorrentEngine {
         })
     }
 
+    async fn delete_torrent_with_retry(&self, torrent_id: usize) -> EngineResult<()> {
+        let backoffs = [
+            Duration::from_millis(150),
+            Duration::from_millis(400),
+            Duration::from_millis(900),
+        ];
+        let mut last_err: Option<String> = None;
+        for (attempt, delay) in backoffs.iter().enumerate() {
+            match self
+                .session
+                .delete(TorrentIdOrHash::Id(torrent_id), true)
+                .await
+            {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    let msg = format!("{e:#}");
+                    tracing::warn!(
+                        torrent_id,
+                        attempt = attempt + 1,
+                        "[nuvio-p2p] torrent delete failed: {msg}"
+                    );
+                    last_err = Some(msg);
+                    if attempt + 1 < backoffs.len() {
+                        tokio::time::sleep(*delay).await;
+                    }
+                }
+            }
+        }
+        Err(EngineError::P2p(format!(
+            "failed to stop torrent session: {}",
+            last_err.unwrap_or_else(|| "unknown error".into())
+        )))
+    }
+
+    async fn sweep_if_idle(&self) {
+        if !self.active.read().await.is_empty() {
+            return;
+        }
+        let Ok(_start_guard) = self.start_lock.try_lock() else {
+            return;
+        };
+        if !self.active.read().await.is_empty() {
+            return;
+        }
+        let reclaimed = sweep_orphan_cache(&self.cache_dir).await.unwrap_or(0);
+        if reclaimed > 0 {
+            tracing::info!(
+                reclaimed_bytes = reclaimed,
+                "[nuvio-p2p] orphan sweep reclaimed cached files after idle"
+            );
+        }
+        let remaining = dir_size_excluding_dht(&self.cache_dir).unwrap_or(0);
+        if remaining > 0 {
+            let active = Arc::clone(&self.active);
+            let start_lock = Arc::clone(&self.start_lock);
+            let cache_dir = self.cache_dir.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                if !active.read().await.is_empty() {
+                    return;
+                }
+                let Ok(_guard) = start_lock.try_lock() else {
+                    return;
+                };
+                if !active.read().await.is_empty() {
+                    return;
+                }
+                match sweep_orphan_cache(&cache_dir).await {
+                    Ok(bytes) if bytes > 0 => tracing::info!(
+                        reclaimed_bytes = bytes,
+                        "[nuvio-p2p] deferred orphan sweep reclaimed locked files"
+                    ),
+                    Err(err) => tracing::warn!(
+                        "[nuvio-p2p] deferred orphan sweep failed: {err}"
+                    ),
+                    _ => {}
+                }
+            });
+        }
+    }
+
     /// Stops and removes `session_id`, deleting cached files only if no sibling session shares `torrent_id`.
     pub async fn stop_session(&self, session_id: &str) -> EngineResult<bool> {
-        let (removed, still_in_use) = {
+        let (removed, still_in_use, is_now_idle) = {
             let mut guard = self.active.write().await;
             let Some(entry) = guard.remove(session_id) else {
                 return Ok(false);
             };
             let shared = guard.values().any(|other| other.torrent_id == entry.torrent_id);
-            (entry, shared)
+            (entry, shared, guard.is_empty())
         };
+        let mut delete_res = Ok(());
         if !still_in_use {
-            self.session
-                .delete(TorrentIdOrHash::Id(removed.torrent_id), true)
-                .await
-                .map_err(|e| EngineError::P2p(format!("failed to stop torrent session: {e:#}")))?;
+            delete_res = self.delete_torrent_with_retry(removed.torrent_id).await;
         }
+        if is_now_idle {
+            self.sweep_if_idle().await;
+        }
+        delete_res?;
         Ok(true)
     }
 
@@ -857,10 +968,20 @@ impl TorrentEngine {
         let mut seen_torrents = HashSet::new();
         for entry in entries {
             if seen_torrents.insert(entry.torrent_id) {
-                let _ = self
-                    .session
-                    .delete(TorrentIdOrHash::Id(entry.torrent_id), true)
-                    .await;
+                if let Err(err) = self.delete_torrent_with_retry(entry.torrent_id).await {
+                    tracing::warn!(
+                        torrent_id = entry.torrent_id,
+                        "[nuvio-p2p] stop_all delete error (falling back to orphan sweep): {err}"
+                    );
+                }
+            }
+        }
+        if let Ok(reclaimed) = sweep_orphan_cache(&self.cache_dir).await {
+            if reclaimed > 0 {
+                tracing::info!(
+                    reclaimed_bytes = reclaimed,
+                    "[nuvio-p2p] stop_all orphan sweep reclaimed bytes"
+                );
             }
         }
         Ok(())
