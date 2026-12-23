@@ -33,7 +33,8 @@ Apple TV–inspired browsing · Zero bloat · Built-in hardware video player · 
   <a href="#features">Features</a> ·
   <a href="#shortcuts">Shortcuts</a> ·
   <a href="#faq">FAQ</a> ·
-  <a href="#for-developers">For Developers</a>
+  <a href="#for-developers">For Developers</a> ·
+  <a href="https://github.com/anshux1098/Nuvio-rs/issues/new/choose">Report Bug / Feedback</a>
 </p>
 
 </div>
@@ -294,6 +295,12 @@ cargo tree -i aws-lc-sys
 ```
 
 </details>
+
+---
+
+## Feedback & Contributing
+
+Found a bug, glitch, or rough edge? [**Open an issue**](https://github.com/anshux1098/Nuvio-rs/issues/new/choose) using the Bug Report or Feature Request template — early feedback from real setups directly shapes the next release.
 
 ---
 

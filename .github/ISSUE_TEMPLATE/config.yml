@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Latest Releases (Windows & Android TV)
+    url: https://github.com/anshux1098/Nuvio-rs/releases/latest
+    about: Download the newest installers, portable ZIPs, and Android TV APK.
+  - name: Quick Start & FAQ
+    url: https://github.com/anshux1098/Nuvio-rs#quick-start
+    about: Check install tips, keyboard shortcuts, and troubleshooting steps.

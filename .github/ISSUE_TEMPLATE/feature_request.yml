@@ -1,0 +1,37 @@
+name: Feature Request
+description: Suggest an improvement, quality-of-life tweak, or new idea for Desktop or Android TV.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Target Platform
+      options:
+        - Both (Windows & Android TV)
+        - Windows Desktop
+        - Android TV / Google TV
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem or annoyance does this solve?
+      placeholder: Describe what feels clunky or missing right now.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed idea
+      placeholder: Explain how you'd like it to work.
+    validations:
+      required: true
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Extra context (optional)
+      placeholder: Screenshots, examples from other apps you like, or edge cases.

@@ -1,0 +1,62 @@
+name: Bug Report
+description: Report a crash, playback error, UI glitch, or unexpected behavior.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for helping make Nuvio better! Please **do not** share links to copyrighted content or third-party piracy addons in issue reports.
+
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform
+      options:
+        - Windows x64 (Installer)
+        - Windows x64 (Portable ZIP)
+        - Windows ARM64 (Installer)
+        - Windows ARM64 (Portable ZIP)
+        - Android TV / Google TV / Fire TV
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Nuvio Version
+      placeholder: e.g. v4.2.0
+    validations:
+      required: true
+
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: Briefly describe the problem and what you expected to happen.
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open ...
+        2. Click ...
+        3. See error ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs / Error Message (optional)
+      description: Paste any error popup text or relevant lines from `<app_data_dir>\logs` (remove tokens/secrets).
+      render: text
+
+  - type: textarea
+    id: extra
+    attributes:
+      label: Device / OS details (optional)
+      placeholder: e.g. Windows 11 24H2 / Nvidia RTX 4060, or Sony Bravia Google TV (Android 12)
