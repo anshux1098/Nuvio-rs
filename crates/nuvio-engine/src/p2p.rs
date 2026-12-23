@@ -719,47 +719,61 @@ impl TorrentEngine {
             }
         }
 
-        let files: Vec<(usize, String, u64)> = handle
-            .with_metadata(|meta| {
-                meta.file_infos
-                    .iter()
-                    .enumerate()
-                    .map(|(idx, info)| {
-                        (
-                            idx,
-                            info.relative_filename.to_string_lossy().into_owned(),
-                            info.len,
-                        )
-                    })
-                    .collect()
-            })
-            .map_err(|e| EngineError::P2p(format!("failed to read torrent metadata: {e:#}")))?;
+        let files: Vec<(usize, String, u64)> = match handle.with_metadata(|meta| {
+            meta.file_infos
+                .iter()
+                .enumerate()
+                .map(|(idx, info)| {
+                    (
+                        idx,
+                        info.relative_filename.to_string_lossy().into_owned(),
+                        info.len,
+                    )
+                })
+                .collect()
+        }) {
+            Ok(list) => list,
+            Err(e) => {
+                let _ = self.delete_torrent_with_retry(torrent_id).await;
+                return Err(EngineError::P2p(format!(
+                    "failed to read torrent metadata: {e:#}"
+                )));
+            }
+        };
 
-        let selected_idx = select_video_file_index(
+        let Some(selected_idx) = select_video_file_index(
             &files,
             req.file_idx,
             req.file_must_include.as_deref(),
-        )
-        .ok_or_else(|| EngineError::P2p("torrent contains no files".into()))?;
+        ) else {
+            let _ = self.delete_torrent_with_retry(torrent_id).await;
+            return Err(EngineError::P2p("torrent contains no files".into()));
+        };
 
-        let (_, file_name, file_len) = files
-            .into_iter()
-            .find(|(idx, _, _)| *idx == selected_idx)
-            .ok_or_else(|| EngineError::P2p("selected file index missing".into()))?;
+        let Some((_, file_name, file_len)) =
+            files.into_iter().find(|(idx, _, _)| *idx == selected_idx)
+        else {
+            let _ = self.delete_torrent_with_retry(torrent_id).await;
+            return Err(EngineError::P2p("selected file index missing".into()));
+        };
 
         if req.file_idx != Some(selected_idx) {
             let mut only_files = HashSet::new();
             only_files.insert(selected_idx);
-            self.session
-                .update_only_files(&handle, &only_files)
-                .await
-                .map_err(|e| EngineError::P2p(format!("failed to restrict torrent files: {e:#}")))?;
+            if let Err(e) = self.session.update_only_files(&handle, &only_files).await {
+                let _ = self.delete_torrent_with_retry(torrent_id).await;
+                return Err(EngineError::P2p(format!(
+                    "failed to restrict torrent files: {e:#}"
+                )));
+            }
         }
         if start_paused {
-            self.session
-                .unpause(&handle)
-                .await
-                .map_err(|e| EngineError::P2p(format!("failed to unpause torrent: {e:#}")))?;
+            if let Err(e) = self.session.unpause(&handle).await {
+                let _ = self.delete_torrent_with_retry(torrent_id).await;
+                return Err(EngineError::P2p(format!(
+                    "failed to unpause torrent: {e:#}"
+                )));
+            }
         }
 
         let resolved_hash = req_hash.unwrap_or_else(|| {

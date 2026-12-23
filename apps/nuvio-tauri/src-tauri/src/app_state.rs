@@ -3618,14 +3618,29 @@ pub async fn downloads_remove(state: State<'_, AppState>, id: String) -> Result<
         );
         return Ok(true);
     }
-    for _ in 0..8 {
-        match tokio::fs::remove_file(&path).await {
-            Ok(()) => return Ok(true),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(true),
-            Err(_) => tokio::time::sleep(Duration::from_millis(120)).await,
+    let part_path = nuvio_engine::downloads::part_file_path(&path);
+    for candidate in [&path, &part_path] {
+        let mut deleted_or_missing = false;
+        for _ in 0..8 {
+            match tokio::fs::remove_file(candidate).await {
+                Ok(()) => {
+                    deleted_or_missing = true;
+                    break;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    deleted_or_missing = true;
+                    break;
+                }
+                Err(_) => tokio::time::sleep(Duration::from_millis(120)).await,
+            }
+        }
+        if !deleted_or_missing {
+            tracing::warn!(
+                path = %candidate.display(),
+                "could not delete download file immediately (still in use)"
+            );
         }
     }
-    tracing::warn!(path = %path.display(), "could not delete download file immediately (still in use)");
     Ok(true)
 }
 

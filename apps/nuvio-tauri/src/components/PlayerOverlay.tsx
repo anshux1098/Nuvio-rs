@@ -950,6 +950,9 @@ export function PlayerOverlay({
           }
           return;
         }
+        if (targetLocalSessionId) {
+          void invoke("local_media_unregister", { sessionId: targetLocalSessionId }).catch(() => {});
+        }
         onReplaceTarget({
           ...target,
           url: nextUrl,
@@ -2134,6 +2137,9 @@ export function PlayerOverlay({
           }
           return;
         }
+        if (targetLocalSessionId) {
+          void invoke("local_media_unregister", { sessionId: targetLocalSessionId }).catch(() => {});
+        }
         setActivePopover(null);
         showToast("Switched stream source");
         onReplaceTarget({
@@ -2372,6 +2378,9 @@ export function PlayerOverlay({
             void invoke("engine_stop_session", { sessionId: nextP2pSessionId }).catch(() => {});
           }
           return;
+        }
+        if (targetLocalSessionId) {
+          void invoke("local_media_unregister", { sessionId: targetLocalSessionId }).catch(() => {});
         }
         setActivePopover(null);
         onReplaceTarget({

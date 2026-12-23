@@ -335,10 +335,20 @@ class NuvioExoPlayerEngine(
                 if (direct != null) {
                     val reason = formatFallbackReason(error.errorCodeName, nextStream)
                     app.showToast(reason)
+                    val oldP2p = curTarget.p2pSessionId
+                    val oldLocal = curTarget.localSessionId
+                    if (oldP2p != null || oldLocal != null) {
+                        scope.launch {
+                            oldP2p?.let { app.rust.stopSession(it) }
+                            oldLocal?.let { app.rust.unregisterLocalMedia(it) }
+                        }
+                    }
                     val nextTarget = curTarget.copy(
                         url = direct,
                         headers = nextStream.effectiveHeaders(),
                         linkCacheKey = null,
+                        p2pSessionId = null,
+                        localSessionId = null,
                         resumePositionMs = (player?.currentPosition ?: curTarget.resumePositionMs),
                     )
                     currentTarget = nextTarget
@@ -876,6 +886,7 @@ class NuvioExoPlayerEngine(
             ) ?: return@launch
 
             currentTarget.p2pSessionId?.let { app.rust.stopSession(it) }
+            currentTarget.localSessionId?.let { app.rust.unregisterLocalMedia(it) }
             cancelSmartRewindSubtitles(restorePrevious = false)
             primaryAddonSubJob?.cancel()
             primaryAddonSubJob = null
@@ -947,10 +958,20 @@ class NuvioExoPlayerEngine(
             if (direct != null) {
                 val reason = formatFallbackReason(snapshot.value.error, nextStream)
                 app.showToast(reason)
+                val oldP2p = curTarget.p2pSessionId
+                val oldLocal = curTarget.localSessionId
+                if (oldP2p != null || oldLocal != null) {
+                    scope.launch {
+                        oldP2p?.let { app.rust.stopSession(it) }
+                        oldLocal?.let { app.rust.unregisterLocalMedia(it) }
+                    }
+                }
                 val nextTarget = curTarget.copy(
                     url = direct,
                     headers = nextStream.effectiveHeaders(),
                     linkCacheKey = null,
+                    p2pSessionId = null,
+                    localSessionId = null,
                     resumePositionMs = (player?.currentPosition ?: curTarget.resumePositionMs),
                 )
                 currentTarget = nextTarget
@@ -987,6 +1008,7 @@ class NuvioExoPlayerEngine(
                 episodesQueue = currentTarget.episodesQueue,
             ) ?: return@launch
             currentTarget.p2pSessionId?.let { app.rust.stopSession(it) }
+            currentTarget.localSessionId?.let { app.rust.unregisterLocalMedia(it) }
             currentTarget = nextTarget
             buildPlayer(nextTarget)
         }
