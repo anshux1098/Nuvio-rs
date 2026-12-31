@@ -653,6 +653,13 @@ impl AppState {
         init_or_get_p2p_runtime(&self.p2p_runtime, &self.bridge, &self.torrent_cache_dir).await
     }
 
+    /// Returns the largest active P2P session file length (used to auto-bump mpv buffers for 4K Remuxes).
+    pub async fn active_p2p_file_len(&self) -> Option<u64> {
+        let guard = self.p2p_runtime.lock().await;
+        let rt = guard.as_ref()?;
+        rt.engine.max_active_file_len().await
+    }
+
     /// Stops active P2P torrent sessions, downloads, and Watch Party sockets on exit.
     pub async fn shutdown(&self) {
         self.download_engine.cancel_all().await;

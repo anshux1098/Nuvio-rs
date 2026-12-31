@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,8 +12,8 @@ use librqbit::dht::DhtPersistenceConfig;
 use librqbit::storage::filesystem::FilesystemStorageFactory;
 use librqbit::storage::StorageFactoryExt;
 use librqbit::{
-    AddTorrent, AddTorrentOptions, ConnectionOptions, DhtSessionConfig, ManagedTorrent,
-    PeerConnectionOptions, Session, SessionOptions,
+    AddTorrent, AddTorrentOptions, ConnectionOptions, DhtSessionConfig, ListenerMode,
+    ListenerOptions, ManagedTorrent, PeerConnectionOptions, Session, SessionOptions,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, RwLock};
@@ -21,6 +22,9 @@ use crate::error::{EngineError, EngineResult};
 use crate::http_bridge::AsyncReadSeek;
 
 pub const DEFAULT_METADATA_TIMEOUT: Duration = Duration::from_secs(45);
+#[cfg(not(target_os = "android"))]
+pub const DEFAULT_PEER_LIMIT: usize = 120;
+#[cfg(target_os = "android")]
 pub const DEFAULT_PEER_LIMIT: usize = 32;
 const VIDEO_EXTENSIONS: &[&str] = &[".mkv", ".mp4", ".webm", ".avi", ".mov", ".m4v", ".ts", ".m2ts"];
 
@@ -29,6 +33,15 @@ pub const PUBLIC_FALLBACK_TRACKERS: &[&str] = &[
     "udp://tracker.opentrackr.org:1337/announce",
     "udp://open.stealth.si:80/announce",
     "udp://tracker.torrent.eu.org:451/announce",
+    "udp://open.demonii.com:1337/announce",
+    "udp://exodus.desync.com:6969/announce",
+    "udp://tracker.openbittorrent.com:6969/announce",
+    "udp://explodie.org:6969/announce",
+    "udp://tracker.dler.org:6969/announce",
+    "udp://tracker-udp.gbitt.info:80/announce",
+    "udp://tracker.tiny-vps.com:6969/announce",
+    "udp://tracker.bittor.pw:1337/announce",
+    "udp://tracker.dump.cl:6969/announce",
     "http://tracker.opentrackr.org:1337/announce",
     "http://tracker.qu.ax:6969/announce",
 ];
@@ -459,12 +472,18 @@ impl TorrentEngine {
             default_storage_factory: Some(FilesystemStorageFactory::default().boxed()),
             concurrent_init_limit: Some(1),
             peer_limit: Some(DEFAULT_PEER_LIMIT),
+            listen: Some(ListenerOptions {
+                mode: ListenerMode::TcpOnly,
+                listen_addr: SocketAddr::from(([0, 0, 0, 0], 0)),
+                enable_upnp_port_forwarding: true,
+                ..Default::default()
+            }),
             connect: Some(ConnectionOptions {
                 enable_tcp: true,
                 proxy_url: None,
                 peer_opts: Some(PeerConnectionOptions {
-                    connect_timeout: Some(Duration::from_secs(10)),
-                    read_write_timeout: Some(Duration::from_secs(15)),
+                    connect_timeout: Some(Duration::from_secs(4)),
+                    read_write_timeout: Some(Duration::from_secs(8)),
                     keep_alive_interval: Some(Duration::from_secs(30)),
                     ..Default::default()
                 }),
@@ -802,6 +821,12 @@ impl TorrentEngine {
         Ok(entry)
     }
 
+    /// Returns the largest `file_len` among currently active P2P sessions, if any.
+    pub async fn max_active_file_len(&self) -> Option<u64> {
+        let guard = self.active.read().await;
+        guard.values().map(|e| e.file_len).max()
+    }
+
     /// Returns `(file_len, file_name)` for `session_id` without opening a sequential reader.
     pub async fn stream_metadata(&self, session_id: &str) -> Option<(u64, String)> {
         let guard = self.active.read().await;
@@ -1133,8 +1158,11 @@ mod tests {
 
     #[test]
     fn bounds_peer_limit_and_http_chunk_size() {
+        #[cfg(not(target_os = "android"))]
+        assert_eq!(super::DEFAULT_PEER_LIMIT, 120);
+        #[cfg(target_os = "android")]
         assert_eq!(super::DEFAULT_PEER_LIMIT, 32);
-        assert_eq!(crate::http_bridge::STREAM_CHUNK_SIZE, 65_536);
+        assert_eq!(crate::http_bridge::STREAM_CHUNK_SIZE, 1024 * 1024);
     }
 
     #[test]

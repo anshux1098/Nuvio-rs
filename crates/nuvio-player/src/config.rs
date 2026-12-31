@@ -104,7 +104,32 @@ impl Default for MpvLaunchConfig {
     }
 }
 
+/// Threshold (`10 GiB`) above which playback automatically bumps demuxer cache buffers for 4K Remuxes.
+pub const LARGE_FILE_BUFFER_THRESHOLD_BYTES: u64 = 10 * 1024 * 1024 * 1024;
+
 impl MpvLaunchConfig {
+    /// Returns the recommended desktop default (`Balanced`: 64 MiB / 20s cache).
+    pub fn desktop_default() -> Self {
+        Self::from_profile(GraphicsProfile::Balanced, HwdecMode::AutoSafe)
+    }
+
+    /// Auto-bumps demuxer buffer limits to `150 MiB` / `30s` when playing files `>= 10 GiB`.
+    pub fn with_large_file_buffer(mut self, file_len_bytes: Option<u64>) -> Self {
+        if let Some(len) = file_len_bytes {
+            if len >= LARGE_FILE_BUFFER_THRESHOLD_BYTES {
+                if matches!(self.demuxer_max_bytes.as_str(), "32MiB" | "64MiB") {
+                    self.demuxer_max_bytes = "150MiB".to_string();
+                }
+                if matches!(self.demuxer_max_back_bytes.as_str(), "8MiB" | "16MiB") {
+                    self.demuxer_max_back_bytes = "50MiB".to_string();
+                }
+                self.demuxer_readahead_secs = self.demuxer_readahead_secs.max(30);
+                self.cache_secs = self.cache_secs.max(30);
+            }
+        }
+        self
+    }
+
     /// Builds an `MpvLaunchConfig` from a multi-GPU profile preset and hwdec mode.
     pub fn from_profile(profile: GraphicsProfile, hwdec_mode: HwdecMode) -> Self {
         let mut cfg = match profile {
@@ -485,6 +510,27 @@ mod tests {
         assert_eq!(partial.hwdec, "no");
         assert_eq!(partial.vo, "gpu");
         assert_eq!(partial.volume_max, 200);
+    }
+
+    #[test]
+    fn desktop_default_and_large_file_buffer_auto_bump() {
+        use super::LARGE_FILE_BUFFER_THRESHOLD_BYTES;
+
+        let desktop = MpvLaunchConfig::desktop_default();
+        assert_eq!(desktop.demuxer_max_bytes, "64MiB");
+        assert_eq!(desktop.cache_secs, 20);
+
+        let small = desktop.clone().with_large_file_buffer(Some(4 * 1024 * 1024 * 1024));
+        assert_eq!(small.demuxer_max_bytes, "64MiB");
+        assert_eq!(small.cache_secs, 20);
+
+        let remux = desktop.with_large_file_buffer(Some(LARGE_FILE_BUFFER_THRESHOLD_BYTES));
+        assert_eq!(remux.demuxer_max_bytes, "150MiB");
+        assert_eq!(remux.demuxer_max_back_bytes, "50MiB");
+        assert_eq!(remux.demuxer_readahead_secs, 30);
+        assert_eq!(remux.cache_secs, 30);
+        let opts = remux.to_mpv_options();
+        assert_eq!(opts.get("cache-pause-wait").and_then(|v| v.as_u64()), Some(1));
     }
 
     #[test]

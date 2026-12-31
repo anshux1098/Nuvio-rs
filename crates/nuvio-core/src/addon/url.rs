@@ -70,9 +70,34 @@ pub fn encode_addon_path_segment(segment: &str) -> String {
     out
 }
 
+/// Returns `true` when the authority host (with optional `:port`) is loopback or RFC 1918 private LAN.
+fn is_local_or_private_host(rest: &str) -> bool {
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    let authority = authority
+        .rsplit_once('@')
+        .map(|(_, host_part)| host_part)
+        .unwrap_or(authority);
+    let host = if let Some(bracketed) = authority.strip_prefix('[') {
+        bracketed.split(']').next().unwrap_or(bracketed)
+    } else {
+        authority.split(':').next().unwrap_or(authority)
+    };
+    let lower = host.trim().to_ascii_lowercase();
+    if lower == "localhost" || lower == "::1" {
+        return true;
+    }
+    if let Ok(ip) = lower.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_private(),
+            std::net::IpAddr::V6(v6) => v6.is_loopback(),
+        };
+    }
+    false
+}
+
 /// Normalizes a Stremio addon manifest URL:
 /// - trims whitespace and strips `#fragment`
-/// - converts `stremio://` (or bare host) to `https://`
+/// - converts `stremio://` to `http://` for loopback/private LAN hosts and `https://` for public hosts
 /// - ensures `/manifest.json` appears before any `?query`
 /// - preserves `?query` and encodes unsafe HTTP characters
 pub fn normalize_manifest_url(raw: &str) -> CoreResult<Url> {
@@ -83,7 +108,12 @@ pub fn normalize_manifest_url(raw: &str) -> CoreResult<Url> {
     let without_fragment = trimmed.split('#').next().unwrap_or(trimmed).trim();
 
     let with_scheme = if let Some(rest) = strip_prefix_ignore_case(without_fragment, "stremio://") {
-        format!("https://{rest}")
+        let scheme = if is_local_or_private_host(rest) {
+            "http"
+        } else {
+            "https"
+        };
+        format!("{scheme}://{rest}")
     } else if strip_prefix_ignore_case(without_fragment, "http://").is_some()
         || strip_prefix_ignore_case(without_fragment, "https://").is_some()
     {
@@ -93,7 +123,13 @@ pub fn normalize_manifest_url(raw: &str) -> CoreResult<Url> {
             "unsupported manifest URL scheme: {without_fragment}"
         )));
     } else {
-        format!("https://{}", without_fragment.trim_start_matches('/'))
+        let bare = without_fragment.trim_start_matches('/');
+        let scheme = if is_local_or_private_host(bare) {
+            "http"
+        } else {
+            "https"
+        };
+        format!("{scheme}://{bare}")
     };
 
     let (base_part, query_part) = match with_scheme.split_once('?') {
@@ -279,4 +315,78 @@ pub fn build_subtitles_url(
         video_id,
         extra.as_deref(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_manifest_url;
+
+    #[test]
+    fn stremio_scheme_uses_http_for_loopback_and_rfc1918_and_https_for_public() {
+        // Loopback
+        assert_eq!(
+            normalize_manifest_url("stremio://127.0.0.1:7000/manifest.json")
+                .unwrap()
+                .as_str(),
+            "http://127.0.0.1:7000/manifest.json"
+        );
+        assert_eq!(
+            normalize_manifest_url("stremio://localhost:7000")
+                .unwrap()
+                .as_str(),
+            "http://localhost:7000/manifest.json"
+        );
+        assert_eq!(
+            normalize_manifest_url("stremio://[::1]:7000/manifest.json")
+                .unwrap()
+                .as_str(),
+            "http://[::1]:7000/manifest.json"
+        );
+
+        // RFC 1918 private LAN
+        assert_eq!(
+            normalize_manifest_url("stremio://10.0.0.5:7000/manifest.json")
+                .unwrap()
+                .as_str(),
+            "http://10.0.0.5:7000/manifest.json"
+        );
+        assert_eq!(
+            normalize_manifest_url("stremio://192.168.1.42:7000/manifest.json")
+                .unwrap()
+                .as_str(),
+            "http://192.168.1.42:7000/manifest.json"
+        );
+        assert_eq!(
+            normalize_manifest_url("stremio://172.16.0.1:7000/manifest.json")
+                .unwrap()
+                .as_str(),
+            "http://172.16.0.1:7000/manifest.json"
+        );
+        assert_eq!(
+            normalize_manifest_url("stremio://172.31.255.254:7000/manifest.json")
+                .unwrap()
+                .as_str(),
+            "http://172.31.255.254:7000/manifest.json"
+        );
+
+        // Boundary non-RFC1918 addresses must stay https://
+        assert_eq!(
+            normalize_manifest_url("stremio://172.15.255.255:7000/manifest.json")
+                .unwrap()
+                .as_str(),
+            "https://172.15.255.255:7000/manifest.json"
+        );
+        assert_eq!(
+            normalize_manifest_url("stremio://172.32.0.1:7000/manifest.json")
+                .unwrap()
+                .as_str(),
+            "https://172.32.0.1:7000/manifest.json"
+        );
+        assert_eq!(
+            normalize_manifest_url("stremio://v3-cinemeta.strem.io/manifest.json")
+                .unwrap()
+                .as_str(),
+            "https://v3-cinemeta.strem.io/manifest.json"
+        );
+    }
 }

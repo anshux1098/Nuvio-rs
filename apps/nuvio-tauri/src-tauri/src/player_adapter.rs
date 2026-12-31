@@ -483,10 +483,11 @@ async fn ensure_initialized<R: Runtime>(
 
 async fn resolve_saved_launch_config<R: Runtime>(app: &AppHandle<R>) -> MpvLaunchConfig {
     let Some(app_state) = app.try_state::<AppState>() else {
-        return MpvLaunchConfig::default();
+        return MpvLaunchConfig::desktop_default();
     };
+    let active_file_len = app_state.active_p2p_file_len().await;
     let Ok(profile_index) = app_state.active_profile_index().await else {
-        return MpvLaunchConfig::default();
+        return MpvLaunchConfig::desktop_default().with_large_file_buffer(active_file_len);
     };
     let settings_repo = SettingsRepository::new(app_state.db.clone());
     match settings_repo.get_typed_player_settings(profile_index).await {
@@ -496,9 +497,9 @@ async fn resolve_saved_launch_config<R: Runtime>(app: &AppHandle<R>) -> MpvLaunc
             cfg.map_dv7_to_hevc = settings.map_dv7_to_hevc;
             cfg.nvidia_rtx_super_resolution_enabled = settings.nvidia_rtx_super_resolution_enabled;
             cfg.nvidia_rtx_hdr_enabled = settings.nvidia_rtx_hdr_enabled;
-            cfg
+            cfg.with_large_file_buffer(active_file_len)
         }
-        Err(_) => MpvLaunchConfig::default(),
+        Err(_) => MpvLaunchConfig::desktop_default().with_large_file_buffer(active_file_len),
     }
 }
 
@@ -522,7 +523,13 @@ async fn ensure_initialized_locked<R: Runtime>(
     }
 
     let launch_config = match config {
-        Some(cfg) => normalize_launch_config(cfg),
+        Some(cfg) => {
+            let active_file_len = match app.try_state::<AppState>() {
+                Some(s) => s.active_p2p_file_len().await,
+                None => None,
+            };
+            normalize_launch_config(cfg).with_large_file_buffer(active_file_len)
+        }
         None => resolve_saved_launch_config(app).await,
     };
     let mpv_config = build_mpv_config(&launch_config).map_err(|detail| PlayerErrorPayload {
