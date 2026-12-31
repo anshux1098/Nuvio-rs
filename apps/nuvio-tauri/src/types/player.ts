@@ -110,7 +110,12 @@ export interface PlayerInitStatus {
 }
 
 export type PlayerCommand =
-  | { type: "load_url"; url: string; headers?: Record<string, string> | null }
+  | {
+      type: "load_url";
+      url: string;
+      headers?: Record<string, string> | null;
+      video_size_bytes?: number | null;
+    }
   | { type: "toggle_pause" }
   | { type: "seek_absolute"; position_sec: number }
   | { type: "seek_relative"; delta_sec: number }

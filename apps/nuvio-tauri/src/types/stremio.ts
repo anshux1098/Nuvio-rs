@@ -699,6 +699,7 @@ export interface PlayerLaunchTarget {
   imdbId?: string | null;
   p2pSessionId?: string | null;
   localSessionId?: string | null;
+  videoSizeBytes?: number | null;
   poster: string | null;
   backdrop?: string | null;
   logo?: string | null;

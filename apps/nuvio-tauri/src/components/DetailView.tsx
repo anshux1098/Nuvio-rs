@@ -23,6 +23,7 @@ import type {
   WatchProgressEntry,
 } from "../types/stremio";
 import { useParallaxTilt } from "../hooks/useParallaxTilt";
+import { prepareHttpStreamForPlayback } from "../utils/httpProxy";
 import { useSpatialNav } from "../hooks/useSpatialNav";
 import { buildOrderedEpisodesQueue, resolveEpisodeIdentity } from "../utils/episodes";
 import { optimizeImageUrl } from "../utils/imageUrl";
@@ -1235,10 +1236,18 @@ export function DetailView({
       },
     }).catch(() => {});
 
+    const rawVideoSize =
+      stream.behaviorHints?.videoSize ?? stream.score?.size_bytes ?? null;
+    const prepared = await prepareHttpStreamForPlayback(
+      classified.playableUrl,
+      requestHeaders,
+      rawVideoSize
+    );
+
     setInstantCurtainActive(false);
     onPlayTarget({
-      url: classified.playableUrl,
-      headers: requestHeaders,
+      url: prepared.url,
+      headers: prepared.headers,
       linkCacheKey,
       fallbackStreams,
       title: meta.name,
@@ -1250,6 +1259,8 @@ export function DetailView({
       videoId: activeVideoId,
       imdbId,
       p2pSessionId: null,
+      localSessionId: prepared.localSessionId,
+      videoSizeBytes: prepared.videoSizeBytes,
       poster: meta.poster,
       backdrop: backdropUrl,
       logo: meta.logo,

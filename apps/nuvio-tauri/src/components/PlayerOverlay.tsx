@@ -11,6 +11,7 @@ import type {
   VideoAdjustments,
 } from "../types/player";
 import { DEFAULT_VIDEO_ADJUSTMENTS } from "../types/player";
+import { prepareHttpStreamForPlayback } from "../utils/httpProxy";
 import type {
   AddonStreamGroup,
   AddonSubtitleGroup,
@@ -917,11 +918,20 @@ export function PlayerOverlay({
         let nextUrl = "";
         let nextHeaders: Record<string, string> | null = null;
         let nextP2pSessionId: string | null = null;
+        let nextLocalSessionId: string | null = null;
+        let nextVideoSizeBytes: number | null = null;
         const isHttp = isHttpPlayableStream(nextStream);
 
         if (isHttp) {
-          nextUrl = nextStream.url!.trim();
-          nextHeaders = nextStream.behaviorHints?.proxyHeaders?.request ?? null;
+          const rawUrl = nextStream.url!.trim();
+          const rawHeaders = nextStream.behaviorHints?.proxyHeaders?.request ?? null;
+          const rawSize =
+            nextStream.behaviorHints?.videoSize ?? nextStream.score?.size_bytes ?? null;
+          const prepared = await prepareHttpStreamForPlayback(rawUrl, rawHeaders, rawSize);
+          nextUrl = prepared.url;
+          nextHeaders = prepared.headers;
+          nextLocalSessionId = prepared.localSessionId;
+          nextVideoSizeBytes = prepared.videoSizeBytes;
           if (targetP2pSessionId) {
             await invoke("engine_stop_session", { sessionId: targetP2pSessionId }).catch(
               () => {}
@@ -948,6 +958,9 @@ export function PlayerOverlay({
           if (nextP2pSessionId) {
             void invoke("engine_stop_session", { sessionId: nextP2pSessionId }).catch(() => {});
           }
+          if (nextLocalSessionId) {
+            void invoke("local_media_unregister", { sessionId: nextLocalSessionId }).catch(() => {});
+          }
           return;
         }
         if (targetLocalSessionId) {
@@ -960,7 +973,8 @@ export function PlayerOverlay({
           fallbackStreams: remaining,
           fallbackReason,
           p2pSessionId: nextP2pSessionId,
-          localSessionId: null,
+          localSessionId: nextLocalSessionId,
+          videoSizeBytes: nextVideoSizeBytes,
           preferredStreamHint: {
             preferP2p: !isHttp,
             resolution: nextStream.score?.resolution ?? targetPreferredHint?.resolution ?? null,
@@ -1132,6 +1146,7 @@ export function PlayerOverlay({
             type: "load_url",
             url: targetUrl,
             headers: targetHeadersRef.current,
+            video_size_bytes: target.videoSizeBytes ?? null,
           });
           if (!loaded && mounted) {
             loadingNewStreamRef.current = false;
@@ -2090,9 +2105,24 @@ export function PlayerOverlay({
         let nextUrl = "";
         let nextHeaders: Record<string, string> | null = null;
         let nextP2pSessionId: string | null = null;
+        let nextLocalSessionId: string | null = null;
+        let nextVideoSizeBytes: number | null = null;
+        let rawCacheUrl = "";
+        let rawCacheHeaders: Record<string, string> | null = null;
         if (isHttp) {
-          nextUrl = opt.stream.url!.trim();
-          nextHeaders = opt.stream.behaviorHints?.proxyHeaders?.request ?? null;
+          rawCacheUrl = opt.stream.url!.trim();
+          rawCacheHeaders = opt.stream.behaviorHints?.proxyHeaders?.request ?? null;
+          const rawSize =
+            opt.stream.behaviorHints?.videoSize ?? opt.stream.score?.size_bytes ?? null;
+          const prepared = await prepareHttpStreamForPlayback(
+            rawCacheUrl,
+            rawCacheHeaders,
+            rawSize
+          );
+          nextUrl = prepared.url;
+          nextHeaders = prepared.headers;
+          nextLocalSessionId = prepared.localSessionId;
+          nextVideoSizeBytes = prepared.videoSizeBytes;
           if (targetP2pSessionId) {
             await invoke("engine_stop_session", { sessionId: targetP2pSessionId }).catch(() => {});
           }
@@ -2119,8 +2149,8 @@ export function PlayerOverlay({
             void invoke("stream_link_cache_set", {
               entry: {
                 cache_key: targetLinkCacheKey,
-                url: nextUrl,
-                headers: nextHeaders ?? {},
+                url: rawCacheUrl,
+                headers: rawCacheHeaders ?? {},
                 resolution: opt.stream.score?.resolution ?? null,
               },
             }).catch(() => {});
@@ -2135,6 +2165,9 @@ export function PlayerOverlay({
           if (nextP2pSessionId) {
             void invoke("engine_stop_session", { sessionId: nextP2pSessionId }).catch(() => {});
           }
+          if (nextLocalSessionId) {
+            void invoke("local_media_unregister", { sessionId: nextLocalSessionId }).catch(() => {});
+          }
           return;
         }
         if (targetLocalSessionId) {
@@ -2147,7 +2180,8 @@ export function PlayerOverlay({
           url: nextUrl,
           headers: nextHeaders,
           p2pSessionId: nextP2pSessionId,
-          localSessionId: null,
+          localSessionId: nextLocalSessionId,
+          videoSizeBytes: nextVideoSizeBytes,
           resumePositionMs,
           preferredStreamHint: {
             preferP2p: !isHttp,
@@ -2330,10 +2364,19 @@ export function PlayerOverlay({
         let nextUrl = "";
         let nextHeaders: Record<string, string> | null = null;
         let nextP2pSessionId: string | null = null;
+        let nextLocalSessionId: string | null = null;
+        let nextVideoSizeBytes: number | null = null;
         const isHttp = isHttpPlayableStream(chosen);
         if (isHttp) {
-          nextUrl = chosen.url!.trim();
-          nextHeaders = chosen.behaviorHints?.proxyHeaders?.request ?? null;
+          const rawUrl = chosen.url!.trim();
+          const rawHeaders = chosen.behaviorHints?.proxyHeaders?.request ?? null;
+          const rawSize =
+            chosen.behaviorHints?.videoSize ?? chosen.score?.size_bytes ?? null;
+          const prepared = await prepareHttpStreamForPlayback(rawUrl, rawHeaders, rawSize);
+          nextUrl = prepared.url;
+          nextHeaders = prepared.headers;
+          nextLocalSessionId = prepared.localSessionId;
+          nextVideoSizeBytes = prepared.videoSizeBytes;
           if (targetP2pSessionId) {
             await invoke("engine_stop_session", { sessionId: targetP2pSessionId }).catch(
               () => {}
@@ -2377,6 +2420,9 @@ export function PlayerOverlay({
           if (nextP2pSessionId) {
             void invoke("engine_stop_session", { sessionId: nextP2pSessionId }).catch(() => {});
           }
+          if (nextLocalSessionId) {
+            void invoke("local_media_unregister", { sessionId: nextLocalSessionId }).catch(() => {});
+          }
           return;
         }
         if (targetLocalSessionId) {
@@ -2396,7 +2442,8 @@ export function PlayerOverlay({
           videoId: ep.videoId,
           imdbId: nextIdentity.imdbId,
           p2pSessionId: nextP2pSessionId,
-          localSessionId: null,
+          localSessionId: nextLocalSessionId,
+          videoSizeBytes: nextVideoSizeBytes,
           backdrop: ep.backdrop ?? target.backdrop ?? null,
           seasonNumber: nextIdentity.season,
           episodeNumber: nextIdentity.episode,

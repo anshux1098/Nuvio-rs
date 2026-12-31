@@ -1036,11 +1036,40 @@ pub async fn player_command<R: Runtime>(
         }
     }
     let current_aspect = state.aspect_mode();
+    let launch_cfg_for_buffer = resolve_saved_launch_config(&app).await;
+    let p2p_file_len_for_buffer = match app.try_state::<AppState>() {
+        Some(s) => s.active_p2p_file_len().await,
+        None => None,
+    };
 
     let cmd_res = run_mpv_blocking(move || {
         let mpv = app_clone.mpv();
+        let set_prop = |name: &str, value: &Value| -> tauri_plugin_libmpv::Result<()> {
+            if let Err(err) = mpv.set_property(name, value, MAIN_WINDOW_LABEL) {
+                let kind = match value {
+                    Value::Null => "null",
+                    Value::Bool(_) => "bool",
+                    Value::Number(_) => "number",
+                    Value::String(_) => "string",
+                    Value::Array(_) => "array",
+                    Value::Object(_) => "object",
+                };
+                tracing::warn!(
+                    property = %name,
+                    value_type = kind,
+                    error = %err,
+                    "[nuvio-player] set_property failed"
+                );
+                return Err(err);
+            }
+            Ok(())
+        };
         match command {
-            PlayerCommand::LoadUrl { url, .. } => {
+            PlayerCommand::LoadUrl {
+                url,
+                video_size_bytes,
+                ..
+            } => {
                 let sanitized_target = Url::parse(&url)
                     .map(|parsed| {
                         let host = parsed.host_str().unwrap_or("<unknown>");
@@ -1050,13 +1079,32 @@ pub async fn player_command<R: Runtime>(
                         }
                     })
                     .unwrap_or_else(|_| "<invalid-url>".to_string());
-                tracing::info!("[nuvio-player] LoadUrl target={sanitized_target}");
+                let is_p2p_bridge = p2p_file_len_for_buffer.is_some()
+                    && url.contains("/stream/")
+                    && !url.contains("/stream/local-")
+                    && !url.contains("/stream/offline-");
+                let effective_size = video_size_bytes.or(p2p_file_len_for_buffer);
+                let (max_bytes, back_bytes, readahead_secs, cache_secs) = launch_cfg_for_buffer
+                    .runtime_buffer_properties(&url, effective_size, is_p2p_bridge);
+                tracing::info!(
+                    target = %sanitized_target,
+                    is_p2p_bridge,
+                    demuxer_max_bytes = max_bytes,
+                    demuxer_max_back_bytes = back_bytes,
+                    cache_secs,
+                    "[nuvio-player] LoadUrl"
+                );
+                let _ = set_prop("demuxer-max-bytes", &json!(max_bytes));
+                let _ = set_prop("demuxer-max-back-bytes", &json!(back_bytes));
+                let _ = set_prop("demuxer-readahead-secs", &json!(readahead_secs));
+                let _ = set_prop("cache-secs", &json!(cache_secs));
+                let _ = set_prop("cache-pause-wait", &json!(1));
                 let (keepaspect, panscan) = current_aspect.mpv_properties();
                 let header_list = validated_headers.unwrap_or_default();
                 for op in plan_mpv_header_ops(&header_list, had_custom_headers) {
                     match op {
                         MpvHeaderOp::SetStringProp(prop, val) => {
-                            mpv.set_property(prop, &json!(val), MAIN_WINDOW_LABEL)?;
+                            set_prop(prop, &json!(val))?;
                         }
                         MpvHeaderOp::AppendHeaderField(header) => {
                             mpv.command(
@@ -1067,9 +1115,9 @@ pub async fn player_command<R: Runtime>(
                         }
                     }
                 }
-                mpv.set_property("keepaspect", &json!(keepaspect), MAIN_WINDOW_LABEL)?;
-                mpv.set_property("panscan", &json!(panscan), MAIN_WINDOW_LABEL)?;
-                mpv.set_property("video-unscaled", &json!("no"), MAIN_WINDOW_LABEL)?;
+                set_prop("keepaspect", &json!(keepaspect))?;
+                set_prop("panscan", &json!(panscan))?;
+                set_prop("video-unscaled", &json!("no"))?;
                 let res = mpv.command(
                     "loadfile",
                     &vec![json!(url), json!("replace")],
@@ -1079,12 +1127,12 @@ pub async fn player_command<R: Runtime>(
                     tracing::warn!("[nuvio-player] mpv loadfile failed for {sanitized_target}: {err:?}");
                     for op in plan_mpv_header_ops(&[], !header_list.is_empty() || had_custom_headers) {
                         if let MpvHeaderOp::SetStringProp(prop, val) = op {
-                            let _ = mpv.set_property(prop, &json!(val), MAIN_WINDOW_LABEL);
+                            let _ = set_prop(prop, &json!(val));
                         }
                     }
                     return Err(err);
                 }
-                mpv.set_property("pause", &json!(false), MAIN_WINDOW_LABEL)?;
+                set_prop("pause", &json!(false))?;
             }
             PlayerCommand::TogglePause => {
                 mpv.command("cycle", &vec![json!("pause")], MAIN_WINDOW_LABEL)?;

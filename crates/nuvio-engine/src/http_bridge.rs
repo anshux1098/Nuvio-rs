@@ -24,6 +24,9 @@ use tokio_util::io::ReaderStream;
 
 use crate::error::EngineResult;
 use crate::p2p::{infer_video_content_type, TorrentEngine, TorrentStats};
+use crate::range_ring::{
+    build_range_http_client, sanitize_proxy_headers, GlobalBufferBudget, RemoteHttpProxySession,
+};
 
 pub const STREAM_CHUNK_SIZE: usize = 1024 * 1024;
 
@@ -102,6 +105,7 @@ struct BridgeState {
     expected_port: Option<u16>,
     torrent_engine: Arc<RwLock<Option<Arc<TorrentEngine>>>>,
     custom_sources: Arc<RwLock<HashMap<String, Arc<dyn RangeStreamSource>>>>,
+    http_proxies: Arc<RwLock<HashMap<String, Arc<RemoteHttpProxySession>>>>,
     image_resolver: Option<Arc<dyn ImageCacheResolver>>,
 }
 
@@ -136,6 +140,9 @@ pub struct LocalHttpBridge {
     addr: SocketAddr,
     torrent_engine: Arc<RwLock<Option<Arc<TorrentEngine>>>>,
     custom_sources: Arc<RwLock<HashMap<String, Arc<dyn RangeStreamSource>>>>,
+    http_proxies: Arc<RwLock<HashMap<String, Arc<RemoteHttpProxySession>>>>,
+    proxy_budget: Arc<GlobalBufferBudget>,
+    http_client: Arc<tokio::sync::OnceCell<reqwest_013::Client>>,
     server_task: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -165,6 +172,9 @@ impl LocalHttpBridge {
                 addr,
                 torrent_engine: Arc::new(RwLock::new(None)),
                 custom_sources: Arc::new(RwLock::new(HashMap::new())),
+                http_proxies: Arc::new(RwLock::new(HashMap::new())),
+                proxy_budget: Arc::new(GlobalBufferBudget::default()),
+                http_client: Arc::new(tokio::sync::OnceCell::new()),
                 server_task: None,
             },
             listener,
@@ -185,10 +195,13 @@ impl LocalHttpBridge {
         let addr = listener.local_addr()?;
         let torrent_slot = Arc::new(RwLock::new(torrent_engine));
         let custom_sources = Arc::new(RwLock::new(HashMap::new()));
+        let http_proxies = Arc::new(RwLock::new(HashMap::new()));
+        let proxy_budget = Arc::new(GlobalBufferBudget::default());
         let state = BridgeState {
             expected_port: Some(addr.port()),
             torrent_engine: Arc::clone(&torrent_slot),
             custom_sources: Arc::clone(&custom_sources),
+            http_proxies: Arc::clone(&http_proxies),
             image_resolver,
         };
         let app = Self::router_with_state(state);
@@ -200,6 +213,9 @@ impl LocalHttpBridge {
             addr,
             torrent_engine: torrent_slot,
             custom_sources,
+            http_proxies,
+            proxy_budget,
+            http_client: Arc::new(tokio::sync::OnceCell::new()),
             server_task: Some(server_task),
         })
     }
@@ -214,9 +230,62 @@ impl LocalHttpBridge {
         self.custom_sources.write().await.insert(session_id, source);
     }
 
-    /// Removes a previously registered custom `RangeStreamSource`.
+    /// Shared bounded RAM budget used by all in-process HTTP Range proxy sessions.
+    pub fn proxy_budget(&self) -> Arc<GlobalBufferBudget> {
+        Arc::clone(&self.proxy_budget)
+    }
+
+    /// Registers an active `RemoteHttpProxySession` under `session_id`.
+    pub async fn register_http_proxy(
+        &self,
+        session_id: String,
+        session: Arc<RemoteHttpProxySession>,
+    ) {
+        self.http_proxies.write().await.insert(session_id, session);
+    }
+
+    /// Probes `url`, registers an 8-worker parallel Range proxy session, and returns its metadata.
+    pub async fn open_and_register_http_proxy(
+        &self,
+        session_id: String,
+        url: String,
+        raw_headers: Option<&HashMap<String, String>>,
+        known_size: Option<u64>,
+    ) -> EngineResult<(String, bool, u64)> {
+        let client = self
+            .http_client
+            .get_or_try_init(|| async { build_range_http_client() })
+            .await?
+            .clone();
+        let headers = sanitize_proxy_headers(raw_headers)?;
+        let session = RemoteHttpProxySession::open(
+            client,
+            url,
+            headers,
+            known_size,
+            Arc::clone(&self.proxy_budget),
+        )
+        .await?;
+        let range_supported = session.range_supported();
+        let total_len = session.total_len();
+        self.register_http_proxy(session_id.clone(), session).await;
+        Ok((self.proxy_url(&session_id), range_supported, total_len))
+    }
+
+    /// Returns the full local proxy URL for `session_id`.
+    pub fn proxy_url(&self, session_id: &str) -> String {
+        format!("http://{}/proxy/{session_id}", self.addr)
+    }
+
+    /// Removes a previously registered custom `RangeStreamSource` or HTTP proxy session.
     pub async fn unregister_source(&self, session_id: &str) -> bool {
-        self.custom_sources.write().await.remove(session_id).is_some()
+        let removed_custom = self.custom_sources.write().await.remove(session_id).is_some();
+        let removed_proxy = self.http_proxies.write().await.remove(session_id);
+        if let Some(session) = removed_proxy {
+            session.cancel_all();
+            return true;
+        }
+        removed_custom
     }
 
     /// Builds a standalone Axum router with no attached torrent engine.
@@ -229,6 +298,10 @@ impl LocalHttpBridge {
             .route("/health", get(handle_health))
             .route("/image", get(handle_image))
             .route("/stream/{session_id}", get(handle_stream).head(handle_stream_head))
+            .route(
+                "/proxy/{session_id}",
+                get(handle_proxy).head(handle_proxy_head),
+            )
             .route("/stats/{session_id}", get(handle_stats))
             .with_state(state)
     }
@@ -490,6 +563,136 @@ async fn handle_stream(
     }
     let body_stream = ReaderStream::with_capacity(reader, STREAM_CHUNK_SIZE);
     (StatusCode::OK, resp_headers, Body::from_stream(body_stream)).into_response()
+}
+
+async fn handle_proxy_head(
+    State(state): State<BridgeState>,
+    Path(session_id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(status) = validate_loopback_host(&headers, state.expected_port) {
+        return status.into_response();
+    }
+    let Some(session) = state.http_proxies.read().await.get(&session_id).cloned() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let mut resp_headers = HeaderMap::new();
+    resp_headers.insert(
+        ACCEPT_RANGES,
+        HeaderValue::from_static(if session.range_supported() { "bytes" } else { "none" }),
+    );
+    if let Ok(val) = HeaderValue::from_str(session.content_type()) {
+        resp_headers.insert(CONTENT_TYPE, val);
+    }
+    resp_headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    if session.total_len() > 0 {
+        if let Ok(val) = HeaderValue::from_str(&session.total_len().to_string()) {
+            resp_headers.insert(CONTENT_LENGTH, val);
+        }
+    }
+    (StatusCode::OK, resp_headers).into_response()
+}
+
+async fn handle_proxy(
+    State(state): State<BridgeState>,
+    Path(session_id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(status) = validate_loopback_host(&headers, state.expected_port) {
+        return status.into_response();
+    }
+    let Some(session) = state.http_proxies.read().await.get(&session_id).cloned() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+
+    let mut resp_headers = HeaderMap::new();
+    if let Ok(val) = HeaderValue::from_str(session.content_type()) {
+        resp_headers.insert(CONTENT_TYPE, val);
+    }
+    resp_headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+
+    // Zero-buffer passthrough fallback when upstream ignores Range or omits Content-Length.
+    if !session.range_supported() || session.total_len() == 0 {
+        let Ok(upstream) = session.open_passthrough_response().await else {
+            return StatusCode::BAD_GATEWAY.into_response();
+        };
+        resp_headers.insert(ACCEPT_RANGES, HeaderValue::from_static("none"));
+        if let Some(len) = upstream.content_length() {
+            if let Ok(val) = HeaderValue::from_str(&len.to_string()) {
+                resp_headers.insert(CONTENT_LENGTH, val);
+            }
+        }
+        let body_stream = futures_util::stream::unfold(upstream, |mut r| async move {
+            match r.chunk().await {
+                Ok(Some(chunk)) => Some((Ok::<bytes::Bytes, std::io::Error>(chunk), r)),
+                Ok(None) => None,
+                Err(e) => Some((Err(std::io::Error::other(e)), r)),
+            }
+        });
+        return (StatusCode::OK, resp_headers, Body::from_stream(body_stream)).into_response();
+    }
+
+    let total_len = session.total_len();
+    resp_headers.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+
+    let (start, end, is_partial) = match headers.get(RANGE).and_then(|v| v.to_str().ok()) {
+        Some(range_header) => match parse_byte_range(range_header, total_len) {
+            RangeParseOutcome::IgnoreUnsupportedUnit => (0, total_len - 1, false),
+            RangeParseOutcome::Unsatisfiable => {
+                let mut err_headers = HeaderMap::new();
+                err_headers.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+                if let Ok(val) = HeaderValue::from_str(&format!("bytes */{total_len}")) {
+                    err_headers.insert(CONTENT_RANGE, val);
+                }
+                return (StatusCode::RANGE_NOT_SATISFIABLE, err_headers).into_response();
+            }
+            RangeParseOutcome::Partial(s, e) => (s, e, true),
+        },
+        None => (0, total_len - 1, false),
+    };
+
+    let Some(len) = end.checked_sub(start).and_then(|d| d.checked_add(1)) else {
+        return StatusCode::RANGE_NOT_SATISFIABLE.into_response();
+    };
+    if let Ok(val) = HeaderValue::from_str(&len.to_string()) {
+        resp_headers.insert(CONTENT_LENGTH, val);
+    }
+    if is_partial {
+        if let Ok(val) = HeaderValue::from_str(&format!("bytes {start}-{end}/{total_len}")) {
+            resp_headers.insert(CONTENT_RANGE, val);
+        }
+    }
+
+    let body_stream = futures_util::stream::unfold(
+        (session, start, end.saturating_add(1)),
+        |(sess, pos, limit)| async move {
+            if pos >= limit {
+                return None;
+            }
+            let remaining = (limit - pos).min(sess.chunk_size() as u64) as usize;
+            match sess.read_slice(pos, remaining).await {
+                Ok(chunk) if chunk.is_empty() => None,
+                Ok(chunk) => {
+                    let take = chunk.len().min(remaining);
+                    let out = if take < chunk.len() {
+                        chunk.slice(..take)
+                    } else {
+                        chunk
+                    };
+                    let next_pos = pos.saturating_add(out.len() as u64);
+                    Some((Ok::<bytes::Bytes, std::io::Error>(out), (sess, next_pos, limit)))
+                }
+                Err(e) => Some((Err(std::io::Error::other(e.to_string())), (sess, limit, limit))),
+            }
+        },
+    );
+
+    let status = if is_partial {
+        StatusCode::PARTIAL_CONTENT
+    } else {
+        StatusCode::OK
+    };
+    (status, resp_headers, Body::from_stream(body_stream)).into_response()
 }
 
 async fn handle_stats(

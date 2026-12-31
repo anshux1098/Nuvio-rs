@@ -17,10 +17,11 @@ use nuvio_core::{
     TraktTokenPollResult, TraktWatchlistPush, DEFAULT_DISCORD_CLIENT_ID,
 };
 use nuvio_engine::{
-    send_handoff_payload, DownloadEngine, DownloadTransferEvent, DownloadTransferRequest,
-    EngineError, EngineResult, HandoffManager, HandoffPayload, HandoffReceiverInfo,
-    ImageCacheResolver, LocalFileRangeSource, LocalHttpBridge, P2pStartRequest, TorrentEngine,
-    TorrentStats, WatchPartyManager, WatchPartyStatus, WatchPartySyncPayload, WatchPartyUiEvent,
+    send_handoff_payload, should_use_range_proxy, DownloadEngine, DownloadTransferEvent,
+    DownloadTransferRequest, EngineError, EngineResult, HandoffManager, HandoffPayload,
+    HandoffReceiverInfo, ImageCacheResolver, LocalFileRangeSource, LocalHttpBridge,
+    P2pStartRequest, TorrentEngine, TorrentStats, WatchPartyManager, WatchPartyStatus,
+    WatchPartySyncPayload, WatchPartyUiEvent,
 };
 use nuvio_storage::{
     export_backup, import_backup, AddonRepository, CachedStreamLink, ContentTrackPref,
@@ -2894,6 +2895,59 @@ pub async fn local_media_register_file(
         parsed_title,
         season_number,
         episode_number,
+    })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HttpProxyStartResponse {
+    pub proxied: bool,
+    pub session_id: Option<String>,
+    pub stream_url: String,
+    pub headers: Option<HashMap<String, String>>,
+    pub range_supported: bool,
+    pub total_len: Option<u64>,
+}
+
+/// Starts an in-process 8-worker parallel Range proxy for remote non-HLS HTTP(S) streams.
+/// Loopback proxies (e.g. `veloce-4k` `/play/<token>`) and HLS playlists bypass proxying cleanly.
+#[tauri::command]
+pub async fn http_proxy_start(
+    state: State<'_, AppState>,
+    url: String,
+    headers: Option<HashMap<String, String>>,
+    video_size: Option<u64>,
+) -> Result<HttpProxyStartResponse, String> {
+    let trimmed = url.trim().to_string();
+    let parsed = Url::parse(&trimmed).map_err(|e| format!("Invalid stream URL: {e}"))?;
+    if !should_use_range_proxy(&parsed) {
+        return Ok(HttpProxyStartResponse {
+            proxied: false,
+            session_id: None,
+            stream_url: trimmed,
+            headers,
+            range_supported: false,
+            total_len: video_size,
+        });
+    }
+
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let session_id = format!("http-{ts:016x}");
+    let (stream_url, range_supported, total_len) = state
+        .bridge
+        .open_and_register_http_proxy(session_id.clone(), trimmed, headers.as_ref(), video_size)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    Ok(HttpProxyStartResponse {
+        proxied: true,
+        session_id: Some(session_id),
+        stream_url,
+        headers: None,
+        range_supported,
+        total_len: (total_len > 0).then_some(total_len).or(video_size),
     })
 }
 

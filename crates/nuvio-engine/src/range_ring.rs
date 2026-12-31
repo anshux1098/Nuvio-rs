@@ -1,10 +1,24 @@
-//! Bounded-RAM chunk ring buffer with pinned MKV head/tail seek regions for large HTTP 4K streams.
+//! Bounded-RAM parallel Range ring-buffer proxy with pinned MKV head/tail seek regions
+//! and `seek_epoch` rapid-seek cancellation for large HTTP 4K streams.
 
-use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::net::IpAddr;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
+use reqwest_013::header::{
+    HeaderMap as ReqHeaderMap, HeaderName as ReqHeaderName, HeaderValue as ReqHeaderValue,
+    ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, RANGE,
+};
+use reqwest_013::{Client, StatusCode};
+use tokio::sync::{watch, Notify, Semaphore};
+use tokio_util::sync::CancellationToken;
+use url::Url;
+
+use crate::error::{EngineError, EngineResult};
+use crate::p2p::infer_video_content_type;
 
 /// Step-down chunk sizes used when global RAM budget is constrained.
 pub const RING_CHUNK_STEP_DOWNS: &[usize] = &[
@@ -16,14 +30,111 @@ pub const RING_CHUNK_STEP_DOWNS: &[usize] = &[
     64 * 1024,
 ];
 
-/// Pinned byte window at the start & end of large MKV files so Cue/index seeks stay instant.
+/// Default global RAM cap across all active HTTP Range ring-buffer sessions (64 MiB).
+pub const DEFAULT_RANGE_PROXY_BUDGET_BYTES: usize = 64 * 1024 * 1024;
+
+/// Default parallel Range chunk size (2 MiB).
+pub const DEFAULT_RANGE_CHUNK_SIZE: usize = 2 * 1024 * 1024;
+
+/// Default number of concurrent HTTP Range prefetch workers.
+pub const DEFAULT_PREFETCH_WORKERS: usize = 8;
+
+/// Pinned byte window at the start of large MKV files so header probing stays instant.
 pub const DEFAULT_MKV_PIN_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Pinned byte window at the end of very large (>= 10 GiB) MKV files for Cues/index seeks.
+pub const DEFAULT_MKV_TAIL_LARGE_BYTES: u64 = 4 * 1024 * 1024;
+
+/// File size threshold (10 GiB) above which tail pinning bumps to 4 MiB.
+pub const LARGE_MKV_TAIL_THRESHOLD_BYTES: u64 = 10 * 1024 * 1024 * 1024;
+
+const UPSTREAM_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
+
+/// Returns `true` if `url_str` targets a loopback address (`localhost`, `127.0.0.1`, `[::1]`).
+pub fn is_loopback_url(url_str: &str) -> bool {
+    let Ok(parsed) = Url::parse(url_str.trim()) else {
+        return false;
+    };
+    is_loopback_host(&parsed)
+}
+
+fn is_loopback_host(parsed: &Url) -> bool {
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    if bare.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    if let Ok(ip) = bare.parse::<IpAddr>() {
+        return ip.is_loopback();
+    }
+    false
+}
+
+/// Returns `true` if this URL should go through the in-process parallel Range proxy.
+///
+/// Bypasses loopback proxies (e.g., `veloce-4k` `/play/<token>` or our own bridge),
+/// HLS playlists/segments, and non-HTTP(S) schemes.
+pub fn should_use_range_proxy(url: &Url) -> bool {
+    if !matches!(url.scheme(), "http" | "https") {
+        return false;
+    }
+    if is_loopback_host(url) {
+        return false;
+    }
+    let path = url.path().to_ascii_lowercase();
+    if path.ends_with(".m3u8") || path.ends_with(".mpd") || path.contains("/hls/") {
+        return false;
+    }
+    if let Some(query) = url.query() {
+        let lower_q = query.to_ascii_lowercase();
+        if lower_q.contains(".m3u8") || lower_q.contains("format=hls") {
+            return false;
+        }
+    }
+    true
+}
+
+/// Parses the total length suffix from a `Content-Range: bytes X-Y/TOTAL` header.
+pub fn parse_content_range_total(header_val: &str) -> Option<u64> {
+    let rest = header_val.trim().strip_prefix("bytes ")?;
+    let (_, total_str) = rest.split_once('/')?;
+    let trimmed = total_str.trim();
+    if trimmed == "*" {
+        return None;
+    }
+    trimmed.parse::<u64>().ok().filter(|&n| n > 0)
+}
+
+/// Computes `(head_pin, tail_pin)` byte sizes based on total file length.
+pub fn mkv_pin_windows(total_len: u64) -> (u64, u64) {
+    if total_len < 4 * 1024 * 1024 {
+        return (0, 0);
+    }
+    let max_each = total_len / 4;
+    let head = DEFAULT_MKV_PIN_BYTES.min(max_each);
+    let tail_target = if total_len >= LARGE_MKV_TAIL_THRESHOLD_BYTES {
+        DEFAULT_MKV_TAIL_LARGE_BYTES
+    } else {
+        DEFAULT_MKV_PIN_BYTES
+    };
+    let tail = tail_target.min(max_each);
+    (head, tail)
+}
 
 /// Global bounded RAM accounting shared across all active HTTP Range ring buffers.
 #[derive(Debug)]
 pub struct GlobalBufferBudget {
     cap: AtomicUsize,
     allocated: AtomicUsize,
+}
+
+impl Default for GlobalBufferBudget {
+    fn default() -> Self {
+        Self::new(DEFAULT_RANGE_PROXY_BUDGET_BYTES)
+    }
 }
 
 impl GlobalBufferBudget {
@@ -81,19 +192,37 @@ pub fn select_chunk_size(remaining_budget: usize) -> usize {
     *RING_CHUNK_STEP_DOWNS.last().unwrap_or(&65_536)
 }
 
-/// Bounded in-memory byte-range store that pins MKV head/tail chunks against LRU/FIFO eviction.
+/// Bounded in-memory byte-range store that pins MKV head/tail chunks against eviction.
 pub struct RangeRingBuffer {
     total_len: u64,
-    pin_bytes: u64,
+    head_pin_bytes: u64,
+    tail_pin_bytes: u64,
     budget: Arc<GlobalBufferBudget>,
     chunks: Mutex<BTreeMap<u64, Bytes>>,
 }
 
 impl RangeRingBuffer {
     pub fn new(total_len: u64, budget: Arc<GlobalBufferBudget>) -> Self {
+        let (head, tail) = mkv_pin_windows(total_len);
         Self {
             total_len,
-            pin_bytes: DEFAULT_MKV_PIN_BYTES.min(total_len / 4),
+            head_pin_bytes: head,
+            tail_pin_bytes: tail,
+            budget,
+            chunks: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    pub fn with_pins(
+        total_len: u64,
+        head_pin_bytes: u64,
+        tail_pin_bytes: u64,
+        budget: Arc<GlobalBufferBudget>,
+    ) -> Self {
+        Self {
+            total_len,
+            head_pin_bytes,
+            tail_pin_bytes,
             budget,
             chunks: Mutex::new(BTreeMap::new()),
         }
@@ -103,15 +232,24 @@ impl RangeRingBuffer {
         self.total_len
     }
 
+    pub fn head_pin_bytes(&self) -> u64 {
+        self.head_pin_bytes
+    }
+
+    pub fn tail_pin_bytes(&self) -> u64 {
+        self.tail_pin_bytes
+    }
+
     pub fn is_pinned(&self, offset: u64, len: usize) -> bool {
-        if self.pin_bytes == 0 {
+        if self.head_pin_bytes == 0 && self.tail_pin_bytes == 0 {
             return false;
         }
         let end = offset.saturating_add(len as u64);
-        offset < self.pin_bytes || end > self.total_len.saturating_sub(self.pin_bytes)
+        (self.head_pin_bytes > 0 && offset < self.head_pin_bytes)
+            || (self.tail_pin_bytes > 0 && end > self.total_len.saturating_sub(self.tail_pin_bytes))
     }
 
-    /// Inserts `data` at `offset`, evicting unpinned chunks farthest behind `playhead` when over budget.
+    /// Inserts `data` at `offset`, evicting unpinned chunks farthest from `playhead` when over budget.
     pub fn insert(&self, offset: u64, data: Bytes, playhead: u64) -> bool {
         let needed = data.len();
         if needed == 0 {
@@ -121,34 +259,44 @@ impl RangeRingBuffer {
             Ok(m) => m,
             Err(_) => return false,
         };
-        if let Some(prev) = map.insert(offset, data.clone()) {
+        if let Some(prev) = map.insert(offset, data) {
             self.budget.release(prev.len());
         }
         if !self.budget.try_reserve(needed) {
-            let mut candidates: Vec<(u64, usize, u64)> = map
+            let mut candidates: Vec<(u64, u64)> = map
                 .iter()
                 .filter(|(&off, b)| off != offset && !self.is_pinned(off, b.len()))
                 .map(|(&off, b)| {
-                    let dist = playhead.abs_diff(off);
-                    (off, b.len(), dist)
+                    let _ = b;
+                    (off, playhead.abs_diff(off))
                 })
                 .collect();
             // Evict farthest-from-playhead unpinned chunks first.
-            candidates.sort_by_key(|b| std::cmp::Reverse(b.2));
-            for (evict_off, evict_len, _) in candidates {
+            candidates.sort_by_key(|c| std::cmp::Reverse(c.1));
+            for (evict_off, _) in candidates {
                 if let Some(removed) = map.remove(&evict_off) {
                     self.budget.release(removed.len());
                     if self.budget.try_reserve(needed) {
                         return true;
                     }
                 }
-                let _ = evict_len;
             }
             // Still over budget — roll back this insert so budget stays strictly respected.
             map.remove(&offset);
             return false;
         }
         true
+    }
+
+    /// Returns `true` if `offset` is already covered by a cached slice.
+    pub fn contains_offset(&self, offset: u64) -> bool {
+        let Ok(map) = self.chunks.lock() else {
+            return false;
+        };
+        let Some((&start, chunk)) = map.range(..=offset).next_back() else {
+            return false;
+        };
+        offset < start.saturating_add(chunk.len() as u64)
     }
 
     /// Reads a cached slice covering `offset` if present.
@@ -180,11 +328,507 @@ impl Drop for RangeRingBuffer {
     }
 }
 
+/// Builds a shared `reqwest_013::Client` with TLS matching the platform (`native-tls` / `rustls`).
+pub fn build_range_http_client() -> EngineResult<Client> {
+    Client::builder()
+        .connect_timeout(UPSTREAM_CONNECT_TIMEOUT)
+        .timeout(UPSTREAM_REQUEST_TIMEOUT)
+        .pool_max_idle_per_host(DEFAULT_PREFETCH_WORKERS + 4)
+        .build()
+        .map_err(|e| EngineError::Resolution(format!("Failed to build HTTP proxy client: {e}")))
+}
+
+/// Validates and filters user-supplied request headers for upstream Range requests.
+/// Rejects CRLF injection and strips hop-by-hop / range-control headers.
+pub fn sanitize_proxy_headers(raw: Option<&HashMap<String, String>>) -> EngineResult<ReqHeaderMap> {
+    let mut out = ReqHeaderMap::new();
+    let Some(map) = raw else {
+        return Ok(out);
+    };
+    for (k, v) in map {
+        let name = k.trim();
+        let val = v.trim();
+        if name.is_empty() || val.is_empty() {
+            continue;
+        }
+        if name.contains('\r') || name.contains('\n') || val.contains('\r') || val.contains('\n') {
+            return Err(EngineError::Resolution(format!(
+                "Invalid header '{name}': CRLF characters are forbidden"
+            )));
+        }
+        let lower = name.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "host" | "range" | "content-length" | "connection" | "transfer-encoding" | "accept-encoding"
+        ) {
+            continue;
+        }
+        let header_name = ReqHeaderName::from_bytes(name.as_bytes()).map_err(|e| {
+            EngineError::Resolution(format!("Invalid header name '{name}': {e}"))
+        })?;
+        let header_val = ReqHeaderValue::from_str(val).map_err(|e| {
+            EngineError::Resolution(format!("Invalid header value for '{name}': {e}"))
+        })?;
+        out.insert(header_name, header_val);
+    }
+    Ok(out)
+}
+
+/// Result of probing an upstream HTTP(S) media URL.
+#[derive(Debug, Clone)]
+pub struct HttpProbeResult {
+    pub total_len: u64,
+    pub range_supported: bool,
+    pub content_type: String,
+}
+
+/// Probes upstream for `Content-Length`, `Accept-Ranges: bytes`, and `Content-Type`.
+pub async fn probe_upstream(
+    client: &Client,
+    url: &str,
+    headers: &ReqHeaderMap,
+    known_size: Option<u64>,
+) -> EngineResult<HttpProbeResult> {
+    let fallback_ct = infer_content_type_from_url(url);
+
+    // Try fast HEAD first.
+    let head_res = client.head(url).headers(headers.clone()).send().await;
+    if let Ok(resp) = head_res {
+        if resp.status().is_success() {
+            let ct = resp
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| fallback_ct.clone());
+            let accept_ranges = resp
+                .headers()
+                .get(ACCEPT_RANGES)
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.to_ascii_lowercase().contains("bytes"))
+                .unwrap_or(false);
+            let content_len = resp
+                .headers()
+                .get(CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<u64>().ok())
+                .filter(|&n| n > 0)
+                .or(known_size.filter(|&n| n > 0));
+            if let Some(total_len) = content_len {
+                if accept_ranges {
+                    return Ok(HttpProbeResult {
+                        total_len,
+                        range_supported: true,
+                        content_type: ct,
+                    });
+                }
+            }
+        }
+    }
+
+    // Fallback: probe with `Range: bytes=0-0` (handles CDNs that reject HEAD or omit Accept-Ranges).
+    let range_res = client
+        .get(url)
+        .headers(headers.clone())
+        .header(RANGE, "bytes=0-0")
+        .send()
+        .await;
+    if let Ok(resp) = range_res {
+        let status = resp.status();
+        let ct = resp
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| fallback_ct.clone());
+        if status == StatusCode::PARTIAL_CONTENT {
+            let total_len = resp
+                .headers()
+                .get(CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_content_range_total)
+                .or(known_size.filter(|&n| n > 0))
+                .unwrap_or(0);
+            if total_len > 0 {
+                return Ok(HttpProbeResult {
+                    total_len,
+                    range_supported: true,
+                    content_type: ct,
+                });
+            }
+        }
+        if status.is_success() {
+            let total_len = resp
+                .headers()
+                .get(CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<u64>().ok())
+                .filter(|&n| n > 0)
+                .or(known_size.filter(|&n| n > 0))
+                .unwrap_or(0);
+            return Ok(HttpProbeResult {
+                total_len,
+                range_supported: false,
+                content_type: ct,
+            });
+        }
+    }
+
+    Ok(HttpProbeResult {
+        total_len: known_size.unwrap_or(0),
+        range_supported: false,
+        content_type: fallback_ct,
+    })
+}
+
+fn infer_content_type_from_url(url: &str) -> String {
+    let path = Url::parse(url)
+        .ok()
+        .map(|u| u.path().to_string())
+        .unwrap_or_else(|| url.to_string());
+    infer_video_content_type(&path).to_string()
+}
+
+/// Active parallel HTTP Range ring-buffer proxy session registered on `LocalHttpBridge`.
+pub struct RemoteHttpProxySession {
+    client: Client,
+    url: String,
+    headers: ReqHeaderMap,
+    content_type: String,
+    total_len: u64,
+    range_supported: bool,
+    chunk_size: usize,
+    prefetch_workers: usize,
+    ring: Arc<RangeRingBuffer>,
+    inflight: Arc<Mutex<HashSet<u64>>>,
+    chunk_notify: Arc<Notify>,
+    worker_sem: Arc<Semaphore>,
+    last_cursor: AtomicU64,
+    seek_epoch_tx: watch::Sender<u64>,
+    cancel: CancellationToken,
+}
+
+impl RemoteHttpProxySession {
+    /// Probes `url` and creates a bounded-RAM parallel Range proxy session.
+    /// Immediately kicks off MKV head + tail prefetch when `range_supported` is true.
+    pub async fn open(
+        client: Client,
+        url: String,
+        headers: ReqHeaderMap,
+        known_size: Option<u64>,
+        budget: Arc<GlobalBufferBudget>,
+    ) -> EngineResult<Arc<Self>> {
+        let parsed = Url::parse(&url)
+            .map_err(|e| EngineError::Resolution(format!("Invalid HTTP proxy URL: {e}")))?;
+        if !should_use_range_proxy(&parsed) {
+            return Err(EngineError::Resolution(
+                "URL is bypassed from parallel Range proxy".to_string(),
+            ));
+        }
+
+        let probe = probe_upstream(&client, &url, &headers, known_size).await?;
+        let chunk_size = select_chunk_size(budget.cap()).min(DEFAULT_RANGE_CHUNK_SIZE);
+        let ring = Arc::new(RangeRingBuffer::new(probe.total_len, budget));
+        let (seek_epoch_tx, _) = watch::channel(0u64);
+
+        let session = Arc::new(Self {
+            client,
+            url,
+            headers,
+            content_type: probe.content_type,
+            total_len: probe.total_len,
+            range_supported: probe.range_supported && probe.total_len > 0,
+            chunk_size,
+            prefetch_workers: DEFAULT_PREFETCH_WORKERS,
+            ring,
+            inflight: Arc::new(Mutex::new(HashSet::new())),
+            chunk_notify: Arc::new(Notify::new()),
+            worker_sem: Arc::new(Semaphore::new(DEFAULT_PREFETCH_WORKERS)),
+            last_cursor: AtomicU64::new(0),
+            seek_epoch_tx,
+            cancel: CancellationToken::new(),
+        });
+
+        if session.range_supported {
+            session.spawn_head_tail_prefetch();
+        }
+        Ok(session)
+    }
+
+    pub fn total_len(&self) -> u64 {
+        self.total_len
+    }
+
+    pub fn range_supported(&self) -> bool {
+        self.range_supported
+    }
+
+    pub fn content_type(&self) -> &str {
+        &self.content_type
+    }
+
+    pub fn chunk_size(&self) -> usize {
+        self.chunk_size
+    }
+
+    pub fn seek_epoch(&self) -> u64 {
+        *self.seek_epoch_tx.borrow()
+    }
+
+    /// Cancels all in-flight lookahead workers immediately (called on session close/unregister).
+    pub fn cancel_all(&self) {
+        self.cancel.cancel();
+        let next_epoch = self.seek_epoch_tx.borrow().wrapping_add(1);
+        let _ = self.seek_epoch_tx.send(next_epoch);
+        self.chunk_notify.notify_waiters();
+    }
+
+    /// Records a read cursor at `offset`. If this is an out-of-window seek, bumps `seek_epoch`
+    /// so stale lookahead workers abort immediately.
+    pub fn record_seek_and_get_epoch(&self, offset: u64) -> u64 {
+        let prev = self.last_cursor.swap(offset, Ordering::AcqRel);
+        let window = (self.chunk_size as u64).saturating_mul((self.prefetch_workers as u64) + 2);
+        if offset.abs_diff(prev) > window {
+            let next_epoch = self.seek_epoch_tx.borrow().wrapping_add(1);
+            let _ = self.seek_epoch_tx.send(next_epoch);
+            return next_epoch;
+        }
+        *self.seek_epoch_tx.borrow()
+    }
+
+    /// Opens a zero-buffer passthrough upstream stream (used when Range is unsupported).
+    pub async fn open_passthrough_response(&self) -> EngineResult<reqwest_013::Response> {
+        let resp = self
+            .client
+            .get(&self.url)
+            .headers(self.headers.clone())
+            .send()
+            .await
+            .map_err(|e| EngineError::Resolution(format!("Upstream GET failed: {e}")))?;
+        if !resp.status().is_success() {
+            return Err(EngineError::Resolution(format!(
+                "Upstream returned HTTP {}",
+                resp.status()
+            )));
+        }
+        Ok(resp)
+    }
+
+    fn align_chunk_start(&self, offset: u64) -> u64 {
+        let cs = self.chunk_size as u64;
+        (offset / cs) * cs
+    }
+
+    fn spawn_head_tail_prefetch(self: &Arc<Self>) {
+        let epoch = self.seek_epoch();
+        let cs = self.chunk_size as u64;
+
+        // Prefetch pinned MKV head chunks.
+        let head_end = self.ring.head_pin_bytes().min(self.total_len);
+        let mut off = 0u64;
+        while off < head_end {
+            self.spawn_chunk_fetch(off, 0, epoch, true);
+            off = off.saturating_add(cs);
+        }
+
+        // Prefetch pinned MKV tail chunks (for instant Cues / seek index).
+        let tail_len = self.ring.tail_pin_bytes().min(self.total_len);
+        if tail_len > 0 {
+            let tail_start = self.align_chunk_start(self.total_len.saturating_sub(tail_len));
+            let mut toff = tail_start;
+            while toff < self.total_len {
+                if toff >= head_end {
+                    self.spawn_chunk_fetch(toff, toff, epoch, true);
+                }
+                toff = toff.saturating_add(cs);
+            }
+        }
+    }
+
+    fn schedule_lookahead(self: &Arc<Self>, playhead: u64, epoch: u64) {
+        let cs = self.chunk_size as u64;
+        let base = self.align_chunk_start(playhead);
+        for i in 0..self.prefetch_workers {
+            let off = base.saturating_add((i as u64).saturating_mul(cs));
+            if off >= self.total_len {
+                break;
+            }
+            self.spawn_chunk_fetch(off, playhead, epoch, false);
+        }
+    }
+
+    fn spawn_chunk_fetch(
+        self: &Arc<Self>,
+        chunk_start: u64,
+        playhead: u64,
+        epoch: u64,
+        is_pin: bool,
+    ) {
+        if chunk_start >= self.total_len || self.cancel.is_cancelled() {
+            return;
+        }
+        if self.ring.contains_offset(chunk_start) {
+            return;
+        }
+        {
+            let Ok(mut set) = self.inflight.lock() else {
+                return;
+            };
+            if !set.insert(chunk_start) {
+                return;
+            }
+        }
+
+        let this = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut epoch_rx = this.seek_epoch_tx.subscribe();
+            let permit = tokio::select! {
+                _ = this.cancel.cancelled() => None,
+                p = this.worker_sem.clone().acquire_owned() => p.ok(),
+                changed = epoch_rx.changed() => {
+                    if !is_pin && changed.is_ok() && *epoch_rx.borrow() != epoch {
+                        None
+                    } else {
+                        this.worker_sem.clone().acquire_owned().await.ok()
+                    }
+                }
+            };
+
+            let should_abort = permit.is_none()
+                || this.cancel.is_cancelled()
+                || (!is_pin && *this.seek_epoch_tx.borrow() != epoch);
+
+            if !should_abort && !this.ring.contains_offset(chunk_start) {
+                let cs = this.chunk_size as u64;
+                let end = chunk_start.saturating_add(cs - 1).min(this.total_len - 1);
+                let fetch_fut = this.fetch_upstream_range(chunk_start, end);
+                let bytes_opt = tokio::select! {
+                    _ = this.cancel.cancelled() => None,
+                    res = fetch_fut => res.ok(),
+                };
+                if let Some(bytes) = bytes_opt {
+                    if !this.cancel.is_cancelled()
+                        && (is_pin || *this.seek_epoch_tx.borrow() == epoch)
+                    {
+                        let _ = this.ring.insert(chunk_start, bytes, playhead);
+                    }
+                }
+            }
+            drop(permit);
+
+            if let Ok(mut set) = this.inflight.lock() {
+                set.remove(&chunk_start);
+            }
+            this.chunk_notify.notify_waiters();
+        });
+    }
+
+    async fn fetch_upstream_range(&self, start: u64, end: u64) -> EngineResult<Bytes> {
+        let range_val = format!("bytes={start}-{end}");
+        let mut resp = self
+            .client
+            .get(&self.url)
+            .headers(self.headers.clone())
+            .header(RANGE, range_val)
+            .send()
+            .await
+            .map_err(|e| EngineError::Resolution(format!("Range GET failed: {e}")))?;
+
+        if resp.status() != StatusCode::PARTIAL_CONTENT && !resp.status().is_success() {
+            return Err(EngineError::Resolution(format!(
+                "Upstream Range returned HTTP {}",
+                resp.status()
+            )));
+        }
+        let expected = end.saturating_sub(start).saturating_add(1) as usize;
+        let mut buf = BytesMut::with_capacity(expected.min(self.chunk_size));
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| EngineError::Resolution(format!("Range body read failed: {e}")))?
+        {
+            if self.cancel.is_cancelled() {
+                return Err(EngineError::Resolution("Proxy session cancelled".to_string()));
+            }
+            buf.extend_from_slice(&chunk);
+            if buf.len() >= expected {
+                buf.truncate(expected);
+                break;
+            }
+        }
+        Ok(buf.freeze())
+    }
+
+    /// Reads up to `max_len` bytes starting at `offset`, using the ring buffer and lookahead pool.
+    pub async fn read_slice(self: &Arc<Self>, offset: u64, max_len: usize) -> EngineResult<Bytes> {
+        if offset >= self.total_len || max_len == 0 {
+            return Ok(Bytes::new());
+        }
+        let epoch = self.record_seek_and_get_epoch(offset);
+        self.schedule_lookahead(offset, epoch);
+
+        if let Some(hit) = self.ring.read_at(offset, max_len) {
+            return Ok(hit);
+        }
+
+        let aligned = self.align_chunk_start(offset);
+        // Wait briefly for an in-flight worker on this exact chunk before falling back to direct fetch.
+        let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+        loop {
+            if self.cancel.is_cancelled() {
+                return Err(EngineError::Resolution("Proxy session cancelled".to_string()));
+            }
+            if let Some(hit) = self.ring.read_at(offset, max_len) {
+                return Ok(hit);
+            }
+            let is_inflight = self
+                .inflight
+                .lock()
+                .map(|s| s.contains(&aligned))
+                .unwrap_or(false);
+            if !is_inflight {
+                break;
+            }
+            let notified = self.chunk_notify.notified();
+            tokio::select! {
+                _ = self.cancel.cancelled() => {
+                    return Err(EngineError::Resolution("Proxy session cancelled".to_string()));
+                }
+                _ = tokio::time::sleep_until(wait_deadline) => break,
+                _ = notified => {}
+            }
+        }
+
+        if let Some(hit) = self.ring.read_at(offset, max_len) {
+            return Ok(hit);
+        }
+
+        // Direct single-range fetch fallback (keeps playback alive even under tight budget pressure).
+        let take = max_len.min(self.chunk_size) as u64;
+        let end = offset.saturating_add(take - 1).min(self.total_len - 1);
+        let direct = self.fetch_upstream_range(offset, end).await?;
+        let _ = self.ring.insert(offset, direct.clone(), offset);
+        Ok(direct)
+    }
+}
+
+impl Drop for RemoteHttpProxySession {
+    fn drop(&mut self) {
+        self.cancel_all();
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{GlobalBufferBudget, RangeRingBuffer};
+    use super::{
+        is_loopback_url, mkv_pin_windows, parse_content_range_total, sanitize_proxy_headers,
+        should_use_range_proxy, GlobalBufferBudget, RangeRingBuffer, DEFAULT_MKV_PIN_BYTES,
+        DEFAULT_MKV_TAIL_LARGE_BYTES, LARGE_MKV_TAIL_THRESHOLD_BYTES,
+    };
     use bytes::Bytes;
+    use std::collections::HashMap;
     use std::sync::Arc;
+    use url::Url;
 
     #[test]
     fn enforces_budget_pins_head_and_releases_on_drop() {
@@ -205,4 +849,82 @@ mod tests {
         }
         assert_eq!(budget.allocated(), 0, "Drop must release all reserved budget");
     }
+
+    #[test]
+    fn bypasses_loopback_hls_and_non_http_from_range_proxy() {
+        assert!(is_loopback_url("http://127.0.0.1:7000/play/abc"));
+        assert!(is_loopback_url("http://localhost:7000/play/abc"));
+        assert!(is_loopback_url("http://[::1]:7000/play/abc"));
+        assert!(!is_loopback_url("https://cdn.example.com/movie.mkv"));
+
+        assert!(!should_use_range_proxy(&Url::parse("http://127.0.0.1:7000/play/abc").unwrap()));
+        assert!(!should_use_range_proxy(&Url::parse("http://localhost:7000/play/abc").unwrap()));
+        assert!(!should_use_range_proxy(&Url::parse("https://cdn.example.com/master.m3u8").unwrap()));
+        assert!(!should_use_range_proxy(&Url::parse("https://cdn.example.com/hls/seg1.ts").unwrap()));
+        assert!(!should_use_range_proxy(&Url::parse("ftp://cdn.example.com/movie.mkv").unwrap()));
+        assert!(should_use_range_proxy(&Url::parse("https://cdn.example.com/movie.mkv").unwrap()));
+    }
+
+    #[test]
+    fn parses_content_range_and_scales_mkv_tail_pin() {
+        assert_eq!(parse_content_range_total("bytes 0-0/96636764160"), Some(96_636_764_160));
+        assert_eq!(parse_content_range_total("bytes 0-10/*"), None);
+        assert_eq!(parse_content_range_total("invalid"), None);
+
+        let (small_h, small_t) = mkv_pin_windows(1024 * 1024 * 1024);
+        assert_eq!(small_h, DEFAULT_MKV_PIN_BYTES);
+        assert_eq!(small_t, DEFAULT_MKV_PIN_BYTES);
+
+        let (big_h, big_t) = mkv_pin_windows(LARGE_MKV_TAIL_THRESHOLD_BYTES);
+        assert_eq!(big_h, DEFAULT_MKV_PIN_BYTES);
+        assert_eq!(big_t, DEFAULT_MKV_TAIL_LARGE_BYTES);
+    }
+
+    #[test]
+    fn sanitizes_proxy_headers_and_rejects_crlf() {
+        let mut raw = HashMap::new();
+        raw.insert("Referer".to_string(), "https://cdn.example/".to_string());
+        raw.insert("Host".to_string(), "evil.example".to_string());
+        raw.insert("Range".to_string(), "bytes=0-1".to_string());
+        let ok = sanitize_proxy_headers(Some(&raw)).expect("valid headers");
+        assert!(ok.contains_key("referer"));
+        assert!(!ok.contains_key("host"));
+        assert!(!ok.contains_key("range"));
+
+        let mut bad = HashMap::new();
+        bad.insert("Referer".to_string(), "https://ok\r\nX-Evil: 1".to_string());
+        assert!(sanitize_proxy_headers(Some(&bad)).is_err());
+    }
+
+    #[test]
+    fn seek_epoch_bumps_only_on_out_of_window_seek() {
+        let budget = Arc::new(GlobalBufferBudget::new(8 * 1024 * 1024));
+        let client = super::build_range_http_client().expect("client");
+        let (tx, _) = watch::channel(0u64);
+        let session = super::RemoteHttpProxySession {
+            client,
+            url: "https://cdn.example.com/movie.mkv".to_string(),
+            headers: super::ReqHeaderMap::new(),
+            content_type: "video/x-matroska".to_string(),
+            total_len: 90 * 1024 * 1024 * 1024,
+            range_supported: true,
+            chunk_size: 2 * 1024 * 1024,
+            prefetch_workers: 8,
+            ring: Arc::new(RangeRingBuffer::new(90 * 1024 * 1024 * 1024, budget)),
+            inflight: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+            chunk_notify: Arc::new(tokio::sync::Notify::new()),
+            worker_sem: Arc::new(tokio::sync::Semaphore::new(8)),
+            last_cursor: AtomicU64::new(0),
+            seek_epoch_tx: tx,
+            cancel: tokio_util::sync::CancellationToken::new(),
+        };
+
+        // Sequential read stays in epoch 0.
+        assert_eq!(session.record_seek_and_get_epoch(2 * 1024 * 1024), 0);
+        // Far jump (50 GiB) bumps epoch to cancel stale lookahead workers.
+        assert_eq!(session.record_seek_and_get_epoch(50 * 1024 * 1024 * 1024), 1);
+    }
+
+    use std::sync::atomic::AtomicU64;
+    use tokio::sync::watch;
 }

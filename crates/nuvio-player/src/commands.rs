@@ -98,6 +98,8 @@ pub enum PlayerCommand {
         url: String,
         #[serde(default)]
         headers: Option<BTreeMap<String, String>>,
+        #[serde(default)]
+        video_size_bytes: Option<u64>,
     },
     TogglePause,
     SeekAbsolute {

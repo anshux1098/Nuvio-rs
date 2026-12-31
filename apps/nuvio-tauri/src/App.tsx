@@ -17,6 +17,7 @@ import { SearchView } from "./components/SearchView";
 import type { SettingsSection } from "./components/SettingsView";
 import { Titlebar, type NavTab } from "./components/Titlebar";
 import { buildOrderedEpisodesQueue, resolveEpisodeIdentity } from "./utils/episodes";
+import { prepareHttpStreamForPlayback } from "./utils/httpProxy";
 import { setImageBridgeBaseUrl } from "./utils/imageUrl";
 import { DEFAULT_SUBTITLE_STYLE } from "./types/player";
 import type {
@@ -674,9 +675,17 @@ export function App() {
           },
         }).catch(() => {});
 
-        launchPlayerTarget({
-          url: firstHttpUrl,
+        const rawVideoSize =
+          matchedStream.behaviorHints?.videoSize ?? matchedStream.score?.size_bytes ?? null;
+        const prepared = await prepareHttpStreamForPlayback(
+          firstHttpUrl,
           headers,
+          rawVideoSize
+        );
+
+        launchPlayerTarget({
+          url: prepared.url,
+          headers: prepared.headers,
           linkCacheKey,
           fallbackStreams: playableStreams.slice(1, 6),
           title: entry.title,
@@ -685,6 +694,8 @@ export function App() {
           contentType: entry.content_type,
           videoId: entry.video_id,
           imdbId: resolvedIdentity.imdbId,
+          localSessionId: prepared.localSessionId,
+          videoSizeBytes: prepared.videoSizeBytes,
           poster: entry.poster,
           backdrop: entry.backdrop,
           seasonNumber: resolvedIdentity.season,

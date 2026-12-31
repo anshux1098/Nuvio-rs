@@ -107,10 +107,74 @@ impl Default for MpvLaunchConfig {
 /// Threshold (`10 GiB`) above which playback automatically bumps demuxer cache buffers for 4K Remuxes.
 pub const LARGE_FILE_BUFFER_THRESHOLD_BYTES: u64 = 10 * 1024 * 1024 * 1024;
 
+/// Compact demuxer cache used when a local proxy (`veloce-4k` or `nuvio-engine` Range ring)
+/// already buffers ahead in RAM — eliminates duplicate buffering without risking stalls.
+pub const PROXY_MPV_MAX_BYTES: &str = "24MiB";
+pub const PROXY_MPV_BACK_BYTES: &str = "8MiB";
+pub const PROXY_MPV_READAHEAD_SECS: u32 = 10;
+pub const PROXY_MPV_CACHE_SECS: u32 = 10;
+
+/// Returns `true` if `url` points at a loopback address (`localhost`, `127.0.0.1`, `[::1]`).
+pub fn is_loopback_stream_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    let Some(rest) = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+    else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = if let Some(after_bracket) = authority.strip_prefix('[') {
+        after_bracket.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
+}
+
 impl MpvLaunchConfig {
     /// Returns the recommended desktop default (`Balanced`: 64 MiB / 20s cache).
     pub fn desktop_default() -> Self {
         Self::from_profile(GraphicsProfile::Balanced, HwdecMode::AutoSafe)
+    }
+
+    /// Shrinks demuxer cache to `24 MiB / 8 MiB / 10s` when an upstream local proxy buffers ahead.
+    pub fn for_local_proxy_mode(mut self) -> Self {
+        self.demuxer_max_bytes = PROXY_MPV_MAX_BYTES.to_string();
+        self.demuxer_max_back_bytes = PROXY_MPV_BACK_BYTES.to_string();
+        self.demuxer_readahead_secs = PROXY_MPV_READAHEAD_SECS;
+        self.cache_secs = PROXY_MPV_CACHE_SECS;
+        self
+    }
+
+    /// Chooses runtime `(demuxer-max-bytes, demuxer-max-back-bytes, demuxer-readahead-secs, cache-secs)`
+    /// for a specific `LoadUrl` target to avoid double-buffering behind local proxies while keeping
+    /// large unproxied / P2P 4K Remuxes well-buffered.
+    pub fn runtime_buffer_properties(
+        &self,
+        url: &str,
+        video_size_bytes: Option<u64>,
+        is_p2p_bridge: bool,
+    ) -> (&str, &str, u32, u32) {
+        if is_loopback_stream_url(url) && !is_p2p_bridge {
+            return (
+                PROXY_MPV_MAX_BYTES,
+                PROXY_MPV_BACK_BYTES,
+                PROXY_MPV_READAHEAD_SECS,
+                PROXY_MPV_CACHE_SECS,
+            );
+        }
+        if let Some(len) = video_size_bytes {
+            if len >= LARGE_FILE_BUFFER_THRESHOLD_BYTES {
+                return ("150MiB", "50MiB", 30, 30);
+            }
+        }
+        (
+            self.demuxer_max_bytes.as_str(),
+            self.demuxer_max_back_bytes.as_str(),
+            self.demuxer_readahead_secs,
+            self.cache_secs,
+        )
     }
 
     /// Auto-bumps demuxer buffer limits to `150 MiB` / `30s` when playing files `>= 10 GiB`.
@@ -524,13 +588,37 @@ mod tests {
         assert_eq!(small.demuxer_max_bytes, "64MiB");
         assert_eq!(small.cache_secs, 20);
 
-        let remux = desktop.with_large_file_buffer(Some(LARGE_FILE_BUFFER_THRESHOLD_BYTES));
+        let remux = desktop.clone().with_large_file_buffer(Some(LARGE_FILE_BUFFER_THRESHOLD_BYTES));
         assert_eq!(remux.demuxer_max_bytes, "150MiB");
         assert_eq!(remux.demuxer_max_back_bytes, "50MiB");
         assert_eq!(remux.demuxer_readahead_secs, 30);
         assert_eq!(remux.cache_secs, 30);
         let opts = remux.to_mpv_options();
         assert_eq!(opts.get("cache-pause-wait").and_then(|v| v.as_u64()), Some(1));
+
+        // External loopback proxy (veloce-4k) or in-process /proxy/ shrinks mpv to 24/8 MiB.
+        let (max_b, back_b, ra, cs) = desktop.runtime_buffer_properties(
+            "http://127.0.0.1:7000/play/abc123",
+            Some(90 * 1024 * 1024 * 1024),
+            false,
+        );
+        assert_eq!((max_b, back_b, ra, cs), ("24MiB", "8MiB", 10, 10));
+
+        // Loopback P2P bridge (>= 10 GiB) keeps 150/50 MiB buffer.
+        let (max_p, back_p, ra_p, cs_p) = desktop.runtime_buffer_properties(
+            "http://127.0.0.1:54321/stream/sess1",
+            Some(90 * 1024 * 1024 * 1024),
+            true,
+        );
+        assert_eq!((max_p, back_p, ra_p, cs_p), ("150MiB", "50MiB", 30, 30));
+
+        // Unproxied remote HTTP (>= 10 GiB) also bumps to 150/50 MiB.
+        let (max_r, back_r, ra_r, cs_r) = desktop.runtime_buffer_properties(
+            "https://cdn.example.com/movie.mkv",
+            Some(90 * 1024 * 1024 * 1024),
+            false,
+        );
+        assert_eq!((max_r, back_r, ra_r, cs_r), ("150MiB", "50MiB", 30, 30));
     }
 
     #[test]
