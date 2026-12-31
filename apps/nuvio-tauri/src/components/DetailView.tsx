@@ -157,8 +157,12 @@ interface DetailViewProps {
 }
 
 type StreamKind = "http" | "p2p" | "other";
-type StreamTabFilter = "all" | "direct" | "p2p";
+type StreamTabFilter = "all" | "4k_direct" | "direct" | "p2p";
 type StreamChipFilter = "4k" | "1080p" | "hdr";
+
+function addonGroupKey(group: AddonStreamGroup): string {
+  return `${group.addon_id}:${group.manifest_url}`;
+}
 
 function buildEpisodeKey(
   contentId: string,
@@ -175,6 +179,7 @@ function matchesStreamTab(stream: StreamItem, tab: StreamTabFilter): boolean {
   const info = classifyStream(stream);
   const isDirectOrCached =
     info.kind === "http" || Boolean(stream.score?.is_direct || stream.score?.is_cached);
+  if (tab === "4k_direct") return isDirectOrCached && matchesStreamChip(stream, "4k");
   if (tab === "direct") return isDirectOrCached;
   return info.kind === "p2p" && !stream.score?.is_cached;
 }
@@ -402,6 +407,7 @@ export function DetailView({
   const [p2pStartingTitle, setP2pStartingTitle] = useState<string | null>(null);
   const [streamTab, setStreamTab] = useState<StreamTabFilter>("all");
   const [activeChips, setActiveChips] = useState<StreamChipFilter[]>([]);
+  const [activeAddonFilter, setActiveAddonFilter] = useState<string>("all");
   const [logoFailed, setLogoFailed] = useState(false);
   const [activeTrailer, setActiveTrailer] = useState<MetaTrailer | null>(null);
   const [infoModalOpen, setInfoModalOpen] = useState(false);
@@ -456,6 +462,7 @@ export function DetailView({
     setActionError(null);
     setStreamTab("all");
     setActiveChips([]);
+    setActiveAddonFilter("all");
 
     invoke<MetaResponse>("meta_fetch", { mediaType, id: contentId })
       .then((res) => {
@@ -655,6 +662,7 @@ export function DetailView({
     const all = streamGroups.flatMap((g) => g.streams);
     return {
       all: all.length,
+      "4k_direct": all.filter((s) => matchesStreamTab(s, "4k_direct")).length,
       direct: all.filter((s) => matchesStreamTab(s, "direct")).length,
       p2p: all.filter((s) => matchesStreamTab(s, "p2p")).length,
       "4k": all.filter((s) => matchesStreamChip(s, "4k")).length,
@@ -663,8 +671,22 @@ export function DetailView({
     };
   }, [streamGroups]);
 
+  const direct4kPicks = useMemo(() => {
+    const picks: Array<{ stream: StreamItem; addonName: string }> = [];
+    for (const group of streamGroups) {
+      for (const stream of group.streams) {
+        if (matchesStreamTab(stream, "4k_direct")) {
+          picks.push({ stream, addonName: group.addon_name });
+        }
+      }
+    }
+    picks.sort((a, b) => (b.stream.score?.score ?? 0) - (a.stream.score?.score ?? 0));
+    return picks.slice(0, 6);
+  }, [streamGroups]);
+
   const filteredStreamGroups = useMemo(() => {
     return streamGroups
+      .filter((group) => activeAddonFilter === "all" || addonGroupKey(group) === activeAddonFilter)
       .map((group) => {
         const streams = group.streams
           .filter((s) => {
@@ -675,7 +697,7 @@ export function DetailView({
         return { ...group, streams };
       })
       .filter((group) => group.streams.length > 0);
-  }, [activeChips, streamGroups, streamTab]);
+  }, [activeAddonFilter, activeChips, streamGroups, streamTab]);
 
   const filteredStreamCount = useMemo(
     () => filteredStreamGroups.reduce((acc, g) => acc + g.streams.length, 0),
@@ -1575,6 +1597,7 @@ export function DetailView({
                 {(
                   [
                     { id: "all", label: "All", count: streamFilterCounts.all },
+                    { id: "4k_direct", label: "4K Direct", count: streamFilterCounts["4k_direct"] },
                     { id: "direct", label: "Direct / Cached", count: streamFilterCounts.direct },
                     { id: "p2p", label: "P2P", count: streamFilterCounts.p2p },
                   ] as const
@@ -1627,6 +1650,44 @@ export function DetailView({
           )}
         </div>
 
+        {/* Per-Addon Quick Filter Pills (so users can jump straight to any installed addon without scrolling) */}
+        {streamGroups.length > 1 && (
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="mr-1 text-[10px] font-semibold uppercase tracking-wider text-white/40">
+              Addons:
+            </span>
+            <button
+              type="button"
+              onClick={() => setActiveAddonFilter("all")}
+              className={`rounded-full px-3 py-1 text-[11px] font-medium transition ${
+                activeAddonFilter === "all"
+                  ? "bg-white/20 text-white font-semibold ring-1 ring-white/30"
+                  : "bg-white/[0.05] text-white/60 ring-1 ring-white/[0.07] hover:bg-white/[0.1] hover:text-white"
+              }`}
+            >
+              All Addons ({streamFilterCounts.all})
+            </button>
+            {streamGroups.map((group) => {
+              const key = addonGroupKey(group);
+              const active = activeAddonFilter === key;
+              return (
+                <button
+                  key={key}
+                  type="button"
+                  onClick={() => setActiveAddonFilter(active ? "all" : key)}
+                  className={`rounded-full px-3 py-1 text-[11px] font-medium transition ${
+                    active
+                      ? "bg-emerald-500/25 text-emerald-200 font-semibold ring-1 ring-emerald-400/40"
+                      : "bg-white/[0.05] text-white/65 ring-1 ring-white/[0.07] hover:bg-white/[0.1] hover:text-white"
+                  }`}
+                >
+                  {group.addon_name} ({group.streams.length})
+                </button>
+              );
+            })}
+          </div>
+        )}
+
         {p2pStartingTitle && (
           <div className="apple-glass flex items-center gap-3 rounded-2xl px-5 py-3.5 text-xs text-white">
             <div className="h-4 w-4 animate-spin rounded-full border-2 border-[#0A84FF] border-t-transparent" />
@@ -1674,6 +1735,7 @@ export function DetailView({
               onClick={() => {
                 setStreamTab("all");
                 setActiveChips([]);
+                setActiveAddonFilter("all");
               }}
               className="rounded-full bg-white/15 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-white/25"
             >
@@ -1682,6 +1744,83 @@ export function DetailView({
           </div>
         ) : (
           <div className="space-y-6">
+            {/* Highlighted 4K Direct Picks pinned above Torrentio / P2P lists */}
+            {streamTab === "all" &&
+              activeAddonFilter === "all" &&
+              activeChips.length === 0 &&
+              direct4kPicks.length > 0 && (
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <p className="text-[11px] font-semibold uppercase tracking-wider text-emerald-300">
+                      4K Direct Picks ({direct4kPicks.length})
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => setStreamTab("4k_direct")}
+                      className="text-[11px] font-medium text-emerald-300/80 transition hover:text-emerald-200"
+                    >
+                      View all 4K Direct →
+                    </button>
+                  </div>
+                  <div className="overflow-hidden rounded-2xl bg-emerald-500/[0.05] ring-1 ring-emerald-400/25 divide-y divide-white/[0.06]">
+                    {direct4kPicks.map(({ stream, addonName }, idx) => {
+                      const info = classifyStream(stream);
+                      const badges = stream.score?.badges ?? [];
+                      const sizeLabel = formatStreamSize(stream.score?.size_bytes);
+                      return (
+                        <div
+                          key={`4k-direct-${idx}`}
+                          className="flex w-full items-center justify-between gap-3 px-5 py-3 transition hover:bg-white/[0.07]"
+                        >
+                          <button
+                            type="button"
+                            data-focusable="true"
+                            disabled={p2pStartingTitle !== null}
+                            onClick={() => void handleSelectStream(stream)}
+                            className="flex min-w-0 flex-1 items-center justify-between gap-4 text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-300/80 disabled:opacity-50"
+                          >
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center gap-2">
+                                <span className="truncate text-sm font-medium text-white">
+                                  {stream.name ?? stream.title ?? `4K Direct #${idx + 1}`}
+                                </span>
+                                <span className="shrink-0 rounded-full bg-white/[0.08] px-2 py-0.5 text-[10px] font-medium text-white/70">
+                                  {addonName}
+                                </span>
+                              </div>
+                              {(stream.description ?? stream.title) && (
+                                <p className="mt-0.5 line-clamp-1 text-xs text-white/55">
+                                  {stream.description ?? stream.title}
+                                </p>
+                              )}
+                              {(badges.length > 0 || sizeLabel) && (
+                                <div className="mt-1.5 flex flex-wrap gap-1.5">
+                                  {sizeLabel && (
+                                    <span className="rounded-full bg-white/[0.1] px-2 py-0.5 font-mono text-[10px] font-medium text-white/85">
+                                      {sizeLabel}
+                                    </span>
+                                  )}
+                                  {badges.map((badge) => (
+                                    <span
+                                      key={badge}
+                                      className="rounded-full bg-white/[0.08] px-2 py-0.5 text-[10px] font-medium text-white/80"
+                                    >
+                                      {badge}
+                                    </span>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+                            <span className="shrink-0 rounded-full bg-emerald-500/20 px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-emerald-300">
+                              {info.badge}
+                            </span>
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
             {filteredStreamGroups.map((group) => (
               <div key={`${group.addon_id}:${group.manifest_url}`} className="space-y-2">
                 <p className="text-[11px] font-semibold uppercase tracking-wider text-white/45">
