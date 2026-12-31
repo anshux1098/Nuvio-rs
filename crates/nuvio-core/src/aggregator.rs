@@ -1,6 +1,8 @@
 //! Multi-addon orchestration for catalog search, meta resolution, stream scoring, and subtitles.
 
 use std::cmp::Reverse;
+use std::collections::HashSet;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinSet;
@@ -9,7 +11,12 @@ use crate::addon::{
     AddonClient, Manifest, MetaPreview, MetaResponse, StreamItem, SubtitleItem,
 };
 use crate::error::{CoreError, CoreResult};
-use crate::stream_scorer::{score_stream, StreamScore};
+use crate::stream_cache::{
+    next_episode_video_id, PersistentStreamCache, StreamCache, StreamCacheLookup,
+};
+use crate::stream_scorer::{
+    canonical_stream_key, is_cam_or_ts_release, is_low_bitrate_fake, score_stream, StreamScore,
+};
 
 /// Enabled addon target paired with its parsed manifest and user priority order.
 #[derive(Debug, Clone)]
@@ -57,10 +64,11 @@ pub struct AddonSubtitleGroup {
     pub subtitles: Vec<SubtitleItem>,
 }
 
-/// Stateless fan-out orchestrator across installed Stremio addons.
+/// Multi-addon orchestrator with two-tier SWR stream caching, singleflight coalescing, and prewarming.
 #[derive(Debug, Clone)]
 pub struct AddonAggregator {
     client: AddonClient,
+    stream_cache: Arc<StreamCache>,
 }
 
 impl Default for AddonAggregator {
@@ -71,7 +79,24 @@ impl Default for AddonAggregator {
 
 impl AddonAggregator {
     pub fn new(client: AddonClient) -> Self {
-        Self { client }
+        Self {
+            client,
+            stream_cache: Arc::new(StreamCache::new()),
+        }
+    }
+
+    pub fn with_persistent_stream_cache(
+        client: AddonClient,
+        persistent: Arc<dyn PersistentStreamCache>,
+    ) -> Self {
+        Self {
+            client,
+            stream_cache: Arc::new(StreamCache::with_persistent(persistent)),
+        }
+    }
+
+    pub fn stream_cache(&self) -> &Arc<StreamCache> {
+        &self.stream_cache
     }
 
     pub fn client(&self) -> &AddonClient {
@@ -259,8 +284,47 @@ impl AddonAggregator {
             .await
     }
 
-    /// Streams scored addon groups to `on_group` as soon as each addon finishes, while returning
-    /// the combined list sorted deterministically by `(sort_order, target_index)`.
+    /// Builds a deterministic cache key for `(targets, media_type, video_id)`.
+    fn stream_cache_key(targets: &[AddonTarget], media_type: &str, video_id: &str) -> String {
+        let mut urls: Vec<&str> = targets
+            .iter()
+            .filter(|t| t.manifest.supports_resource("stream", media_type, video_id))
+            .map(|t| t.manifest_url.as_str())
+            .collect();
+        urls.sort_unstable();
+        format!(
+            "{}:{}:{}",
+            media_type.trim().to_ascii_lowercase(),
+            video_id.trim(),
+            urls.join("|")
+        )
+    }
+
+    /// Fires a non-blocking background prewarm for episode `N + 1` when watching an episodic title.
+    pub fn prewarm_next_episode(
+        &self,
+        targets: Vec<AddonTarget>,
+        media_type: String,
+        current_video_id: &str,
+    ) {
+        let Some(next_vid) = next_episode_video_id(current_video_id) else {
+            return;
+        };
+        let key = Self::stream_cache_key(&targets, &media_type, &next_vid);
+        if !self.stream_cache.try_begin_prewarm(&key) {
+            return;
+        }
+        let agg = self.clone();
+        tokio::spawn(async move {
+            let _ = agg
+                .fetch_streams_with_callback(&targets, &media_type, &next_vid, |_| {})
+                .await;
+            agg.stream_cache.end_prewarm(&key);
+        });
+    }
+
+    /// Streams scored, cross-addon deduplicated addon groups to `on_group` as soon as each addon
+    /// finishes, backed by the two-tier SWR cache and singleflight request coalescing.
     pub async fn fetch_streams_with_callback<F>(
         &self,
         targets: &[AddonTarget],
@@ -271,6 +335,71 @@ impl AddonAggregator {
     where
         F: FnMut(AddonStreamGroup),
     {
+        let cache_key = Self::stream_cache_key(targets, media_type, video_id);
+        match self.stream_cache.lookup(&cache_key).await {
+            StreamCacheLookup::Fresh(cached) => {
+                for g in cached.iter() {
+                    on_group(g.clone());
+                }
+                return (*cached).clone();
+            }
+            StreamCacheLookup::Stale(stale) => {
+                for g in stale.iter() {
+                    on_group(g.clone());
+                }
+                // Background SWR refresh coalesced via singleflight.
+                let agg = self.clone();
+                let targets_owned = targets.to_vec();
+                let mt_owned = media_type.to_string();
+                let vid_owned = video_id.to_string();
+                let key_owned = cache_key.clone();
+                tokio::spawn(async move {
+                    if let Ok(guard) = agg.stream_cache.acquire_singleflight(&key_owned) {
+                        let fresh = agg
+                            .fetch_streams_live(&targets_owned, &mt_owned, &vid_owned, |_| {})
+                            .await;
+                        let stored = agg.stream_cache.store(&key_owned, fresh).await;
+                        guard.finish(Ok(stored));
+                    }
+                });
+                return (*stale).clone();
+            }
+            StreamCacheLookup::Miss => {}
+        }
+
+        let guard = match self.stream_cache.acquire_singleflight(&cache_key) {
+            Ok(g) => g,
+            Err(mut rx) => {
+                let _ = rx.wait_for(|v| v.is_some()).await;
+                if let Some(Ok(shared)) = rx.borrow().clone() {
+                    for g in shared.iter() {
+                        on_group(g.clone());
+                    }
+                    return (*shared).clone();
+                }
+                return Vec::new();
+            }
+        };
+
+        let result = self
+            .fetch_streams_live(targets, media_type, video_id, on_group)
+            .await;
+        let stored = self.stream_cache.store(&cache_key, result.clone()).await;
+        guard.finish(Ok(stored));
+        result
+    }
+
+    async fn fetch_streams_live<F>(
+        &self,
+        targets: &[AddonTarget],
+        media_type: &str,
+        video_id: &str,
+        mut on_group: F,
+    ) -> Vec<AddonStreamGroup>
+    where
+        F: FnMut(AddonStreamGroup),
+    {
+        let is_movie = media_type.eq_ignore_ascii_case("movie");
         let mut join_set = JoinSet::new();
         for (idx, target) in targets.iter().enumerate() {
             if !target
@@ -294,28 +423,54 @@ impl AddonAggregator {
         }
 
         let mut buffered: Vec<(i32, usize, AddonStreamGroup)> = Vec::new();
+        let mut seen_keys: HashSet<String> = HashSet::new();
+        let mut raw_fallback: Vec<(i32, usize, AddonStreamGroup)> = Vec::new();
+
         while let Some(joined) = join_set.join_next().await {
             match joined {
                 Ok((order, idx, addon_id, addon_name, manifest_url, Ok(stream_res))) => {
                     if !stream_res.streams.is_empty() {
-                        let mut scored: Vec<ScoredStreamItem> = stream_res
-                            .streams
-                            .into_iter()
-                            .map(|stream| {
-                                let score = score_stream(&stream);
-                                ScoredStreamItem { stream, score }
-                            })
-                            .collect();
-                        scored.sort_by_key(|s| Reverse(s.score.score));
-
-                        let group = AddonStreamGroup {
-                            addon_id,
-                            addon_name,
-                            manifest_url,
-                            streams: scored,
-                        };
-                        on_group(group.clone());
-                        buffered.push((order, idx, group));
+                        let mut strict: Vec<ScoredStreamItem> = Vec::new();
+                        let mut all_scored: Vec<ScoredStreamItem> = Vec::new();
+                        for stream in stream_res.streams {
+                            let score = score_stream(&stream);
+                            if let Some(key) = canonical_stream_key(&stream) {
+                                if !seen_keys.insert(key) {
+                                    continue;
+                                }
+                            }
+                            let keep_strict = !is_cam_or_ts_release(&stream)
+                                && !is_low_bitrate_fake(&score, is_movie);
+                            let item = ScoredStreamItem { stream, score };
+                            if keep_strict {
+                                strict.push(item.clone());
+                            }
+                            all_scored.push(item);
+                        }
+                        if !all_scored.is_empty() {
+                            all_scored.sort_by_key(|s| Reverse(s.score.score));
+                            raw_fallback.push((
+                                order,
+                                idx,
+                                AddonStreamGroup {
+                                    addon_id: addon_id.clone(),
+                                    addon_name: addon_name.clone(),
+                                    manifest_url: manifest_url.clone(),
+                                    streams: all_scored,
+                                },
+                            ));
+                        }
+                        if !strict.is_empty() {
+                            strict.sort_by_key(|s| Reverse(s.score.score));
+                            let group = AddonStreamGroup {
+                                addon_id,
+                                addon_name,
+                                manifest_url,
+                                streams: strict,
+                            };
+                            on_group(group.clone());
+                            buffered.push((order, idx, group));
+                        }
                     }
                 }
                 Ok((_, _, addon_id, addon_name, manifest_url, Err(err))) => {
@@ -332,8 +487,17 @@ impl AddonAggregator {
                 }
             }
         }
-        buffered.sort_by_key(|(order, idx, _)| (*order, *idx));
-        buffered.into_iter().map(|(_, _, group)| group).collect()
+        // Rare-title fallback: if strict CAM/fake filtering dropped everything, return unfiltered deduped results.
+        let mut final_groups = if buffered.is_empty() {
+            for (_, _, g) in &raw_fallback {
+                on_group(g.clone());
+            }
+            raw_fallback
+        } else {
+            buffered
+        };
+        final_groups.sort_by_key(|(order, idx, _)| (*order, *idx));
+        final_groups.into_iter().map(|(_, _, group)| group).collect()
     }
 
     /// Fetches subtitles concurrently across matching addons, isolating failing addons.

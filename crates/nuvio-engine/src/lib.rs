@@ -7,6 +7,7 @@ pub mod error;
 pub mod handoff;
 pub mod http_bridge;
 pub mod p2p;
+pub mod range_ring;
 pub mod watch_party;
 
 pub use downloads::{DownloadEngine, DownloadTransferEvent, DownloadTransferRequest};
@@ -20,6 +21,10 @@ pub use p2p::{
     normalize_info_hash, parse_stremio_trackers, select_video_file_index, sweep_orphan_cache,
     P2pStartRequest, TorrentEngine, TorrentSessionHandle, TorrentStats, DEFAULT_METADATA_TIMEOUT,
     PUBLIC_FALLBACK_TRACKERS,
+};
+pub use range_ring::{
+    select_chunk_size, GlobalBufferBudget, RangeRingBuffer, DEFAULT_MKV_PIN_BYTES,
+    RING_CHUNK_STEP_DOWNS,
 };
 pub use watch_party::{
     normalize_ws_server_url, WatchPartyManager, WatchPartyStatus, WatchPartySyncPayload,

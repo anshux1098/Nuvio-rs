@@ -159,8 +159,100 @@ fn parse_size_bytes_from_text(text: &str) -> Option<u64> {
     None
 }
 
-/// Parses stream `name`/`title`/`description`/`filename` and computes badges + deterministic score.
-pub fn score_stream(stream: &StreamItem) -> StreamScore {
+const MOVIE_MIN_1080P_BYTES: u64 = 900 * 1024 * 1024;
+const EP_MIN_1080P_BYTES: u64 = 300 * 1024 * 1024;
+const MOVIE_MIN_2160P_BYTES: u64 = 2500 * 1024 * 1024;
+const EP_MIN_2160P_BYTES: u64 = 800 * 1024 * 1024;
+
+/// Returns `true` for CAM / Telesync / Telecine / Screener rips that should be dropped unless rare fallback triggers.
+pub fn is_cam_or_ts_release(stream: &StreamItem) -> bool {
+    let combined = stream_combined_text(stream).to_ascii_lowercase();
+    [
+        "cam", "hdcam", "camrip", "hdts", "telesync", "telecine", "screener", "scr", "r5",
+    ]
+    .iter()
+    .any(|tok| contains_token(&combined, tok))
+}
+
+/// Returns `true` when explicit/parsed file size is suspiciously low for claimed 1080p or 4K resolution.
+pub fn is_low_bitrate_fake(score: &StreamScore, is_movie: bool) -> bool {
+    let Some(sz) = score.size_bytes else {
+        return false;
+    };
+    match score.resolution.as_deref() {
+        Some("4K") => sz < if is_movie { MOVIE_MIN_2160P_BYTES } else { EP_MIN_2160P_BYTES },
+        Some("1080p") => sz < if is_movie { MOVIE_MIN_1080P_BYTES } else { EP_MIN_1080P_BYTES },
+        _ => false,
+    }
+}
+
+/// Produces a cross-addon deduplication key from normalized `infoHash` (+ `fileIdx`) or normalized HTTP URL.
+pub fn canonical_stream_key(stream: &StreamItem) -> Option<String> {
+    if let Some(hash) = stream
+        .info_hash
+        .as_deref()
+        .map(|h| h.trim().to_ascii_lowercase())
+        .filter(|h| !h.is_empty())
+    {
+        return match stream.file_idx {
+            Some(idx) => Some(format!("btih:{hash}:{idx}")),
+            None => Some(format!("btih:{hash}")),
+        };
+    }
+    let raw_url = stream.url.as_deref()?.trim();
+    if raw_url.is_empty() {
+        return None;
+    }
+    if let Ok(parsed) = url::Url::parse(raw_url) {
+        let scheme = parsed.scheme().to_ascii_lowercase();
+        if scheme == "http" || scheme == "https" {
+            let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+            let port = parsed.port().map(|p| format!(":{p}")).unwrap_or_default();
+            let path = parsed.path().trim_end_matches('/');
+            return Some(format!("url:{scheme}://{host}{port}{path}"));
+        }
+        return Some(format!("uri:{}", raw_url.to_ascii_lowercase()));
+    }
+    Some(format!("raw:{}", raw_url.to_ascii_lowercase()))
+}
+
+/// Deduplicates scored items across addons (keeping highest score per canonical key) and drops
+/// CAM/TS + fake low-bitrate encodes. Falls back to keeping all deduplicated streams on rare titles
+/// where strict filtering would yield zero results.
+pub fn deduplicate_and_filter_scored(
+    items: Vec<(StreamItem, StreamScore)>,
+    is_movie: bool,
+) -> Vec<(StreamItem, StreamScore)> {
+    use std::collections::HashMap;
+
+    let mut deduped: Vec<(StreamItem, StreamScore)> = Vec::with_capacity(items.len());
+    let mut index_by_key: HashMap<String, usize> = HashMap::new();
+
+    for (stream, score) in items {
+        if let Some(key) = canonical_stream_key(&stream) {
+            if let Some(&pos) = index_by_key.get(&key) {
+                if score.score > deduped[pos].1.score {
+                    deduped[pos] = (stream, score);
+                }
+                continue;
+            }
+            index_by_key.insert(key, deduped.len());
+        }
+        deduped.push((stream, score));
+    }
+
+    let strict: Vec<(StreamItem, StreamScore)> = deduped
+        .iter()
+        .filter(|(s, sc)| !is_cam_or_ts_release(s) && !is_low_bitrate_fake(sc, is_movie))
+        .cloned()
+        .collect();
+
+    let mut result = if strict.is_empty() { deduped } else { strict };
+    result.sort_by_key(|b| std::cmp::Reverse(b.1.score));
+    result
+}
+
+fn stream_combined_text(stream: &StreamItem) -> String {
     let mut combined = String::new();
     for part in [
         stream.name.as_deref(),
@@ -179,6 +271,12 @@ pub fn score_stream(stream: &StreamItem) -> StreamScore {
         }
         combined.push_str(part);
     }
+    combined
+}
+
+/// Parses stream `name`/`title`/`description`/`filename` and computes badges + deterministic score.
+pub fn score_stream(stream: &StreamItem) -> StreamScore {
+    let combined = stream_combined_text(stream);
     let lower = combined.to_lowercase();
 
     let raw_url = stream.url.as_deref().map(str::trim).unwrap_or("");
@@ -272,6 +370,24 @@ pub fn score_stream(stream: &StreamItem) -> StreamScore {
     if contains_token(&lower, "5.1") || lower.contains("ddp5.1") || lower.contains("eac3") {
         badges.push("5.1".to_string());
         score += 10;
+    }
+
+    // Video codec & source tier bonuses (desktop-first 4K Remux / zero 5 GB penalty)
+    if lower.contains("remux") {
+        badges.push("Remux".to_string());
+        score += 90;
+    } else if contains_token(&lower, "bluray") || contains_token(&lower, "blu-ray") || contains_token(&lower, "bdrip") {
+        score += 40;
+    } else if lower.contains("web-dl") || contains_token(&lower, "webdl") {
+        score += 25;
+    }
+    if contains_token(&lower, "hevc") || contains_token(&lower, "x265") || contains_token(&lower, "h265") || lower.contains("h.265") {
+        score += 18;
+    } else if contains_token(&lower, "av1") {
+        score += 15;
+    }
+    if lower_url.contains(".mkv") || lower.contains(".mkv") {
+        score += 8;
     }
 
     // Penalize non-web-ready streams slightly when tie-breaking identical quality
@@ -433,5 +549,68 @@ mod tests {
             max_size_gb: Some(10.0),
         };
         assert_eq!(select_best_stream_index(&[dv_4k, sdr_1080], &rules), Some(1));
+    }
+
+    #[test]
+    fn deduplicates_filters_cam_and_fake_and_falls_back_on_rare_titles() {
+        use super::{deduplicate_and_filter_scored, is_cam_or_ts_release, is_low_bitrate_fake};
+
+        let remux = StreamItem {
+            name: Some("Remux".into()),
+            title: Some("Dune.2021.2160p.UHD.Remux.DV.TrueHD.Atmos.mkv 💾 69 GB".into()),
+            info_hash: Some("ABCDEF0123456789ABCDEF0123456789ABCDEF01".into()),
+            file_idx: Some(0),
+            ..Default::default()
+        };
+        let dup_lower = StreamItem {
+            name: Some("Dup".into()),
+            title: Some("Dune.2021.2160p.WEB-DL.mkv 💾 20 GB".into()),
+            info_hash: Some("abcdef0123456789abcdef0123456789abcdef01".into()),
+            file_idx: Some(0),
+            ..Default::default()
+        };
+        let fake_4k = StreamItem {
+            name: Some("Fake".into()),
+            title: Some("Dune.2021.2160p.WEB.x265.mkv 💾 900 MB".into()),
+            url: Some("https://cdn.example.com/fake.mkv".into()),
+            ..Default::default()
+        };
+        let cam = StreamItem {
+            name: Some("CAM".into()),
+            title: Some("Dune.2021.1080p.HDCAM.x264".into()),
+            url: Some("https://cdn.example.com/cam.mkv".into()),
+            ..Default::default()
+        };
+
+        assert!(is_cam_or_ts_release(&cam));
+        assert!(is_low_bitrate_fake(&score_stream(&fake_4k), true));
+
+        let ranked = deduplicate_and_filter_scored(
+            vec![
+                (dup_lower, score_stream(&StreamItem {
+                    name: Some("Dup".into()),
+                    title: Some("Dune.2021.2160p.WEB-DL.mkv 💾 20 GB".into()),
+                    info_hash: Some("abcdef0123456789abcdef0123456789abcdef01".into()),
+                    file_idx: Some(0),
+                    ..Default::default()
+                })),
+                (fake_4k, score_stream(&StreamItem {
+                    name: Some("Fake".into()),
+                    title: Some("Dune.2021.2160p.WEB.x265.mkv 💾 900 MB".into()),
+                    url: Some("https://cdn.example.com/fake.mkv".into()),
+                    ..Default::default()
+                })),
+                (cam.clone(), score_stream(&cam)),
+                (remux.clone(), score_stream(&remux)),
+            ],
+            true,
+        );
+        // Only the deduplicated Remux survives strict filtering (no 5 GB penalty).
+        assert_eq!(ranked.len(), 1);
+        assert!(ranked[0].1.badges.contains(&"Remux".to_string()));
+
+        // Rare title fallback: if only a CAM rip exists, keep it so user isn't left empty-handed.
+        let rare = deduplicate_and_filter_scored(vec![(cam.clone(), score_stream(&cam))], true);
+        assert_eq!(rare.len(), 1);
     }
 }

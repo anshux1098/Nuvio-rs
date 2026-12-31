@@ -10,6 +10,7 @@ pub mod discovery;
 pub mod error;
 pub(crate) mod http;
 pub mod introdb;
+pub mod stream_cache;
 pub mod stream_scorer;
 pub mod trakt;
 
@@ -35,7 +36,14 @@ pub use discovery::{
 };
 pub use error::{CoreError, CoreResult};
 pub use introdb::{parse_introdb_segments_json, IntroDbClient, SkipSegment, SkipSegmentKind};
-pub use stream_scorer::{score_stream, select_best_stream_index, AutoSelectRules, StreamScore};
+pub use stream_cache::{
+    next_episode_video_id, PersistentStreamCache, StreamCache, StreamCacheLookup,
+    StreamCacheStats, NEGATIVE_STREAM_TTL_SECS, STREAM_FRESH_TTL_SECS, STREAM_SWR_GRACE_SECS,
+};
+pub use stream_scorer::{
+    canonical_stream_key, deduplicate_and_filter_scored, is_cam_or_ts_release,
+    is_low_bitrate_fake, score_stream, select_best_stream_index, AutoSelectRules, StreamScore,
+};
 pub use trakt::{
     ScrobbleDeduplicator, TraktClient, TraktDeviceCode, TraktHistoryPush, TraktIds, TraktMediaRef,
     TraktScrobbleAction, TraktScrobbleItem, TraktScrobbleOutcome, TraktScrobbleService,
