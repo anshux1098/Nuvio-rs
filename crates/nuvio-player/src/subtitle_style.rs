@@ -79,13 +79,18 @@ impl SubtitleStyle {
         } else {
             "background-box"
         };
+        let back_color = if self.background_color.trim().eq_ignore_ascii_case("transparent") {
+            "#00000000".to_string()
+        } else {
+            self.background_color.clone()
+        };
         let sdh = if self.strip_sdh { "yes" } else { "no" };
 
         vec![
             ("sub-font-size", mpv_font_size.to_string()),
             ("sub-bold", if self.bold { "yes" } else { "no" }.to_string()),
             ("sub-color", self.text_color.clone()),
-            ("sub-back-color", self.background_color.clone()),
+            ("sub-back-color", back_color),
             ("sub-border-style", border_style.to_string()),
             ("sub-outline-color", self.outline_color.clone()),
             ("sub-outline-size", format!("{outline:.2}")),
@@ -156,5 +161,22 @@ mod tests {
         assert_eq!(props.get("sub-pos").map(String::as_str), Some("0"));
         assert_eq!(props.get("sub-filter-sdh").map(String::as_str), Some("yes"));
         assert_eq!(props.get("sub-ass-override").map(String::as_str), Some("force"));
+    }
+
+    #[test]
+    fn maps_transparent_keyword_to_mpv_hex_alpha() {
+        let style = SubtitleStyle {
+            background_color: "transparent".into(),
+            ..SubtitleStyle::default()
+        };
+        let props: HashMap<&str, String> = style.to_mpv_properties().into_iter().collect();
+        assert_eq!(
+            props.get("sub-back-color").map(String::as_str),
+            Some("#00000000")
+        );
+        assert_eq!(
+            props.get("sub-border-style").map(String::as_str),
+            Some("outline-and-shadow")
+        );
     }
 }

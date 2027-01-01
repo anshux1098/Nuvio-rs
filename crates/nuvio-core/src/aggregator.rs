@@ -397,10 +397,10 @@ impl AddonAggregator {
                 let key_owned = cache_key.clone();
                 tokio::spawn(async move {
                     if let Ok(guard) = agg.stream_cache.acquire_singleflight(&key_owned) {
-                        let (fresh, no_store) = agg
+                        let (fresh, no_store, incomplete) = agg
                             .fetch_streams_live(&targets_owned, &mt_owned, &vid_owned, |_| {})
                             .await;
-                        let stored = if no_store {
+                        let stored = if no_store || incomplete {
                             Arc::new(fresh)
                         } else {
                             agg.stream_cache.store(&key_owned, fresh).await
@@ -427,10 +427,10 @@ impl AddonAggregator {
             }
         };
 
-        let (result, no_store) = self
+        let (result, no_store, incomplete) = self
             .fetch_streams_live(targets, media_type, video_id, on_group)
             .await;
-        let stored = if no_store {
+        let stored = if no_store || incomplete {
             Arc::new(result.clone())
         } else {
             self.stream_cache.store(&cache_key, result.clone()).await
@@ -445,12 +445,13 @@ impl AddonAggregator {
         media_type: &str,
         video_id: &str,
         mut on_group: F,
-    ) -> (Vec<AddonStreamGroup>, bool)
+    ) -> (Vec<AddonStreamGroup>, bool, bool)
     where
         F: FnMut(AddonStreamGroup),
     {
         let is_movie = media_type.eq_ignore_ascii_case("movie");
         let mut join_set = JoinSet::new();
+        let mut any_incomplete = false;
         for (idx, target) in targets.iter().enumerate() {
             if !target
                 .manifest
@@ -459,6 +460,7 @@ impl AddonAggregator {
                 continue;
             }
             if self.is_addon_cooling_down(&target.manifest_url) {
+                any_incomplete = true;
                 tracing::debug!(
                     addon_id = %target.manifest.id,
                     manifest_url = %target.manifest_url,
@@ -542,16 +544,28 @@ impl AddonAggregator {
                     }
                 }
                 Ok((_, _, addon_id, addon_name, manifest_url, Err(err))) => {
-                    self.record_addon_failure(&manifest_url);
+                    any_incomplete = true;
+                    let is_transient = match &err {
+                        CoreError::Http(_) => true,
+                        CoreError::HttpStatus { status, .. } => {
+                            *status == 429 || *status >= 500
+                        }
+                        _ => false,
+                    };
+                    if is_transient {
+                        self.record_addon_failure(&manifest_url);
+                    }
                     tracing::warn!(
                         addon_id = %addon_id,
                         addon_name = %addon_name,
                         manifest_url = %manifest_url,
+                        transient = is_transient,
                         error = %err,
                         "Addon stream request failed"
                     );
                 }
                 Err(join_err) => {
+                    any_incomplete = true;
                     tracing::warn!(error = %join_err, "Addon stream task panicked or was cancelled");
                 }
             }
@@ -569,6 +583,7 @@ impl AddonAggregator {
         (
             final_groups.into_iter().map(|(_, _, group)| group).collect(),
             any_no_store,
+            any_incomplete,
         )
     }
 

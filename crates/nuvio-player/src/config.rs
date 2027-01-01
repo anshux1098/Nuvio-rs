@@ -293,8 +293,6 @@ impl MpvLaunchConfig {
         opts.insert("cache-pause-initial".to_string(), json!("yes"));
         opts.insert("cache-pause-wait".to_string(), json!(1));
         opts.insert("network-timeout".to_string(), json!(15));
-        opts.insert("demuxer-lavf-probesize".to_string(), json!(1_048_576));
-        opts.insert("demuxer-lavf-analyzeduration".to_string(), json!(1.5));
         #[cfg(target_os = "windows")]
         opts.insert("d3d11-flip".to_string(), json!("yes"));
         opts.insert(

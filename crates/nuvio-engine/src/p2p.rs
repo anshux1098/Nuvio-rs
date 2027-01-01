@@ -26,6 +26,10 @@ pub const DEFAULT_METADATA_TIMEOUT: Duration = Duration::from_secs(45);
 pub const DEFAULT_PEER_LIMIT: usize = 120;
 #[cfg(target_os = "android")]
 pub const DEFAULT_PEER_LIMIT: usize = 32;
+#[cfg(not(target_os = "android"))]
+pub const DEFAULT_PEER_REQUEST_WINDOW: usize = 256;
+#[cfg(target_os = "android")]
+pub const DEFAULT_PEER_REQUEST_WINDOW: usize = 128;
 const VIDEO_EXTENSIONS: &[&str] = &[".mkv", ".mp4", ".webm", ".avi", ".mov", ".m4v", ".ts", ".m2ts"];
 
 /// Reliable public fallback trackers (UDP + HTTP) merged with addon-supplied trackers.
@@ -81,11 +85,10 @@ pub struct TorrentSessionHandle {
 }
 
 fn strip_prefix_ascii_case<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
-    if input.len() >= prefix.len() && input[..prefix.len()].eq_ignore_ascii_case(prefix) {
-        Some(&input[prefix.len()..])
-    } else {
-        None
-    }
+    input
+        .get(..prefix.len())
+        .filter(|head| head.eq_ignore_ascii_case(prefix))
+        .map(|_| &input[prefix.len()..])
 }
 
 fn is_supported_tracker_url(raw: &str) -> bool {
@@ -417,6 +420,43 @@ fn remaining_budget(
 }
 
 /// Embedded `librqbit` P2P torrent session manager.
+/// `librqbit` defaults `BlockingSpawner` to 8 permits and each `FileStream` holds one permit
+/// for its entire lifetime. Capping concurrent open streams at 6 keeps 2 permits free for
+/// `add_torrent` / metadata / storage operations so concurrent probes can never deadlock.
+const MAX_CONCURRENT_TORRENT_STREAMS: usize = 6;
+const STREAM_PERMIT_TIMEOUT: Duration = Duration::from_secs(8);
+
+struct PermitGuardedStream {
+    inner: Box<dyn AsyncReadSeek>,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl tokio::io::AsyncRead for PermitGuardedStream {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncSeek for PermitGuardedStream {
+    fn start_seek(
+        mut self: std::pin::Pin<&mut Self>,
+        position: std::io::SeekFrom,
+    ) -> std::io::Result<()> {
+        std::pin::Pin::new(&mut self.inner).start_seek(position)
+    }
+
+    fn poll_complete(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<u64>> {
+        std::pin::Pin::new(&mut self.inner).poll_complete(cx)
+    }
+}
+
 pub struct TorrentEngine {
     session: Arc<Session>,
     cache_dir: PathBuf,
@@ -424,6 +464,7 @@ pub struct TorrentEngine {
     metadata_timeout: Duration,
     active: Arc<RwLock<HashMap<String, TorrentSessionHandle>>>,
     start_lock: Arc<Mutex<()>>,
+    stream_permits: Arc<tokio::sync::Semaphore>,
 }
 
 impl std::fmt::Debug for TorrentEngine {
@@ -466,6 +507,8 @@ impl TorrentEngine {
             concurrent_init_limit: Some(1),
             peer_limit: Some(DEFAULT_PEER_LIMIT),
             listen: Some(ListenerOptions {
+                // Keep TcpOnly on Windows: librqbit-utp 0.7.0 terminates its UDP dispatcher on
+                // Winsock WSAECONNRESET (os error 10054) when any peer returns ICMP Port Unreachable.
                 mode: ListenerMode::TcpOnly,
                 listen_addr: SocketAddr::from(([0, 0, 0, 0], 0)),
                 enable_upnp_port_forwarding: true,
@@ -478,7 +521,7 @@ impl TorrentEngine {
                     connect_timeout: Some(Duration::from_secs(4)),
                     read_write_timeout: Some(Duration::from_secs(8)),
                     keep_alive_interval: Some(Duration::from_secs(30)),
-                    ..Default::default()
+                    max_request_window: Some(DEFAULT_PEER_REQUEST_WINDOW),
                 }),
             }),
             trackers: default_trackers.clone(),
@@ -541,6 +584,7 @@ impl TorrentEngine {
             metadata_timeout,
             active: Arc::new(RwLock::new(HashMap::new())),
             start_lock: Arc::new(Mutex::new(())),
+            stream_permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_TORRENT_STREAMS)),
         })
     }
 
@@ -713,9 +757,9 @@ impl TorrentEngine {
             Err(err) => return Err(EngineError::P2p(format!("failed to add torrent: {err:#}"))),
         };
 
-        let torrent_id = match &response {
-            librqbit::AddTorrentResponse::Added(id, _)
-            | librqbit::AddTorrentResponse::AlreadyManaged(id, _) => *id,
+        let (torrent_id, was_already_managed) = match &response {
+            librqbit::AddTorrentResponse::Added(id, _) => (*id, false),
+            librqbit::AddTorrentResponse::AlreadyManaged(id, _) => (*id, true),
             librqbit::AddTorrentResponse::ListOnly(_) => {
                 return Err(EngineError::P2p("unexpected list_only torrent response".into()));
             }
@@ -734,10 +778,9 @@ impl TorrentEngine {
         ) {
             Ok(d) => d,
             Err(err) => {
-                let _ = self
-                    .session
-                    .delete(TorrentIdOrHash::Id(torrent_id), true)
-                    .await;
+                if !was_already_managed {
+                    let _ = self.delete_torrent_with_retry(torrent_id).await;
+                }
                 return Err(err);
             }
         };
@@ -745,10 +788,9 @@ impl TorrentEngine {
         match tokio::time::timeout(init_timeout, handle.wait_until_initialized()).await {
             Ok(Ok(())) => {}
             Ok(Err(err)) => {
-                let _ = self
-                    .session
-                    .delete(TorrentIdOrHash::Id(torrent_id), true)
-                    .await;
+                if !was_already_managed {
+                    let _ = self.delete_torrent_with_retry(torrent_id).await;
+                }
                 return Err(EngineError::P2p(format!(
                     "torrent initialization failed: {err:#}"
                 )));
@@ -764,10 +806,9 @@ impl TorrentEngine {
                     ),
                     None => (0, 0, 0, 0),
                 };
-                let _ = self
-                    .session
-                    .delete(TorrentIdOrHash::Id(torrent_id), true)
-                    .await;
+                if !was_already_managed {
+                    let _ = self.delete_torrent_with_retry(torrent_id).await;
+                }
                 return Err(EngineError::P2p(format!(
                     "timed out waiting for torrent initialization after {}s (trackers={tracker_count}, dht_enabled={}, peers_live={live_peers}, peers_seen={seen_peers}, peers_connecting={connecting_peers}, peers_dead={dead_peers}): {err}",
                     self.metadata_timeout.as_secs(),
@@ -816,9 +857,22 @@ impl TorrentEngine {
 
         if let Some(free_bytes) = available_disk_bytes(&self.cache_dir) {
             const MIN_HEADROOM_BYTES: u64 = 512 * 1024 * 1024;
-            let required = file_len.saturating_add(MIN_HEADROOM_BYTES);
+            let already_on_disk = if was_already_managed {
+                handle
+                    .stats()
+                    .file_progress
+                    .get(selected_idx)
+                    .copied()
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            let remaining_bytes = file_len.saturating_sub(already_on_disk);
+            let required = remaining_bytes.saturating_add(MIN_HEADROOM_BYTES);
             if free_bytes < required {
-                let _ = self.delete_torrent_with_retry(torrent_id).await;
+                if !was_already_managed {
+                    let _ = self.delete_torrent_with_retry(torrent_id).await;
+                }
                 let need_gb = required as f64 / (1024.0 * 1024.0 * 1024.0);
                 let free_gb = free_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
                 return Err(EngineError::P2p(format!(
@@ -827,11 +881,13 @@ impl TorrentEngine {
             }
         }
 
-        if req.file_idx != Some(selected_idx) {
+        if was_already_managed || req.file_idx != Some(selected_idx) {
             let mut only_files = HashSet::new();
             only_files.insert(selected_idx);
             if let Err(e) = self.session.update_only_files(&handle, &only_files).await {
-                let _ = self.delete_torrent_with_retry(torrent_id).await;
+                if !was_already_managed {
+                    let _ = self.delete_torrent_with_retry(torrent_id).await;
+                }
                 return Err(EngineError::P2p(format!(
                     "failed to restrict torrent files: {e:#}"
                 )));
@@ -872,6 +928,12 @@ impl TorrentEngine {
         Ok(entry)
     }
 
+    /// Returns the `file_len` of a specific active P2P session, if present.
+    pub async fn file_len_for_session(&self, session_id: &str) -> Option<u64> {
+        let guard = self.active.read().await;
+        guard.get(session_id).map(|e| e.file_len)
+    }
+
     /// Returns the largest `file_len` among currently active P2P sessions, if any.
     pub async fn max_active_file_len(&self) -> Option<u64> {
         let guard = self.active.read().await;
@@ -898,12 +960,55 @@ impl TorrentEngine {
                 .cloned()
                 .ok_or_else(|| EngineError::NotFound(session_id.to_string()))?
         };
-        let stream = entry
+        let permit = tokio::time::timeout(
+            STREAM_PERMIT_TIMEOUT,
+            Arc::clone(&self.stream_permits).acquire_owned(),
+        )
+        .await
+        .map_err(|_| {
+            EngineError::P2p("timed out waiting for available torrent stream slot".into())
+        })?
+        .map_err(|_| EngineError::P2p("torrent stream semaphore closed".into()))?;
+        let stream = tokio::time::timeout(
+            STREAM_PERMIT_TIMEOUT,
+            Arc::clone(&entry.handle).stream(entry.file_idx),
+        )
+        .await
+        .map_err(|_| EngineError::P2p("timed out opening torrent file stream".into()))?
+        .map_err(|e| EngineError::P2p(format!("failed to open torrent file stream: {e:#}")))?;
+        let piece_len = entry
             .handle
-            .stream(entry.file_idx)
-            .await
-            .map_err(|e| EngineError::P2p(format!("failed to open torrent file stream: {e:#}")))?;
-        Ok((Box::new(stream), entry.file_len, entry.file_name))
+            .with_metadata(|m| m.lengths().default_piece_length())
+            .unwrap_or(0);
+        let raw_stats = entry.handle.stats();
+        let file_progress = raw_stats
+            .file_progress
+            .get(entry.file_idx)
+            .copied()
+            .unwrap_or(raw_stats.progress_bytes);
+        let live_peers = raw_stats
+            .live
+            .as_ref()
+            .map(|l| l.snapshot.peer_stats.live)
+            .unwrap_or(0);
+        let session_prefix: String = session_id.chars().take(8).collect();
+        tracing::info!(
+            session_prefix = %session_prefix,
+            file_idx = entry.file_idx,
+            file_len = entry.file_len,
+            piece_len,
+            file_progress,
+            live_peers,
+            "[nuvio-p2p] opened file stream"
+        );
+        Ok((
+            Box::new(PermitGuardedStream {
+                inner: Box::new(stream),
+                _permit: permit,
+            }),
+            entry.file_len,
+            entry.file_name,
+        ))
     }
 
     /// Returns live transfer/peer statistics for `session_id`.
@@ -982,13 +1087,7 @@ impl TorrentEngine {
         )))
     }
 
-    async fn sweep_if_idle(&self) {
-        if !self.active.read().await.is_empty() {
-            return;
-        }
-        let Ok(_start_guard) = self.start_lock.try_lock() else {
-            return;
-        };
+    async fn sweep_if_idle_unlocked(&self) {
         if !self.active.read().await.is_empty() {
             return;
         }
@@ -999,7 +1098,12 @@ impl TorrentEngine {
                 "[nuvio-p2p] orphan sweep reclaimed cached files after idle"
             );
         }
-        let remaining = dir_size_excluding_dht(&self.cache_dir).unwrap_or(0);
+        let dir_for_size = self.cache_dir.clone();
+        let remaining = tokio::task::spawn_blocking(move || {
+            dir_size_excluding_dht(&dir_for_size).unwrap_or(0)
+        })
+        .await
+        .unwrap_or(0);
         if remaining > 0 {
             let active = Arc::clone(&self.active);
             let start_lock = Arc::clone(&self.start_lock);
@@ -1031,6 +1135,7 @@ impl TorrentEngine {
 
     /// Stops and removes `session_id`, deleting cached files only if no sibling session shares `torrent_id`.
     pub async fn stop_session(&self, session_id: &str) -> EngineResult<bool> {
+        let _start_guard = self.start_lock.lock().await;
         let (removed, still_in_use, is_now_idle) = {
             let mut guard = self.active.write().await;
             let Some(entry) = guard.remove(session_id) else {
@@ -1044,7 +1149,7 @@ impl TorrentEngine {
             delete_res = self.delete_torrent_with_retry(removed.torrent_id).await;
         }
         if is_now_idle {
-            self.sweep_if_idle().await;
+            self.sweep_if_idle_unlocked().await;
         }
         delete_res?;
         Ok(true)
@@ -1365,5 +1470,16 @@ mod tests {
         assert_eq!(second, std::time::Duration::from_secs(15));
         assert!(super::remaining_duration(deadline, deadline).is_none());
         assert!(super::remaining_duration(deadline, deadline + std::time::Duration::from_secs(1)).is_none());
+    }
+
+    #[test]
+    fn strip_prefix_ascii_case_handles_multibyte_utf8_without_panicking() {
+        assert_eq!(super::strip_prefix_ascii_case("a😀", "dht:"), None);
+        assert_eq!(super::strip_prefix_ascii_case("😀abc", "tracker:"), None);
+        assert_eq!(super::strip_prefix_ascii_case("DHT:abc", "dht:"), Some("abc"));
+        assert_eq!(
+            super::parse_stremio_trackers(&["a😀".into(), "DHT:1234".into()], None).len(),
+            super::PUBLIC_FALLBACK_TRACKERS.len()
+        );
     }
 }

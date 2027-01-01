@@ -35,6 +35,44 @@ pub const STREAM_CHUNK_SIZE: usize = 1024 * 1024;
 pub trait AsyncReadSeek: AsyncRead + AsyncSeek + Send + Unpin {}
 impl<T: AsyncRead + AsyncSeek + Send + Unpin> AsyncReadSeek for T {}
 
+/// Thin `AsyncRead` wrapper that logs time-to-first-byte once per `/stream` GET request.
+struct FirstByteLoggingReader<R> {
+    inner: R,
+    session_prefix: String,
+    start: u64,
+    total_len: u64,
+    started_at: std::time::Instant,
+    logged: bool,
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for FirstByteLoggingReader<R> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let res = std::pin::Pin::new(&mut self.inner).poll_read(cx, buf);
+        if !self.logged {
+            if let std::task::Poll::Ready(Ok(())) = &res {
+                let n = buf.filled().len().saturating_sub(before);
+                if n > 0 {
+                    self.logged = true;
+                    tracing::info!(
+                        session_prefix = %self.session_prefix,
+                        start = self.start,
+                        total_len = self.total_len,
+                        first_chunk_bytes = n,
+                        first_byte_ms = self.started_at.elapsed().as_millis() as u64,
+                        "[http-bridge] /stream first bytes served"
+                    );
+                }
+            }
+        }
+        res
+    }
+}
+
 /// Generic source served by `LocalHttpBridge` (implemented by `TorrentEngine` or test fixtures).
 #[async_trait]
 pub trait RangeStreamSource: Send + Sync {
@@ -265,6 +303,27 @@ impl LocalHttpBridge {
         }
     }
 
+    /// Lazily reaps expired idle HTTP proxy sessions to free shared `GlobalBufferBudget`.
+    async fn reap_expired_http_proxies(&self) {
+        let mut stale = Vec::new();
+        {
+            let mut map = self.http_proxies.write().await;
+            let expired_keys: Vec<String> = map
+                .iter()
+                .filter(|(_, s)| s.is_idle_expired(DEFAULT_PROXY_IDLE_SECS))
+                .map(|(k, _)| k.clone())
+                .collect();
+            for key in expired_keys {
+                if let Some(old) = map.remove(&key) {
+                    stale.push(old);
+                }
+            }
+        }
+        for s in stale {
+            s.cancel_all();
+        }
+    }
+
     /// Probes `url`, registers an 8-worker parallel Range proxy session, and returns its metadata.
     pub async fn open_and_register_http_proxy(
         &self,
@@ -273,6 +332,7 @@ impl LocalHttpBridge {
         raw_headers: Option<&HashMap<String, String>>,
         known_size: Option<u64>,
     ) -> EngineResult<(String, bool, u64)> {
+        self.reap_expired_http_proxies().await;
         let client = self
             .http_client
             .get_or_try_init(|| async { build_range_http_client() })
@@ -524,6 +584,35 @@ async fn handle_stream(
         return status.into_response();
     }
 
+    let (total_len, _content_type) = match lookup_session_meta(&state, &session_id).await {
+        Ok(res) => res,
+        Err(status) => {
+            if status == StatusCode::NOT_FOUND {
+                let prefix: String = session_id.chars().take(8).collect();
+                tracing::warn!(session_prefix = %prefix, "[http-bridge] 404 Not Found: GET /stream");
+            }
+            return status.into_response();
+        }
+    };
+
+    // Validate `Range` before opening a `librqbit` `FileStream` so unsatisfiable 416 probes
+    // never consume a stream permit or trigger unnecessary peer reconnects.
+    let parsed_range = match headers.get(RANGE).and_then(|v| v.to_str().ok()) {
+        Some(range_header) => match parse_byte_range(range_header, total_len) {
+            RangeParseOutcome::IgnoreUnsupportedUnit => None,
+            RangeParseOutcome::Unsatisfiable => {
+                let mut err_headers = HeaderMap::new();
+                err_headers.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+                if let Ok(val) = HeaderValue::from_str(&format!("bytes */{total_len}")) {
+                    err_headers.insert(CONTENT_RANGE, val);
+                }
+                return (StatusCode::RANGE_NOT_SATISFIABLE, err_headers).into_response();
+            }
+            RangeParseOutcome::Partial(start, end) => Some((start, end)),
+        },
+        None => None,
+    };
+
     let (mut reader, total_len, content_type) = match open_session_reader(&state, &session_id).await
     {
         Ok(res) => res,
@@ -541,48 +630,68 @@ async fn handle_stream(
     resp_headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
     resp_headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
 
-    if let Some(range_header) = headers.get(RANGE).and_then(|v| v.to_str().ok()) {
-        match parse_byte_range(range_header, total_len) {
-            RangeParseOutcome::IgnoreUnsupportedUnit => {}
-            RangeParseOutcome::Unsatisfiable => {
-                let mut err_headers = HeaderMap::new();
-                err_headers.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-                if let Ok(val) = HeaderValue::from_str(&format!("bytes */{total_len}")) {
-                    err_headers.insert(CONTENT_RANGE, val);
-                }
-                return (StatusCode::RANGE_NOT_SATISFIABLE, err_headers).into_response();
-            }
-            RangeParseOutcome::Partial(start, end) => {
-                let Some(len) = end.checked_sub(start).and_then(|d| d.checked_add(1)) else {
-                    return StatusCode::RANGE_NOT_SATISFIABLE.into_response();
-                };
+    if let Some((start, end)) = parsed_range {
+        let Some(len) = end.checked_sub(start).and_then(|d| d.checked_add(1)) else {
+            return StatusCode::RANGE_NOT_SATISFIABLE.into_response();
+        };
 
-                if reader.seek(SeekFrom::Start(start)).await.is_err() {
-                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-                }
-
-                if let Ok(val) = HeaderValue::from_str(&len.to_string()) {
-                    resp_headers.insert(CONTENT_LENGTH, val);
-                }
-                if let Ok(val) = HeaderValue::from_str(&format!("bytes {start}-{end}/{total_len}")) {
-                    resp_headers.insert(CONTENT_RANGE, val);
-                }
-
-                let body_stream = ReaderStream::with_capacity(reader.take(len), STREAM_CHUNK_SIZE);
-                return (
-                    StatusCode::PARTIAL_CONTENT,
-                    resp_headers,
-                    Body::from_stream(body_stream),
-                )
-                    .into_response();
-            }
+        if reader.seek(SeekFrom::Start(start)).await.is_err() {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
+
+        if let Ok(val) = HeaderValue::from_str(&len.to_string()) {
+            resp_headers.insert(CONTENT_LENGTH, val);
+        }
+        if let Ok(val) = HeaderValue::from_str(&format!("bytes {start}-{end}/{total_len}")) {
+            resp_headers.insert(CONTENT_RANGE, val);
+        }
+
+        let session_prefix: String = session_id.chars().take(8).collect();
+        tracing::info!(
+            session_prefix = %session_prefix,
+            start,
+            end,
+            total_len,
+            is_tail = total_len > 0 && start.saturating_mul(10) >= total_len.saturating_mul(9),
+            "[http-bridge] GET /stream Range"
+        );
+        let timed = FirstByteLoggingReader {
+            inner: reader.take(len),
+            session_prefix,
+            start,
+            total_len,
+            started_at: std::time::Instant::now(),
+            logged: false,
+        };
+        let body_stream = ReaderStream::with_capacity(timed, STREAM_CHUNK_SIZE);
+        return (
+            StatusCode::PARTIAL_CONTENT,
+            resp_headers,
+            Body::from_stream(body_stream),
+        )
+            .into_response();
     }
 
+    let session_prefix: String = session_id.chars().take(8).collect();
+    tracing::info!(
+        session_prefix = %session_prefix,
+        start = 0u64,
+        end = total_len.saturating_sub(1),
+        total_len,
+        "[http-bridge] GET /stream full"
+    );
     if let Ok(val) = HeaderValue::from_str(&total_len.to_string()) {
         resp_headers.insert(CONTENT_LENGTH, val);
     }
-    let body_stream = ReaderStream::with_capacity(reader, STREAM_CHUNK_SIZE);
+    let timed = FirstByteLoggingReader {
+        inner: reader,
+        session_prefix,
+        start: 0,
+        total_len,
+        started_at: std::time::Instant::now(),
+        logged: false,
+    };
+    let body_stream = ReaderStream::with_capacity(timed, STREAM_CHUNK_SIZE);
     (StatusCode::OK, resp_headers, Body::from_stream(body_stream)).into_response()
 }
 
@@ -634,6 +743,7 @@ async fn handle_proxy(
 
     // Zero-buffer passthrough fallback when upstream ignores Range or omits Content-Length.
     if !session.range_supported() || session.total_len() == 0 {
+        let reader_guard = session.acquire_reader();
         let Ok(upstream) = session.open_passthrough_response().await else {
             return StatusCode::BAD_GATEWAY.into_response();
         };
@@ -643,16 +753,26 @@ async fn handle_proxy(
                 resp_headers.insert(CONTENT_LENGTH, val);
             }
         }
-        let reader_guard = session.acquire_reader();
         let body_stream = futures_util::stream::unfold(
-            (upstream, reader_guard),
-            |(mut r, guard)| async move {
-                match r.chunk().await {
-                    Ok(Some(chunk)) => {
-                        Some((Ok::<bytes::Bytes, std::io::Error>(chunk), (r, guard)))
-                    }
+            (upstream, session, reader_guard, false),
+            |(mut r, sess, guard, done)| async move {
+                if done || sess.is_cancelled() {
+                    return None;
+                }
+                let next = tokio::select! {
+                    _ = sess.cancelled() => return None,
+                    res = r.chunk() => res,
+                };
+                match next {
+                    Ok(Some(chunk)) => Some((
+                        Ok::<bytes::Bytes, std::io::Error>(chunk),
+                        (r, sess, guard, false),
+                    )),
                     Ok(None) => None,
-                    Err(e) => Some((Err(std::io::Error::other(e)), (r, guard))),
+                    Err(e) => Some((
+                        Err(std::io::Error::other(e)),
+                        (r, sess, guard, true),
+                    )),
                 }
             },
         );

@@ -76,14 +76,34 @@ fn is_loopback_host(parsed: &Url) -> bool {
     let Some(host) = parsed.host_str() else {
         return false;
     };
-    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    let bare = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.');
     if bare.eq_ignore_ascii_case("localhost") {
         return true;
     }
     if let Ok(ip) = bare.parse::<IpAddr>() {
-        return ip.is_loopback();
+        return match ip {
+            IpAddr::V4(v4) => v4.is_loopback(),
+            IpAddr::V6(v6) => {
+                v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+            }
+        };
     }
     false
+}
+
+fn is_private_ipv4(v4: std::net::Ipv4Addr) -> bool {
+    let octets = v4.octets();
+    let is_cgnat = octets[0] == 100 && (64..=127).contains(&octets[1]);
+    v4.is_loopback()
+        || v4.is_private()
+        || v4.is_link_local()
+        || v4.is_unspecified()
+        || v4.is_broadcast()
+        || v4.is_multicast()
+        || is_cgnat
 }
 
 fn is_private_or_link_local_host(parsed: &Url) -> bool {
@@ -93,13 +113,18 @@ fn is_private_or_link_local_host(parsed: &Url) -> bool {
     let Some(host) = parsed.host_str() else {
         return false;
     };
-    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    let bare = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.');
     if let Ok(ip) = bare.parse::<IpAddr>() {
         return match ip {
-            IpAddr::V4(v4) => v4.is_private() || v4.is_link_local() || v4.is_unspecified(),
+            IpAddr::V4(v4) => is_private_ipv4(v4),
             IpAddr::V6(v6) => {
                 v6.is_loopback()
                     || v6.is_unspecified()
+                    || v6.is_multicast()
+                    || v6.to_ipv4_mapped().is_some_and(is_private_ipv4)
                     || (v6.segments()[0] & 0xfe00) == 0xfc00
                     || (v6.segments()[0] & 0xffc0) == 0xfe80
             }
@@ -134,7 +159,11 @@ pub fn should_use_range_proxy(url: &Url) -> bool {
 
 /// Parses `(start, end, total)` from a `Content-Range: bytes X-Y/TOTAL` header.
 pub fn parse_content_range_bounds(header_val: &str) -> Option<(u64, u64, Option<u64>)> {
-    let rest = header_val.trim().strip_prefix("bytes ")?;
+    let trimmed = header_val.trim();
+    let rest = trimmed
+        .get(..6)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("bytes "))
+        .map(|_| &trimmed[6..])?;
     let (range_part, total_part) = rest.split_once('/')?;
     let (start_s, end_s) = range_part.trim().split_once('-')?;
     let start = start_s.trim().parse::<u64>().ok()?;
@@ -261,7 +290,13 @@ pub struct RangeRingBuffer {
 
 impl RangeRingBuffer {
     pub fn new(total_len: u64, budget: Arc<GlobalBufferBudget>) -> Self {
-        let (head, tail) = mkv_pin_windows(total_len);
+        let (mut head, mut tail) = mkv_pin_windows(total_len);
+        let max_pin_total = (budget.cap() / 2) as u64;
+        if head.saturating_add(tail) > max_pin_total {
+            let max_each = max_pin_total / 2;
+            head = head.min(max_each);
+            tail = tail.min(max_each);
+        }
         Self {
             total_len,
             head_pin_bytes: head,
@@ -600,10 +635,10 @@ pub struct ProxyReaderGuard {
 
 impl Drop for ProxyReaderGuard {
     fn drop(&mut self) {
-        self.session.active_readers.fetch_sub(1, Ordering::AcqRel);
         self.session
             .last_active_unix
-            .store(now_unix_secs(), Ordering::Relaxed);
+            .store(now_unix_secs(), Ordering::Release);
+        self.session.active_readers.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -648,6 +683,14 @@ impl RemoteHttpProxySession {
         }
 
         let probe = probe_upstream(&client, &url, &headers, known_size).await?;
+        let mut pinned_headers = headers;
+        if let Ok(final_parsed) = Url::parse(&probe.final_url) {
+            if parsed.origin() != final_parsed.origin() {
+                pinned_headers.remove(reqwest_013::header::AUTHORIZATION);
+                pinned_headers.remove(reqwest_013::header::PROXY_AUTHORIZATION);
+                pinned_headers.remove(reqwest_013::header::COOKIE);
+            }
+        }
         let chunk_size = select_chunk_size(budget.cap()).min(DEFAULT_RANGE_CHUNK_SIZE);
         let ring = Arc::new(RangeRingBuffer::new(probe.total_len, budget));
         let (seek_epoch_tx, _) = watch::channel(0u64);
@@ -655,7 +698,7 @@ impl RemoteHttpProxySession {
         let session = Arc::new(Self {
             client,
             url: probe.final_url,
-            headers,
+            headers: pinned_headers,
             content_type: probe.content_type,
             total_len: probe.total_len,
             range_supported: probe.range_supported && probe.total_len > 0,
@@ -692,7 +735,7 @@ impl RemoteHttpProxySession {
     /// Returns `true` if this session has zero active readers and has been idle >= `max_idle_secs`.
     pub fn is_idle_expired(&self, max_idle_secs: u64) -> bool {
         self.active_readers.load(Ordering::Acquire) == 0
-            && now_unix_secs().saturating_sub(self.last_active_unix.load(Ordering::Relaxed))
+            && now_unix_secs().saturating_sub(self.last_active_unix.load(Ordering::Acquire))
                 >= max_idle_secs
     }
 
@@ -714,6 +757,16 @@ impl RemoteHttpProxySession {
 
     pub fn seek_epoch(&self) -> u64 {
         *self.seek_epoch_tx.borrow()
+    }
+
+    /// Returns `true` if cancellation was triggered on this session.
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel.is_cancelled()
+    }
+
+    /// Future that completes when this session is cancelled.
+    pub async fn cancelled(&self) {
+        self.cancel.cancelled().await;
     }
 
     /// Cancels all in-flight lookahead workers immediately (called on session close/unregister).
@@ -777,8 +830,12 @@ impl RemoteHttpProxySession {
     }
 
     fn mark_cooldown(&self, chunk_start: u64) {
+        let now = now_unix_secs();
         if let Ok(mut map) = self.failed_cooldown.lock() {
-            map.insert(chunk_start, now_unix_secs().saturating_add(FAILED_CHUNK_COOLDOWN_SECS));
+            if map.len() > 256 {
+                map.retain(|_, &mut until| until > now);
+            }
+            map.insert(chunk_start, now.saturating_add(FAILED_CHUNK_COOLDOWN_SECS));
         }
     }
 
@@ -842,15 +899,37 @@ impl RemoteHttpProxySession {
 
         let this = Arc::clone(self);
         tokio::spawn(async move {
+            struct InflightGuard {
+                inflight: Arc<Mutex<HashSet<u64>>>,
+                chunk_notify: Arc<Notify>,
+                chunk_start: u64,
+            }
+            impl Drop for InflightGuard {
+                fn drop(&mut self) {
+                    if let Ok(mut set) = self.inflight.lock() {
+                        set.remove(&self.chunk_start);
+                    }
+                    self.chunk_notify.notify_waiters();
+                }
+            }
+            let _inflight_guard = InflightGuard {
+                inflight: Arc::clone(&this.inflight),
+                chunk_notify: Arc::clone(&this.chunk_notify),
+                chunk_start,
+            };
+
             let mut epoch_rx = this.seek_epoch_tx.subscribe();
             let permit = tokio::select! {
                 _ = this.cancel.cancelled() => None,
                 p = this.worker_sem.clone().acquire_owned() => p.ok(),
-                changed = epoch_rx.changed() => {
-                    if !is_pin && changed.is_ok() && *epoch_rx.borrow() != epoch {
+                changed = epoch_rx.changed(), if !is_pin => {
+                    if changed.is_ok() && *epoch_rx.borrow() != epoch {
                         None
                     } else {
-                        this.worker_sem.clone().acquire_owned().await.ok()
+                        tokio::select! {
+                            _ = this.cancel.cancelled() => None,
+                            p = this.worker_sem.clone().acquire_owned() => p.ok(),
+                        }
                     }
                 }
             };
@@ -888,11 +967,6 @@ impl RemoteHttpProxySession {
                 }
             }
             drop(permit);
-
-            if let Ok(mut set) = this.inflight.lock() {
-                set.remove(&chunk_start);
-            }
-            this.chunk_notify.notify_waiters();
         });
     }
 
@@ -916,6 +990,7 @@ impl RemoteHttpProxySession {
                 .and_then(|s| s.trim().parse::<u64>().ok())
                 .unwrap_or(1)
                 .min(MAX_RETRY_AFTER_SECS);
+            drop(resp);
             tokio::select! {
                 _ = self.cancel.cancelled() => {
                     return Err(EngineError::Resolution("Proxy session cancelled".to_string()));
@@ -945,7 +1020,7 @@ impl RemoteHttpProxySession {
             .get(CONTENT_RANGE)
             .and_then(|v| v.to_str().ok())
             .ok_or_else(|| EngineError::Resolution("Upstream 206 missing Content-Range".into()))?;
-        let Some((cr_start, _, _)) = parse_content_range_bounds(cr_header) else {
+        let Some((cr_start, cr_end, cr_total)) = parse_content_range_bounds(cr_header) else {
             return Err(EngineError::Resolution(format!(
                 "Malformed Content-Range header: {cr_header}"
             )));
@@ -955,9 +1030,21 @@ impl RemoteHttpProxySession {
                 "Content-Range start mismatch: requested {start}, got {cr_start}"
             )));
         }
+        if let Some(total) = cr_total {
+            if total != self.total_len {
+                return Err(EngineError::Resolution(format!(
+                    "Content-Range total mismatch: expected {}, got {total}",
+                    self.total_len
+                )));
+            }
+        }
 
-        let expected = end.saturating_sub(start).saturating_add(1) as usize;
-        let mut buf = BytesMut::with_capacity(expected.min(self.chunk_size));
+        let expected = end.saturating_sub(start).saturating_add(1);
+        let body_expected = cr_end
+            .saturating_sub(cr_start)
+            .saturating_add(1)
+            .min(expected) as usize;
+        let mut buf = BytesMut::with_capacity(body_expected.min(self.chunk_size));
         while let Some(chunk) = resp
             .chunk()
             .await
@@ -967,10 +1054,16 @@ impl RemoteHttpProxySession {
                 return Err(EngineError::Resolution("Proxy session cancelled".to_string()));
             }
             buf.extend_from_slice(&chunk);
-            if buf.len() >= expected {
-                buf.truncate(expected);
+            if buf.len() >= body_expected {
+                buf.truncate(body_expected);
                 break;
             }
+        }
+        if body_expected > 0 && buf.len() < body_expected {
+            return Err(EngineError::Resolution(format!(
+                "Upstream 206 truncated: expected {body_expected} bytes, got {}",
+                buf.len()
+            )));
         }
         Ok(buf.freeze())
     }
@@ -980,6 +1073,18 @@ impl RemoteHttpProxySession {
         if offset >= self.total_len || max_len == 0 {
             return Ok(Bytes::new());
         }
+
+        // Fast-path cache hit inside a pinned head/tail region: return directly without bumping
+        // `seek_epoch` or cancelling the main playhead's lookahead prefetch (prevents two-reader
+        // thrashing during MKV Cues / MP4 moov tail probes).
+        if self.ring.is_pinned(offset, max_len) {
+            if let Some(hit) = self.ring.read_at(offset, max_len) {
+                self.last_active_unix
+                    .store(now_unix_secs(), Ordering::Release);
+                return Ok(hit);
+            }
+        }
+
         let epoch = self.record_seek_and_get_epoch(offset);
 
         // Fast-path cache hit: still top up lookahead asynchronously when playing.
@@ -1177,5 +1282,26 @@ mod tests {
 
         assert_eq!(session.record_seek_and_get_epoch(2 * 1024 * 1024), 0);
         assert_eq!(session.record_seek_and_get_epoch(50 * 1024 * 1024 * 1024), 1);
+    }
+
+    #[test]
+    fn content_range_case_insensitive_and_ssrf_guards_ipv4_mapped_ipv6() {
+        assert_eq!(
+            super::parse_content_range_bounds("Bytes 0-1023/2048"),
+            Some((0, 1023, Some(2048)))
+        );
+        let mapped_loopback = url::Url::parse("https://[::ffff:127.0.0.1]:7000/play/x").unwrap();
+        let mapped_meta = url::Url::parse("https://[::ffff:169.254.169.254]/latest").unwrap();
+        let dot_localhost = url::Url::parse("http://localhost.:7000/play/x").unwrap();
+        let cgnat = url::Url::parse("http://100.64.0.1/stream").unwrap();
+        assert!(super::is_loopback_host(&mapped_loopback));
+        assert!(super::is_loopback_host(&dot_localhost));
+        assert!(super::is_private_or_link_local_host(&mapped_meta));
+        assert!(super::is_private_or_link_local_host(&cgnat));
+
+        // Pin budget clamped to <= cap / 2 on small budgets.
+        let small_budget = Arc::new(GlobalBufferBudget::new(2 * 1024 * 1024));
+        let ring = RangeRingBuffer::new(20 * 1024 * 1024 * 1024, small_budget);
+        assert!(ring.head_pin_bytes() + ring.tail_pin_bytes() <= 1024 * 1024);
     }
 }
