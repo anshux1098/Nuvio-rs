@@ -2794,8 +2794,6 @@ dependencies = [
 [[package]]
 name = "librqbit"
 version = "9.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4e35a06e481e854f69141928d067406397b3ad7a47bfdc095bc31325f44f5d13"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -3488,7 +3486,7 @@ dependencies = [
 
 [[package]]
 name = "nuvio-core"
-version = "4.3.0"
+version = "4.3.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -3504,7 +3502,7 @@ dependencies = [
 
 [[package]]
 name = "nuvio-engine"
-version = "4.3.0"
+version = "4.3.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -3530,7 +3528,7 @@ dependencies = [
 
 [[package]]
 name = "nuvio-mobile-ffi"
-version = "4.3.0"
+version = "4.3.1"
 dependencies = [
  "android_logger",
  "async-trait",
@@ -3552,7 +3550,7 @@ dependencies = [
 
 [[package]]
 name = "nuvio-player"
-version = "4.3.0"
+version = "4.3.1"
 dependencies = [
  "async-trait",
  "serde",
@@ -3564,7 +3562,7 @@ dependencies = [
 
 [[package]]
 name = "nuvio-storage"
-version = "4.3.0"
+version = "4.3.1"
 dependencies = [
  "nuvio-core",
  "nuvio-player",
@@ -3578,7 +3576,7 @@ dependencies = [
 
 [[package]]
 name = "nuvio-tauri"
-version = "4.3.0"
+version = "4.3.1"
 dependencies = [
  "async-trait",
  "nuvio-core",
@@ -3602,6 +3600,8 @@ dependencies = [
  "tracing-appender",
  "tracing-subscriber",
  "url",
+ "webview2-com",
+ "windows-core",
 ]
 
 [[package]]

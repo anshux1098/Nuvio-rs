@@ -87,13 +87,13 @@ Think of **Nuvio** as a fast, modern **shell** for your media — inspired by th
 
 ## Download
 
-Grab the latest release (**v4.3.0**) from [**GitHub Releases**](https://github.com/anshux1098/Nuvio-rs/releases/latest):
+Grab the latest release (**v4.3.1**) from [**GitHub Releases**](https://github.com/anshux1098/Nuvio-rs/releases/latest):
 
 | Platform | Recommended Download | Alternative | Notes |
 | --- | --- | --- | --- |
-| **Windows PC (most laptops & desktops)** | [**`Nuvio_4.3.0_x64-setup.exe`**](https://github.com/anshux1098/Nuvio-rs/releases/latest/download/Nuvio_4.3.0_x64-setup.exe) | [**Portable ZIP**](https://github.com/anshux1098/Nuvio-rs/releases/latest/download/Nuvio_4.3.0_x64-portable.zip) | Installer adds Start Menu entry & `stremio://` link support |
-| **Windows ARM64 (Snapdragon X laptops)** | [**`Nuvio_4.3.0_arm64-setup.exe`**](https://github.com/anshux1098/Nuvio-rs/releases/latest/download/Nuvio_4.3.0_arm64-setup.exe) | [**Portable ZIP**](https://github.com/anshux1098/Nuvio-rs/releases/latest/download/Nuvio_4.3.0_arm64-portable.zip) | Native ARM64 build — no emulation needed |
-| **Android TV / Google TV / Fire TV** | [**`NuvioTV_4.3.0.apk`**](https://github.com/anshux1098/Nuvio-rs/releases/latest/download/NuvioTV_4.3.0.apk) | — | Android 8.0+ (`arm64-v8a` & `armeabi-v7a`, 16 KB aligned) |
+| **Windows PC (most laptops & desktops)** | [**`Nuvio_4.3.1_x64-setup.exe`**](https://github.com/anshux1098/Nuvio-rs/releases/latest/download/Nuvio_4.3.1_x64-setup.exe) | [**Portable ZIP**](https://github.com/anshux1098/Nuvio-rs/releases/latest/download/Nuvio_4.3.1_x64-portable.zip) | Installer adds Start Menu entry & `stremio://` link support |
+| **Windows ARM64 (Snapdragon X laptops)** | [**`Nuvio_4.3.1_arm64-setup.exe`**](https://github.com/anshux1098/Nuvio-rs/releases/latest/download/Nuvio_4.3.1_arm64-setup.exe) | [**Portable ZIP**](https://github.com/anshux1098/Nuvio-rs/releases/latest/download/Nuvio_4.3.1_arm64-portable.zip) | Native ARM64 build — no emulation needed |
+| **Android TV / Google TV / Fire TV** | [**`NuvioTV_4.3.1.apk`**](https://github.com/anshux1098/Nuvio-rs/releases/latest/download/NuvioTV_4.3.1.apk) | — | Android 8.0+ (`arm64-v8a` & `armeabi-v7a`, 16 KB aligned) |
 | **Checksums (Windows & Android TV)** | [**`SHA256SUMS.txt`**](https://github.com/anshux1098/Nuvio-rs/releases/latest/download/SHA256SUMS.txt) | [**`NuvioTV-SHA256SUMS.txt`**](https://github.com/anshux1098/Nuvio-rs/releases/latest/download/NuvioTV-SHA256SUMS.txt) | Verify file integrity before installing |
 
 <details>
@@ -101,7 +101,7 @@ Grab the latest release (**v4.3.0**) from [**GitHub Releases**](https://github.c
 
 - **Windows SmartScreen:** Community builds are currently unsigned, so Windows may show *"Windows protected your PC"*. Click **More info → Run anyway** (you can optionally verify the SHA-256 hash against `SHA256SUMS.txt` first).
 - **Installer vs. Portable ZIP:** Pick the **`*-setup.exe`** installer if you want normal installation and `stremio://` links. Pick the **`*-portable.zip`** if you just want to unzip and run `Nuvio.exe` with no install.
-- **Android TV sideloading:** Transfer `NuvioTV_4.3.0.apk` to your TV using **Downloader**, **Send Files to TV**, or `adb install NuvioTV_4.3.0.apk`, allow *Install unknown apps* for that app, and open it. Note that CI APKs are currently debug-signed, so Play Protect may show a standard sideload warning.
+- **Android TV sideloading:** Transfer `NuvioTV_4.3.1.apk` to your TV using **Downloader**, **Send Files to TV**, or `adb install NuvioTV_4.3.1.apk`, allow *Install unknown apps* for that app, and open it. Note that CI APKs are currently debug-signed, so Play Protect may show a standard sideload warning.
 - **Not sure if your PC is x64 or ARM64?** Almost all Intel/AMD Windows PCs are **x64**. Only Snapdragon / ARM laptops need **ARM64**.
 
 </details>
@@ -125,13 +125,23 @@ Grab the latest release (**v4.3.0**) from [**GitHub Releases**](https://github.c
 
 ---
 
-## What's New in v4.3.0
+## What's New in v4.3.1
+
+- **ARM64 `libmpv` Crash Fix:** Switched `demuxer-cache-state` property reads from `"node"` to JSON `"string"` parsing, eliminating the `0xC0000005` crash on Windows ARM64 and restoring accurate live cache telemetry in **Stats for Nerds**.
+- **2×–4× Faster 4K P2P Startup (Multi-Peer Co-op Block Downloading):** Vendored `librqbit` now splits large head-of-line streaming pieces (`≥ 512 KiB`) across multiple peers in `1 MiB` batches with `1s` endgame hedging, strict deadlock-free lock ordering, co-prioritized tail metadata (`Cues`/`moov`), and duplicate-request filtering — cutting `20 GiB` `16 MiB`-piece startup from `33.9 s` → **`14.5 s`** live (`466 ms` tail seek, `0 ms` post-tail resume). Reverted Windows listener to `TcpOnly` to avoid `librqbit-utp` `os error 10054` dispatcher failures.
+- **Massive Idle RAM Reduction (-58% Total Working Set):** Capped WebView2 GPU/JS/disk caches (`--force-gpu-mem-available-mb=64`, `--js-flags=--max-old-space-size=128`, `--disk-cache-size=10485760`), enabled `ICoreWebView2_19::SetMemoryUsageTargetLevel(Low)` when minimized/unfocused, removed full-surface `backdrop-filter: blur(32px)` and full-screen loading blurs, added `contentVisibility: "auto"` on Home shelves, and tuned TMDB backdrops to `w780` — dropping total idle Working Set from **`707 MiB` → `297 MiB`** (`~41 MiB` private Rust backend).
+- **Pre-Release Stability & Security Audit:** Bumped addon stream timeout back to `15s` (so slower local companions never time out early), fixed UTF-8 slicing panic in `p2p.rs`, added concurrent torrent stream cap + `spawn_blocking` disk checks + disk-space guard for `AlreadyManaged` torrents, hardened `range_ring.rs` SSRF/redirect/206 validation and pin fast-path, stopped circuit breaker tripping on `404`/`400`, skipped caching incomplete stream results, and fixed player close/ghost-init edge cases.
+
+<details>
+<summary><strong>Previous release highlights (v4.3.0)</strong></summary>
 
 - **In-Process 8-Worker Parallel 4K HTTP Range Proxy:** Remote non-HLS HTTP(S) 4K streams (including Continue Watching resumes) automatically flow through a bounded-RAM **`64 MiB`** ring buffer with **8 parallel `2 MiB` Range workers**, pinned **MKV head (`2 MiB`) + tail (`2–4 MiB`)** seek windows, **`seek_epoch` rapid-seek cancellation**, strict **`206` Range validation**, SSRF/HTTPS-downgrade redirect protection, `429`/`503` backoff, idle session reaping, and zero-buffer passthrough fallback when upstream doesn't support `Range`.
 - **Zero Double-Buffering for Local Addons:** Loopback/RFC1918 `stremio://` addon links now normalize to `http://` cleanly, `localhost` canonicalizes to `127.0.0.1` at request time (no Windows IPv6 delay), `mpv` automatically shrinks to **`24 / 8 MiB / 10s`** behind local proxies instead of double-buffering, and ephemeral `/play/` / `/hls/` tokens are never stale-cached. Also sends `X-Veloce-Client: nuvio-rs` on loopback addons for seamless companion negotiation.
 - **`4K Direct` Tab, Pinned Picks & Per-Addon Pills:** The title Sources picker now features a dedicated **`4K Direct`** tab, a pinned **`4K Direct Picks`** section above P2P lists (with full `Save ↓`, `External ↗`, and `Pack` parity), and one-click **Addons** filter pills with duplicate-name disambiguation. Deduplication runs **per-addon** so a faster addon never hides another addon's streams.
 - **Faster, Safer 4K P2P:** Desktop peer limit raised to **120** (32 on Android TV), `4s`/`8s` dead-peer timeouts, UPnP TCP listener, **14** fallback trackers, **`1 MiB`** HTTP bridge chunks, **`150 / 50 MiB / 30s`** large-file buffer auto-bump (respecting explicit `LowMemory` mode), **persistent DHT ephemeral-port auto-retry + tracker-only fallback** (fixes Windows Hyper-V `os error 10013`), and a **Win32 free-disk-space preflight guard** before allocating huge 80–90 GB torrents.
 - **Dead-Addon Circuit Breaker & Real Telemetry:** Stream fetch timeout tightened to **`6s`** with a per-addon circuit breaker (2 failures → 60s cooldown so dead addons stop delaying loads), two-tier RAM **`DashMap` SWR cache + singleflight coalescing** (respecting `Cache-Control: no-store`), fast `lavf` probing (`1 MiB` / `1.5s`), Windows `d3d11-flip=yes`, real `demuxer-cache-state` node telemetry, and `PlayerOverlay` proxy-session leak fixes.
+
+</details>
 
 <details>
 <summary><strong>Previous release highlights (v4.2.0)</strong></summary>

@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Nuvio",
-  "version": "4.3.0",
+  "version": "4.3.1",
   "identifier": "com.nuvio.desktop",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -19,7 +19,8 @@
         "minWidth": 1024,
         "minHeight": 640,
         "decorations": false,
-        "transparent": true
+        "transparent": true,
+        "additionalBrowserArgs": "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,Translate,OptimizationHints,MediaRouter --force-gpu-mem-available-mb=64 --js-flags=--max-old-space-size=128 --disk-cache-size=10485760"
       }
     ],
     "security": {
