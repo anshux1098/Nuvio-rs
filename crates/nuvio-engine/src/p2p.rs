@@ -457,15 +457,8 @@ impl TorrentEngine {
             .filter_map(|raw| url::Url::parse(raw).ok())
             .collect();
 
-        let opts = SessionOptions {
-            dht: Some(DhtSessionConfig {
-                bootstrap_addrs: None,
-                port: None,
-                persistence: Some(DhtPersistenceConfig {
-                    config_filename: Some(dir.join("dht.json")),
-                    ..Default::default()
-                }),
-            }),
+        let build_opts = |dht_cfg: Option<DhtSessionConfig>| SessionOptions {
+            dht: dht_cfg,
             fastresume: false,
             persistence: None,
             // Explicitly use standard positioned filesystem I/O (not mmap) to bound virtual/working-set RAM.
@@ -488,18 +481,63 @@ impl TorrentEngine {
                     ..Default::default()
                 }),
             }),
-            trackers: default_trackers,
+            trackers: default_trackers.clone(),
             ..Default::default()
         };
 
-        let session = Session::new_with_opts(dir.clone(), opts)
-            .await
-            .map_err(|e| EngineError::P2p(format!("failed to initialize librqbit session: {e:#}")))?;
+        let dht_with_persistence = |port: Option<u16>| DhtSessionConfig {
+            bootstrap_addrs: None,
+            port,
+            persistence: Some(DhtPersistenceConfig {
+                config_filename: Some(dir.join("dht.json")),
+                ..Default::default()
+            }),
+        };
+
+        let (session, dht_enabled) = match Session::new_with_opts(
+            dir.clone(),
+            build_opts(Some(dht_with_persistence(None))),
+        )
+        .await
+        {
+            Ok(s) => (s, true),
+            Err(first_err) => {
+                // On Windows, Hyper-V/WSL can reserve the previously persisted DHT UDP port
+                // (os error 10013 / PermissionDenied). Retry with port=Some(0) while keeping
+                // the cached dht.json routing table, and fall back to tracker-only if UDP fails.
+                tracing::warn!(
+                    error = %format!("{first_err:#}"),
+                    "[nuvio-p2p] persistent DHT bind failed; retrying with ephemeral UDP port 0"
+                );
+                match Session::new_with_opts(
+                    dir.clone(),
+                    build_opts(Some(dht_with_persistence(Some(0)))),
+                )
+                .await
+                {
+                    Ok(s) => (s, true),
+                    Err(second_err) => {
+                        tracing::warn!(
+                            error = %format!("{second_err:#}"),
+                            "[nuvio-p2p] DHT bind still failed; falling back to tracker-only mode"
+                        );
+                        let s = Session::new_with_opts(dir.clone(), build_opts(None))
+                            .await
+                            .map_err(|e| {
+                                EngineError::P2p(format!(
+                                    "failed to initialize librqbit session: {e:#}"
+                                ))
+                            })?;
+                        (s, false)
+                    }
+                }
+            }
+        };
 
         Ok(Self {
             session,
             cache_dir: dir,
-            dht_enabled: true,
+            dht_enabled,
             metadata_timeout,
             active: Arc::new(RwLock::new(HashMap::new())),
             start_lock: Arc::new(Mutex::new(())),
