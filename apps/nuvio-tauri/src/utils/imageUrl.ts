@@ -3,7 +3,7 @@ export type ImageVariant = "poster" | "still" | "backdrop" | "logo";
 const TMDB_TARGET_WIDTH: Record<ImageVariant, number> = {
   poster: 342,
   still: 780,
-  backdrop: 1280,
+  backdrop: 780,
   logo: 500,
 };
 

@@ -75,7 +75,7 @@ function CalendarSection({
                     className="h-full w-full object-cover"
                   />
                 ) : null}
-                <span className="absolute top-2 left-2 rounded-full bg-black/75 px-2 py-0.5 text-[10px] font-semibold text-white backdrop-blur-md">
+                <span className="absolute top-2 left-2 rounded-full bg-black/80 px-2 py-0.5 text-[10px] font-semibold text-white">
                   {formatDayBadge(ep.released_epoch_ms)}
                 </span>
               </div>

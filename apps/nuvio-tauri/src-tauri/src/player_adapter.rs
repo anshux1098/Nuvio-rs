@@ -657,6 +657,26 @@ fn process_memory_mib() -> Option<(f64, f64)> {
     None
 }
 
+fn parse_demuxer_cache_state_bytes(raw: &Value) -> (u64, u64) {
+    let parsed_owned;
+    let obj = match raw {
+        Value::String(json_str) => match serde_json::from_str::<Value>(json_str) {
+            Ok(v) => {
+                parsed_owned = v;
+                &parsed_owned
+            }
+            Err(_) => return (0, 0),
+        },
+        other => other,
+    };
+    let read_u64 = |key: &str| -> u64 {
+        obj.get(key)
+            .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f.max(0.0) as u64)))
+            .unwrap_or(0)
+    };
+    (read_u64("total-bytes"), read_u64("fw-bytes"))
+}
+
 async fn log_playback_telemetry<R: Runtime>(app: &AppHandle<R>) {
     let app_clone = app.clone();
     let Ok((vo, hwdec, width, height, total_bytes, fw_bytes, cache_dur)) = run_mpv_blocking(move || {
@@ -686,25 +706,16 @@ async fn log_playback_telemetry<R: Runtime>(app: &AppHandle<R>) {
         let hwdec = get_str("hwdec-current", "none");
         let width = get_i64("video-params/w");
         let height = get_i64("video-params/h");
-        // `demuxer-cache-state` is an MPV_FORMAT_NODE map, not scalar sub-properties.
+        // Query `demuxer-cache-state` as JSON `"string"` instead of `"node"`: ARM64
+        // `libmpv-wrapper.dll` faults with 0xC0000005 when marshaling MPV_FORMAT_NODE maps.
         let (total_bytes, fw_bytes) = mpv
             .get_property(
                 "demuxer-cache-state".to_string(),
-                "node".to_string(),
+                "string".to_string(),
                 MAIN_WINDOW_LABEL,
             )
             .ok()
-            .map(|node| {
-                let total = node
-                    .get("total-bytes")
-                    .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f.max(0.0) as u64)))
-                    .unwrap_or(0);
-                let fw = node
-                    .get("fw-bytes")
-                    .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f.max(0.0) as u64)))
-                    .unwrap_or(0);
-                (total, fw)
-            })
+            .map(|raw| parse_demuxer_cache_state_bytes(&raw))
             .unwrap_or((0, 0));
         let cache_dur = get_f64("demuxer-cache-duration").max(0.0);
 
@@ -897,19 +908,16 @@ async fn query_snapshot<R: Runtime>(
             } else {
                 get_f64("container-fps", 0.0)
             };
-            let cache_total_bytes = mpv
+            let (cache_total_u64, _) = mpv
                 .get_property(
                     "demuxer-cache-state".to_string(),
-                    "node".to_string(),
+                    "string".to_string(),
                     MAIN_WINDOW_LABEL,
                 )
                 .ok()
-                .and_then(|node| {
-                    node.get("total-bytes")
-                        .and_then(|v| v.as_f64().or_else(|| v.as_u64().map(|u| u as f64)))
-                })
-                .filter(|v| v.is_finite() && *v >= 0.0)
-                .unwrap_or(0.0);
+                .map(|raw| parse_demuxer_cache_state_bytes(&raw))
+                .unwrap_or((0, 0));
+            let cache_total_bytes = cache_total_u64 as f64;
             Some(PlaybackStats {
                 video_codec: get_str("video-codec").or_else(|| get_str("video-format")),
                 width: get_i64("video-params/w"),
@@ -1005,7 +1013,17 @@ pub async fn player_command<R: Runtime>(
     match &mut command {
         PlayerCommand::LoadUrl { url, .. } => {
             *url = validate_playable_url(url)?;
-            ensure_initialized_locked(&app, &state, None).await?;
+            if !state.is_initialized() {
+                return Err(PlayerErrorPayload {
+                    code: "MPV_NOT_INITIALIZED".to_string(),
+                    message: state.last_error().unwrap_or_else(|| {
+                        "Player is not initialized. Initialize libmpv before loading a stream."
+                            .to_string()
+                    }),
+                    detail: "no active mpv instance".to_string(),
+                    dll_search_paths: resolve_dll_search_paths(),
+                });
+            }
         }
         PlayerCommand::AddExternalSubtitle { url, .. } => {
             *url = validate_playable_url(url)?;
@@ -1065,15 +1083,16 @@ pub async fn player_command<R: Runtime>(
         }
     }
     let current_aspect = state.aspect_mode();
-    let (launch_cfg_for_buffer, p2p_file_len_for_buffer) = if is_load_url {
-        let cfg = resolve_saved_launch_config(&app).await;
-        let p2p_len = match app.try_state::<AppState>() {
-            Some(s) => s.active_p2p_file_len().await,
-            None => None,
-        };
-        (Some(cfg), p2p_len)
-    } else {
-        (None, None)
+    let (launch_cfg_for_buffer, is_own_p2p_bridge, p2p_file_len_for_buffer) = match &command {
+        PlayerCommand::LoadUrl { url, .. } => {
+            let cfg = resolve_saved_launch_config(&app).await;
+            let (is_own, p2p_len) = match app.try_state::<AppState>() {
+                Some(s) => s.p2p_file_len_for_bridge_url(url).await,
+                None => (false, None),
+            };
+            (Some(cfg), is_own, p2p_len)
+        }
+        _ => (None, false, None),
     };
 
     let cmd_res = run_mpv_blocking(move || {
@@ -1114,11 +1133,7 @@ pub async fn player_command<R: Runtime>(
                     })
                     .unwrap_or_else(|_| "<invalid-url>".to_string());
                 let is_loopback = nuvio_player::config::is_loopback_stream_url(&url);
-                let is_p2p_bridge = is_loopback
-                    && p2p_file_len_for_buffer.is_some()
-                    && url.contains("/stream/")
-                    && !url.contains("/stream/local-")
-                    && !url.contains("/stream/offline-");
+                let is_p2p_bridge = is_own_p2p_bridge;
                 let effective_size = if is_p2p_bridge {
                     video_size_bytes.or(p2p_file_len_for_buffer)
                 } else {
@@ -1153,18 +1168,25 @@ pub async fn player_command<R: Runtime>(
                 );
                 let (keepaspect, panscan) = current_aspect.mpv_properties();
                 let header_list = validated_headers.unwrap_or_default();
+                let clear_headers = || {
+                    for op in plan_mpv_header_ops(&[], !header_list.is_empty() || had_custom_headers) {
+                        if let MpvHeaderOp::SetStringProp(prop, val) = op {
+                            let _ = set_prop(prop, &json!(val));
+                        }
+                    }
+                };
                 for op in plan_mpv_header_ops(&header_list, had_custom_headers) {
-                    match op {
-                        MpvHeaderOp::SetStringProp(prop, val) => {
-                            set_prop(prop, &json!(val))?;
-                        }
-                        MpvHeaderOp::AppendHeaderField(header) => {
-                            mpv.command(
-                                "change-list",
-                                &vec![json!("http-header-fields"), json!("append"), json!(header)],
-                                MAIN_WINDOW_LABEL,
-                            )?;
-                        }
+                    let step_res = match op {
+                        MpvHeaderOp::SetStringProp(prop, val) => set_prop(prop, &json!(val)),
+                        MpvHeaderOp::AppendHeaderField(header) => mpv.command(
+                            "change-list",
+                            &vec![json!("http-header-fields"), json!("append"), json!(header)],
+                            MAIN_WINDOW_LABEL,
+                        ),
+                    };
+                    if let Err(err) = step_res {
+                        clear_headers();
+                        return Err(err);
                     }
                 }
                 set_prop("keepaspect", &json!(keepaspect))?;
@@ -1177,11 +1199,7 @@ pub async fn player_command<R: Runtime>(
                 );
                 if let Err(err) = res {
                     tracing::warn!("[nuvio-player] mpv loadfile failed for {sanitized_target}: {err:?}");
-                    for op in plan_mpv_header_ops(&[], !header_list.is_empty() || had_custom_headers) {
-                        if let MpvHeaderOp::SetStringProp(prop, val) = op {
-                            let _ = set_prop(prop, &json!(val));
-                        }
-                    }
+                    clear_headers();
                     return Err(err);
                 }
                 set_prop("pause", &json!(false))?;
@@ -1373,10 +1391,10 @@ pub async fn destroy_player_if_initialized<R: Runtime>(
     if !state.is_initialized() {
         return Ok(());
     }
+    state.set_initialized(false);
 
     let app_clone = app.clone();
     let destroy_res = run_mpv_blocking(move || app_clone.mpv().destroy(MAIN_WINDOW_LABEL)).await;
-    state.set_initialized(false);
     if let Some(smtc) = app.try_state::<SmtcController>() {
         smtc.clear();
     }
@@ -1804,5 +1822,20 @@ mod tests {
                 MpvHeaderOp::AppendHeaderField("Authorization: Bearer tok123".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn parses_demuxer_cache_state_json_string() {
+        use super::parse_demuxer_cache_state_bytes;
+        use serde_json::{json, Value};
+
+        let raw = json!(r#"{"cache-duration":1.0,"total-bytes":4632800,"fw-bytes":1048576}"#);
+        assert_eq!(parse_demuxer_cache_state_bytes(&raw), (4_632_800, 1_048_576));
+
+        let obj = json!({"total-bytes": 2048.0, "fw-bytes": 512});
+        assert_eq!(parse_demuxer_cache_state_bytes(&obj), (2048, 512));
+
+        assert_eq!(parse_demuxer_cache_state_bytes(&json!("not-json")), (0, 0));
+        assert_eq!(parse_demuxer_cache_state_bytes(&Value::Null), (0, 0));
     }
 }

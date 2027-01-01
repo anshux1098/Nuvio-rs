@@ -78,7 +78,7 @@ function LibraryCard({
           )}
           {showProgressBar && progressEntry && (
             <>
-              <span className="pointer-events-none absolute top-2 right-2 rounded-full bg-black/75 px-2 py-0.5 font-mono text-[10px] font-medium text-white/95 backdrop-blur-md">
+              <span className="pointer-events-none absolute top-2 right-2 rounded-full bg-black/80 px-2 py-0.5 font-mono text-[10px] font-medium text-white/95">
                 {progressEntry.season_number != null && progressEntry.episode_number != null
                   ? `S${progressEntry.season_number}E${progressEntry.episode_number}`
                   : `${Math.round(progressEntry.progress_percent)}%`}

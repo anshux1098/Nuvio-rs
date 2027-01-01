@@ -846,11 +846,11 @@ export function PlayerOverlay({
   }, [sendCommand, showToast]);
 
   const attemptFallbackStream = useCallback(
-    async (errPayload: PlayerErrorPayload) => {
+    async (errPayload: PlayerErrorPayload, manual = false) => {
       if (
         fallbackInFlightRef.current ||
         !onReplaceTarget ||
-        snapshotRef.current.duration_sec > 0
+        (!manual && snapshotRef.current.duration_sec > 0)
       ) {
         setPlayerError(errPayload);
         return;
@@ -1103,7 +1103,13 @@ export function PlayerOverlay({
           const fn = await listen<PlayerSnapshot>("player://snapshot", (event) => {
             if (!mounted) return;
             if (loadingNewStreamRef.current) {
-              if (event.payload.duration_sec === 0) {
+              if (
+                event.payload.duration_sec === 0 ||
+                (event.payload.duration_sec > 0 && event.payload.position_sec > 0)
+              ) {
+                if (event.payload.duration_sec > 0 && event.payload.position_sec > 0) {
+                  loadingNewStreamRef.current = false;
+                }
                 setSnapshot(event.payload);
               }
               return;
@@ -2970,10 +2976,10 @@ export function PlayerOverlay({
             <img
               src={targetBackdrop ?? targetPoster ?? undefined}
               alt=""
-              className="pointer-events-none absolute inset-0 h-full w-full object-cover opacity-15 blur-3xl"
+              className="pointer-events-none absolute inset-0 h-full w-full object-cover opacity-15"
             />
           )}
-          <div className="pointer-events-none absolute inset-0 bg-[#08090C]/75" />
+          <div className="pointer-events-none absolute inset-0 bg-[radial-gradient(circle_at_center,rgba(8,9,12,0.55)_0%,rgba(8,9,12,0.92)_75%,#08090C_100%)]" />
           <div className="relative z-10 flex max-w-md flex-col items-center gap-4 px-6 text-center">
             <div className="flex h-16 w-16 items-center justify-center rounded-full bg-white/10 text-2xl ring-1 ring-white/20">
               🎧
@@ -3009,10 +3015,10 @@ export function PlayerOverlay({
             <img
               src={targetBackdrop ?? targetPoster ?? undefined}
               alt=""
-              className="absolute inset-0 h-full w-full object-cover opacity-25 blur-2xl"
+              className="absolute inset-0 h-full w-full object-cover opacity-20"
             />
           )}
-          <div className="absolute inset-0 bg-[#08090C]/70" />
+          <div className="absolute inset-0 bg-[radial-gradient(circle_at_center,rgba(8,9,12,0.5)_0%,rgba(8,9,12,0.92)_72%,#08090C_100%)]" />
           <div className="relative z-10 flex flex-col items-center gap-4 px-6 text-center">
             <div className="h-9 w-9 animate-spin rounded-full border-2 border-white/20 border-t-white" />
             <div>
@@ -3249,7 +3255,7 @@ export function PlayerOverlay({
                   onClick={() => {
                     const err = playerError;
                     setPlayerError(null);
-                    void attemptFallbackStream(err);
+                    void attemptFallbackStream(err, true);
                   }}
                   className="rounded-full bg-white px-3.5 py-1.5 text-xs font-semibold text-[#08090C] transition hover:bg-white/90"
                 >
@@ -3326,7 +3332,9 @@ export function PlayerOverlay({
               <dt className="text-white/50">Audio</dt>
               <dd className="truncate">
                 {snapshot.stats.audio_codec ?? "—"}
-                {snapshot.stats.audio_channels ? ` (${snapshot.stats.audio_channels}ch)` : ""}
+                {snapshot.stats.audio_channels
+                  ? ` (${snapshot.stats.audio_channels}${/^\d+$/.test(snapshot.stats.audio_channels) ? "ch" : ""})`
+                  : ""}
               </dd>
               <dt className="text-white/50">Cache</dt>
               <dd>
@@ -4817,7 +4825,7 @@ export function PlayerOverlay({
               {hoverPreview && hasDuration && (
                 <div
                   role="tooltip"
-                  className="pointer-events-none absolute bottom-full z-30 mb-3 -translate-x-1/2 rounded-xl border border-white/15 bg-[#0E1016]/90 px-2.5 py-1.5 text-center shadow-2xl backdrop-blur-xl"
+                  className="pointer-events-none absolute bottom-full z-30 mb-3 -translate-x-1/2 rounded-xl border border-white/15 bg-[#0E1016]/95 px-2.5 py-1.5 text-center shadow-2xl"
                   style={{ left: `${hoverTooltipLeftPct}%` }}
                 >
                   <div className="font-mono text-[11px] font-semibold text-white tabular-nums">
@@ -5188,7 +5196,7 @@ export function PlayerOverlay({
           aria-modal="true"
           aria-label="Keyboard Shortcuts"
           onClick={() => setShowShortcuts(false)}
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-6 backdrop-blur-sm"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-6"
         >
           <div
             onClick={(e) => e.stopPropagation()}

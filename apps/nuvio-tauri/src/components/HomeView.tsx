@@ -164,7 +164,7 @@ function UpNextCard({ entry, onResume, onProgressChanged }: UpNextCardProps) {
             type="button"
             onClick={(e) => void handleMarkWatched(e)}
             title="Mark Watched"
-            className="rounded-full bg-black/70 px-2 py-1 text-[10px] font-medium text-white backdrop-blur-md hover:bg-emerald-500/80"
+            className="rounded-full bg-black/80 px-2 py-1 text-[10px] font-medium text-white hover:bg-emerald-500/85"
           >
             ✓
           </button>
@@ -172,7 +172,7 @@ function UpNextCard({ entry, onResume, onProgressChanged }: UpNextCardProps) {
             type="button"
             onClick={(e) => void handleRemove(e)}
             title="Remove from Continue Watching"
-            className="rounded-full bg-black/70 px-2 py-1 text-[10px] font-medium text-white backdrop-blur-md hover:bg-red-500/80"
+            className="rounded-full bg-black/80 px-2 py-1 text-[10px] font-medium text-white hover:bg-red-500/85"
           >
             ×
           </button>
@@ -192,7 +192,7 @@ function UpNextCard({ entry, onResume, onProgressChanged }: UpNextCardProps) {
             </p>
           </div>
           {remainingLabel && (
-            <span className="shrink-0 rounded-full bg-black/60 px-2 py-0.5 text-[10px] font-medium text-white/90 backdrop-blur-md">
+            <span className="shrink-0 rounded-full bg-black/80 px-2 py-0.5 text-[10px] font-medium text-white/90">
               {remainingLabel}
             </span>
           )}
@@ -304,7 +304,11 @@ function VirtualizedPosterShelf({
   const windowedItems = isNearViewport ? items.slice(clampedStart, clampedEnd) : [];
 
   return (
-    <section ref={sectionRef} className="group/shelf relative">
+    <section
+      ref={sectionRef}
+      className="group/shelf relative"
+      style={{ contentVisibility: "auto", containIntrinsicSize: "auto 320px" }}
+    >
       <div className="mb-4 flex items-baseline justify-between px-10">
         <div className="flex items-baseline gap-2.5">
           <h2 className="text-[20px] font-semibold tracking-[-0.015em] text-[#F5F5F7]">
@@ -410,7 +414,10 @@ function ShelfRow({ title, subtitle, children, trailing }: ShelfRowProps) {
   };
 
   return (
-    <section className="group/shelf relative">
+    <section
+      className="group/shelf relative"
+      style={{ contentVisibility: "auto", containIntrinsicSize: "auto 320px" }}
+    >
       <div className="mb-4 flex items-baseline justify-between px-10">
         <div className="flex items-baseline gap-2.5">
           <h2 className="text-[20px] font-semibold tracking-[-0.015em] text-[#F5F5F7]">

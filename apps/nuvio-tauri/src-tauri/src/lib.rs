@@ -73,6 +73,33 @@ where
     });
 }
 
+#[cfg(windows)]
+fn set_webview_memory_usage_low(window: &tauri::Window, low: bool) {
+    let Some(webview) = window.app_handle().get_webview_window(window.label()) else {
+        return;
+    };
+    let _ = webview.with_webview(move |platform_webview| {
+        use webview2_com::Microsoft::Web::WebView2::Win32::{
+            ICoreWebView2_19, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+        };
+        use windows_core::Interface;
+
+        let level = if low {
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+        } else {
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+        };
+        unsafe {
+            if let Ok(core) = platform_webview.controller().CoreWebView2() {
+                if let Ok(core19) = core.cast::<ICoreWebView2_19>() {
+                    let _ = core19.SetMemoryUsageTargetLevel(level);
+                }
+            }
+        }
+    });
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app = tauri::Builder::default()
@@ -143,8 +170,8 @@ pub fn run() {
 
             Ok(())
         })
-        .on_window_event(|window, event| {
-            if let tauri::WindowEvent::CloseRequested { .. } = event {
+        .on_window_event(|window, event| match event {
+            tauri::WindowEvent::CloseRequested { .. } => {
                 if !try_claim_shutdown() {
                     return;
                 }
@@ -157,6 +184,16 @@ pub fn run() {
                     app_handle.state::<AppState>().shutdown().await;
                 });
             }
+            #[cfg(windows)]
+            tauri::WindowEvent::Focused(focused) => {
+                let minimized = window.is_minimized().unwrap_or(false);
+                set_webview_memory_usage_low(window, minimized || !focused);
+            }
+            #[cfg(windows)]
+            tauri::WindowEvent::Resized(_) if window.is_minimized().unwrap_or(false) => {
+                set_webview_memory_usage_low(window, true);
+            }
+            _ => {}
         })
         .invoke_handler(tauri::generate_handler![
             health_check,

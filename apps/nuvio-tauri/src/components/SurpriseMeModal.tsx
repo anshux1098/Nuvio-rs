@@ -63,7 +63,7 @@ export function SurpriseMeModal({
       role="dialog"
       aria-modal="true"
       aria-label="Surprise Me Pick"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/82 p-8 backdrop-blur-xl"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/88 p-8"
       onClick={onClose}
     >
       <div

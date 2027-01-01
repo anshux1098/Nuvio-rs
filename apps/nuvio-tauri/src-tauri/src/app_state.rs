@@ -661,6 +661,28 @@ impl AppState {
         rt.engine.max_active_file_len().await
     }
 
+    /// If `url` points at this app's own `LocalHttpBridge` `/stream/<session_id>` endpoint
+    /// (excluding `/stream/local-*` and `/stream/offline-*`), returns `(true, exact_file_len)`.
+    pub async fn p2p_file_len_for_bridge_url(&self, url: &str) -> (bool, Option<u64>) {
+        let guard = self.p2p_runtime.lock().await;
+        let Some(ref rt) = *guard else {
+            return (false, None);
+        };
+        let prefix = format!("{}/stream/", rt.bridge.base_url());
+        let Some(rest) = url.strip_prefix(&prefix) else {
+            return (false, None);
+        };
+        let session_id = rest.split(['?', '#', '/']).next().unwrap_or("");
+        if session_id.is_empty()
+            || session_id.starts_with("local-")
+            || session_id.starts_with("offline-")
+        {
+            return (false, None);
+        }
+        let len = rt.engine.file_len_for_session(session_id).await;
+        (len.is_some(), len)
+    }
+
     /// Stops active P2P torrent sessions, downloads, and Watch Party sockets on exit.
     pub async fn shutdown(&self) {
         self.download_engine.cancel_all().await;
@@ -1428,6 +1450,9 @@ pub async fn stream_link_cache_set(
     state: State<'_, AppState>,
     entry: UpsertCachedStreamLink,
 ) -> Result<CachedStreamLink, String> {
+    if nuvio_player::config::is_loopback_stream_url(&entry.url) {
+        return Err("Loopback proxy URLs are ephemeral and cannot be cached.".to_string());
+    }
     let profile_index = state.active_profile_index().await?;
     StreamLinkCacheRepository::new(state.db.clone())
         .upsert(profile_index, entry, None)

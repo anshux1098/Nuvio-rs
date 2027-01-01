@@ -63,7 +63,7 @@ export function SearchView({ onOpenDetail }: SearchViewProps) {
           onChange={(e) => setQuery(e.target.value)}
           placeholder="Movies, TV shows, anime..."
           autoFocus
-          className="mt-5 w-full max-w-2xl rounded-full border border-white/[0.12] bg-white/[0.06] px-5 py-3 text-sm text-white placeholder-white/40 backdrop-blur-xl outline-none transition focus:border-[#0A84FF] focus:bg-white/[0.09]"
+          className="mt-5 w-full max-w-2xl rounded-full border border-white/[0.12] bg-[#161922]/95 px-5 py-3 text-sm text-white placeholder-white/40 outline-none transition focus:border-[#0A84FF] focus:bg-[#1C202B]"
         />
       </div>
 

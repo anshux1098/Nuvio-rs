@@ -130,7 +130,7 @@ export function Titlebar({
       data-tauri-drag-region
       className={`fixed inset-x-0 top-0 z-40 flex h-[38px] items-center justify-between pl-4 pr-0 transition-all duration-300 ${
         scrolled
-          ? "border-b border-white/[0.1] bg-[#12141A]/75 backdrop-blur-2xl"
+          ? "border-b border-white/[0.1] bg-[#12141A]/95"
           : "border-b border-transparent bg-gradient-to-b from-black/55 to-transparent"
       }`}
     >
@@ -277,7 +277,7 @@ export function Titlebar({
             <button
               type="button"
               onClick={() => setProfileMenuOpen((v) => !v)}
-              className="flex items-center gap-2 rounded-full border border-white/[0.12] bg-white/[0.08] py-0.5 pl-1 pr-2.5 text-xs font-medium text-white/90 backdrop-blur-xl transition hover:bg-white/[0.15]"
+              className="flex items-center gap-2 rounded-full border border-white/[0.12] bg-[#1A1D26]/95 py-0.5 pl-1 pr-2.5 text-xs font-medium text-white/90 transition hover:bg-white/[0.15]"
               aria-label="Switch profile"
             >
               <span

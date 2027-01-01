@@ -327,7 +327,7 @@ export function CommandPalette({
       aria-modal="true"
       aria-label="Command Palette"
       onClick={onClose}
-      className="fixed inset-0 z-[60] flex items-start justify-center bg-black/60 px-4 pt-[14vh] backdrop-blur-sm"
+      className="fixed inset-0 z-[60] flex items-start justify-center bg-black/75 px-4 pt-[14vh]"
     >
       <div
         onClick={(e) => e.stopPropagation()}

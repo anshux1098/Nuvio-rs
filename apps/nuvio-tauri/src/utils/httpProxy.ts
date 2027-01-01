@@ -24,12 +24,21 @@ export interface PreparedHttpPlayback {
 export function isEphemeralLoopbackProxyUrl(rawUrl: string): boolean {
   try {
     const parsed = new URL(rawUrl.trim());
-    const host = parsed.hostname.toLowerCase();
+    const host = parsed.hostname.toLowerCase().replace(/\.+$/, "");
     const isLoopback =
-      host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "[::1]";
+      host === "localhost" ||
+      host === "0.0.0.0" ||
+      host === "::1" ||
+      host === "[::1]" ||
+      /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host);
     if (!isLoopback) return false;
     const p = parsed.pathname.toLowerCase();
-    return p.startsWith("/play/") || p.startsWith("/hls/") || p.startsWith("/proxy/");
+    return (
+      p.startsWith("/play/") ||
+      p.startsWith("/hls/") ||
+      p.startsWith("/proxy/") ||
+      p.startsWith("/stream/")
+    );
   } catch {
     return false;
   }

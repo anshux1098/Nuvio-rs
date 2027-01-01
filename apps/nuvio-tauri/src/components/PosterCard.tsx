@@ -161,7 +161,7 @@ export const PosterCard = memo(function PosterCard({
             )}
 
             {item.imdbRating && (
-              <span className="absolute top-2.5 right-2.5 rounded-full bg-black/65 px-2 py-0.5 text-[10px] font-semibold text-white/95 backdrop-blur-md">
+              <span className="absolute top-2.5 right-2.5 rounded-full bg-black/80 px-2 py-0.5 text-[10px] font-semibold text-white/95">
                 ★ {item.imdbRating}
               </span>
             )}

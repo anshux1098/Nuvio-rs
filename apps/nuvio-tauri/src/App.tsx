@@ -1118,7 +1118,7 @@ export function App() {
       </div>
 
       {dragOverlayActive && (
-        <div className="pointer-events-none fixed inset-0 z-[70] flex items-center justify-center bg-black/75 backdrop-blur-md">
+        <div className="pointer-events-none fixed inset-0 z-[70] flex items-center justify-center bg-black/85">
           <div className="apple-glass rounded-3xl border border-[#0A84FF]/60 px-10 py-8 text-center shadow-2xl">
             <p className="text-lg font-semibold text-white">Drop Media File to Play</p>
             <p className="mt-1 text-xs text-white/65">

@@ -96,7 +96,7 @@ function EpisodeCard({
           </div>
         )}
         {hideSpoiler && (
-          <span className="pointer-events-none absolute top-2.5 left-2.5 rounded-full bg-black/65 px-2.5 py-0.5 text-[10px] font-medium text-white/75 backdrop-blur-md">
+          <span className="pointer-events-none absolute top-2.5 left-2.5 rounded-full bg-black/80 px-2.5 py-0.5 text-[10px] font-medium text-white/75">
             Spoiler Hidden
           </span>
         )}
@@ -105,15 +105,15 @@ function EpisodeCard({
         <button
           type="button"
           onClick={onToggleWatched}
-          className={`absolute top-2.5 right-2.5 z-10 rounded-full px-2.5 py-0.5 text-[10px] font-semibold backdrop-blur-md transition ${
+          className={`absolute top-2.5 right-2.5 z-10 rounded-full px-2.5 py-0.5 text-[10px] font-semibold transition ${
             isWatched
-              ? "bg-emerald-500/85 text-white"
-              : "bg-black/65 text-white/80 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 hover:bg-white hover:text-[#08090C]"
+              ? "bg-emerald-500/90 text-white"
+              : "bg-black/80 text-white/80 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 hover:bg-white hover:text-[#08090C]"
           }`}
         >
           {isWatched ? "✓ Watched" : "Mark Watched"}
         </button>
-        <span className="absolute bottom-2.5 left-3 rounded-full bg-black/60 px-2 py-0.5 text-[10px] font-semibold text-white/90 backdrop-blur-md">
+        <span className="absolute bottom-2.5 left-3 rounded-full bg-black/80 px-2 py-0.5 text-[10px] font-semibold text-white/90">
           EP {ep.episode ?? 0}
         </span>
         {ep.runtimeMinutes != null && (
@@ -409,6 +409,7 @@ export function DetailView({
   const [streamError, setStreamError] = useState<string | null>(null);
   const [streamNotice, setStreamNotice] = useState<string | null>(null);
   const [p2pStartingTitle, setP2pStartingTitle] = useState<string | null>(null);
+  const httpStartingRef = useRef(false);
   const [streamTab, setStreamTab] = useState<StreamTabFilter>("all");
   const [activeChips, setActiveChips] = useState<StreamChipFilter[]>([]);
   const [activeAddonFilter, setActiveAddonFilter] = useState<string>("all");
@@ -1055,6 +1056,7 @@ export function DetailView({
     setStreamNotice(null);
     setStreamError(null);
 
+    let startedP2pSessionId: string | null = null;
     try {
       let launchUrl = classified.playableUrl;
       if (!launchUrl && classified.kind === "p2p") {
@@ -1075,6 +1077,7 @@ export function DetailView({
           fileMustInclude:
             stream.fileMustInclude ?? stream.behaviorHints?.filename ?? null,
         });
+        startedP2pSessionId = p2p.session_id;
         setP2pStartingTitle(null);
         launchUrl = p2p.stream_url;
       }
@@ -1091,6 +1094,9 @@ export function DetailView({
           : meta.name,
       });
     } catch (err) {
+      if (startedP2pSessionId) {
+        void invoke("engine_stop_session", { sessionId: startedP2pSessionId }).catch(() => {});
+      }
       setP2pStartingTitle(null);
       setStreamError(
         typeof err === "string" ? err : "Failed to launch external player"
@@ -1241,13 +1247,20 @@ export function DetailView({
       }).catch(() => {});
     }
 
-    const rawVideoSize =
-      stream.behaviorHints?.videoSize ?? stream.score?.size_bytes ?? null;
-    const prepared = await prepareHttpStreamForPlayback(
-      classified.playableUrl,
-      requestHeaders,
-      rawVideoSize
-    );
+    if (httpStartingRef.current) return;
+    httpStartingRef.current = true;
+    let prepared: Awaited<ReturnType<typeof prepareHttpStreamForPlayback>>;
+    try {
+      const rawVideoSize =
+        stream.behaviorHints?.videoSize ?? stream.score?.size_bytes ?? null;
+      prepared = await prepareHttpStreamForPlayback(
+        classified.playableUrl,
+        requestHeaders,
+        rawVideoSize
+      );
+    } finally {
+      httpStartingRef.current = false;
+    }
 
     setInstantCurtainActive(false);
     onPlayTarget({
@@ -2047,7 +2060,7 @@ export function DetailView({
           aria-modal="true"
           aria-label={`Trailer: ${activeTrailer.name}`}
           onClick={() => setActiveTrailer(null)}
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-6 backdrop-blur-xl"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/85 p-6"
         >
           <div
             onClick={(e) => e.stopPropagation()}
@@ -2147,14 +2160,17 @@ export function DetailView({
           role="dialog"
           aria-modal="true"
           aria-label="Resolving Stream"
-          className="fixed inset-0 z-50 flex flex-col items-center justify-center bg-[#08090C]/95 p-8 text-center backdrop-blur-2xl"
+          className="fixed inset-0 z-50 flex flex-col items-center justify-center bg-[#08090C]/96 p-8 text-center"
         >
           {backdropUrl && (
-            <img
-              src={backdropUrl}
-              alt=""
-              className="pointer-events-none absolute inset-0 h-full w-full object-cover opacity-25 blur-2xl"
-            />
+            <>
+              <img
+                src={backdropUrl}
+                alt=""
+                className="pointer-events-none absolute inset-0 h-full w-full object-cover opacity-20"
+              />
+              <div className="pointer-events-none absolute inset-0 bg-[radial-gradient(circle_at_center,rgba(8,9,12,0.45)_0%,rgba(8,9,12,0.92)_75%,#08090C_100%)]" />
+            </>
           )}
           <div className="relative z-10 flex max-w-lg flex-col items-center gap-5">
             {logoUrl ? (
@@ -2190,7 +2206,7 @@ export function DetailView({
           role="dialog"
           aria-modal="true"
           aria-label="Title Info"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-8 backdrop-blur-xl"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/85 p-8"
           onClick={() => setInfoModalOpen(false)}
         >
           <div
