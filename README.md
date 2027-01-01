@@ -87,13 +87,13 @@ Think of **Nuvio** as a fast, modern **shell** for your media — inspired by th
 
 ## Download
 
-Grab the latest release (**v4.2.0**) from [**GitHub Releases**](https://github.com/anshux1098/Nuvio-rs/releases/latest):
+Grab the latest release (**v4.3.0**) from [**GitHub Releases**](https://github.com/anshux1098/Nuvio-rs/releases/latest):
 
 | Platform | Recommended Download | Alternative | Notes |
 | --- | --- | --- | --- |
-| **Windows PC (most laptops & desktops)** | [**`Nuvio_4.2.0_x64-setup.exe`**](https://github.com/anshux1098/Nuvio-rs/releases/latest/download/Nuvio_4.2.0_x64-setup.exe) | [**Portable ZIP**](https://github.com/anshux1098/Nuvio-rs/releases/latest/download/Nuvio_4.2.0_x64-portable.zip) | Installer adds Start Menu entry & `stremio://` link support |
-| **Windows ARM64 (Snapdragon X laptops)** | [**`Nuvio_4.2.0_arm64-setup.exe`**](https://github.com/anshux1098/Nuvio-rs/releases/latest/download/Nuvio_4.2.0_arm64-setup.exe) | [**Portable ZIP**](https://github.com/anshux1098/Nuvio-rs/releases/latest/download/Nuvio_4.2.0_arm64-portable.zip) | Native ARM64 build — no emulation needed |
-| **Android TV / Google TV / Fire TV** | [**`NuvioTV_4.2.0.apk`**](https://github.com/anshux1098/Nuvio-rs/releases/latest/download/NuvioTV_4.2.0.apk) | — | Android 8.0+ (`arm64-v8a` & `armeabi-v7a`, 16 KB aligned) |
+| **Windows PC (most laptops & desktops)** | [**`Nuvio_4.3.0_x64-setup.exe`**](https://github.com/anshux1098/Nuvio-rs/releases/latest/download/Nuvio_4.3.0_x64-setup.exe) | [**Portable ZIP**](https://github.com/anshux1098/Nuvio-rs/releases/latest/download/Nuvio_4.3.0_x64-portable.zip) | Installer adds Start Menu entry & `stremio://` link support |
+| **Windows ARM64 (Snapdragon X laptops)** | [**`Nuvio_4.3.0_arm64-setup.exe`**](https://github.com/anshux1098/Nuvio-rs/releases/latest/download/Nuvio_4.3.0_arm64-setup.exe) | [**Portable ZIP**](https://github.com/anshux1098/Nuvio-rs/releases/latest/download/Nuvio_4.3.0_arm64-portable.zip) | Native ARM64 build — no emulation needed |
+| **Android TV / Google TV / Fire TV** | [**`NuvioTV_4.3.0.apk`**](https://github.com/anshux1098/Nuvio-rs/releases/latest/download/NuvioTV_4.3.0.apk) | — | Android 8.0+ (`arm64-v8a` & `armeabi-v7a`, 16 KB aligned) |
 | **Checksums (Windows & Android TV)** | [**`SHA256SUMS.txt`**](https://github.com/anshux1098/Nuvio-rs/releases/latest/download/SHA256SUMS.txt) | [**`NuvioTV-SHA256SUMS.txt`**](https://github.com/anshux1098/Nuvio-rs/releases/latest/download/NuvioTV-SHA256SUMS.txt) | Verify file integrity before installing |
 
 <details>
@@ -101,7 +101,7 @@ Grab the latest release (**v4.2.0**) from [**GitHub Releases**](https://github.c
 
 - **Windows SmartScreen:** Community builds are currently unsigned, so Windows may show *"Windows protected your PC"*. Click **More info → Run anyway** (you can optionally verify the SHA-256 hash against `SHA256SUMS.txt` first).
 - **Installer vs. Portable ZIP:** Pick the **`*-setup.exe`** installer if you want normal installation and `stremio://` links. Pick the **`*-portable.zip`** if you just want to unzip and run `Nuvio.exe` with no install.
-- **Android TV sideloading:** Transfer `NuvioTV_4.2.0.apk` to your TV using **Downloader**, **Send Files to TV**, or `adb install NuvioTV_4.2.0.apk`, allow *Install unknown apps* for that app, and open it. Note that CI APKs are currently debug-signed, so Play Protect may show a standard sideload warning.
+- **Android TV sideloading:** Transfer `NuvioTV_4.3.0.apk` to your TV using **Downloader**, **Send Files to TV**, or `adb install NuvioTV_4.3.0.apk`, allow *Install unknown apps* for that app, and open it. Note that CI APKs are currently debug-signed, so Play Protect may show a standard sideload warning.
 - **Not sure if your PC is x64 or ARM64?** Almost all Intel/AMD Windows PCs are **x64**. Only Snapdragon / ARM laptops need **ARM64**.
 
 </details>
@@ -125,13 +125,24 @@ Grab the latest release (**v4.2.0**) from [**GitHub Releases**](https://github.c
 
 ---
 
-## What's New in v4.2.0
+## What's New in v4.3.0
+
+- **In-Process 8-Worker Parallel 4K HTTP Range Proxy:** Remote non-HLS HTTP(S) 4K streams (including Continue Watching resumes) automatically flow through a bounded-RAM **`64 MiB`** ring buffer with **8 parallel `2 MiB` Range workers**, pinned **MKV head (`2 MiB`) + tail (`2–4 MiB`)** seek windows, **`seek_epoch` rapid-seek cancellation**, strict **`206` Range validation**, SSRF/HTTPS-downgrade redirect protection, `429`/`503` backoff, idle session reaping, and zero-buffer passthrough fallback when upstream doesn't support `Range`.
+- **Zero Double-Buffering for Local Addons:** Loopback/RFC1918 `stremio://` addon links now normalize to `http://` cleanly, `localhost` canonicalizes to `127.0.0.1` at request time (no Windows IPv6 delay), `mpv` automatically shrinks to **`24 / 8 MiB / 10s`** behind local proxies instead of double-buffering, and ephemeral `/play/` / `/hls/` tokens are never stale-cached. Also sends `X-Veloce-Client: nuvio-rs` on loopback addons for seamless companion negotiation.
+- **`4K Direct` Tab, Pinned Picks & Per-Addon Pills:** The title Sources picker now features a dedicated **`4K Direct`** tab, a pinned **`4K Direct Picks`** section above P2P lists (with full `Save ↓`, `External ↗`, and `Pack` parity), and one-click **Addons** filter pills with duplicate-name disambiguation. Deduplication runs **per-addon** so a faster addon never hides another addon's streams.
+- **Faster, Safer 4K P2P:** Desktop peer limit raised to **120** (32 on Android TV), `4s`/`8s` dead-peer timeouts, UPnP TCP listener, **14** fallback trackers, **`1 MiB`** HTTP bridge chunks, **`150 / 50 MiB / 30s`** large-file buffer auto-bump (respecting explicit `LowMemory` mode), **persistent DHT ephemeral-port auto-retry + tracker-only fallback** (fixes Windows Hyper-V `os error 10013`), and a **Win32 free-disk-space preflight guard** before allocating huge 80–90 GB torrents.
+- **Dead-Addon Circuit Breaker & Real Telemetry:** Stream fetch timeout tightened to **`6s`** with a per-addon circuit breaker (2 failures → 60s cooldown so dead addons stop delaying loads), two-tier RAM **`DashMap` SWR cache + singleflight coalescing** (respecting `Cache-Control: no-store`), fast `lavf` probing (`1 MiB` / `1.5s`), Windows `d3d11-flip=yes`, real `demuxer-cache-state` node telemetry, and `PlayerOverlay` proxy-session leak fixes.
+
+<details>
+<summary><strong>Previous release highlights (v4.2.0)</strong></summary>
 
 - **Watched Library & Smart Continue Watching:** Titles reaching **90% completion** (or marked watched manually) automatically appear in **Library → Watched** with reversible 1-click toggles for movies, episodes, and full seasons. Home deduplicates Continue Watching to one card per show, adds `All · Movies · Series` filter pills, Hero resume labels (`Resume S1E3 · Xm left`), and a **Recently Watched** row.
 - **Smoother, Faster Playback:** Opaque cinema loading curtain on Windows (zero wallpaper bleed before frame 1), fast-start & reconnect `libmpv` defaults, parallel metadata lookups, lower Android TV startup buffers (`1.2–1.8s`), and remembered volume per desktop profile.
 - **Live Subtitle Size & Audio-Only Mode:** Resize subtitles live (`S / M / L / XL` + `− / +`) directly inside the player on both Windows and Android TV, or switch to **Audio-Only Mode** to blank the screen and stop video decoding while keeping audio & sleep timer running.
-- **Smarter Stream Switching & Season Packs:** One-click **Try Next Source** on playback errors, subtle **Fallback Reason Chips** explaining why a stream switched (e.g. `Switched to 1080p Direct (timed out)`), Android TV stream filter chips (`All · 4K · 1080p · Cached · Direct`), and **`⚡ Instant Pack` / `Pack`** badges for multi-episode season packs.
-- **Downloads Overhaul & Starter Public Addons:** Live speed (`MB/s`), ETA, storage bar, **Pause All / Resume All / Clear Completed**, **Retry**, delete confirmation, and **Download Season** batch queueing — plus a one-click **Starter Public Addons** shelf (Cinemeta, OpenSubtitles v3, Public Domain Movies, WatchHub).
+- **Smarter Stream Switching & Season Packs:** One-click **Try Next Source** on playback errors, subtle **Fallback Reason Chips** explaining why a stream switched, Android TV stream filter chips (`All · 4K · 1080p · Cached · Direct`), and **`⚡ Instant Pack` / `Pack`** badges for multi-episode season packs.
+- **Downloads Overhaul & Starter Public Addons:** Live speed (`MB/s`), ETA, storage bar, **Pause All / Resume All / Clear Completed**, **Retry**, delete confirmation, and **Download Season** batch queueing — plus a one-click **Starter Public Addons** shelf.
+
+</details>
 
 ---
 
@@ -146,7 +157,8 @@ Grab the latest release (**v4.2.0**) from [**GitHub Releases**](https://github.c
 | 🎬 | **Fast Native Playback** | Hardware-accelerated `libmpv` on Windows (opaque loading curtain, HDR/DV options, screenshots, mini-player PiP, picture tuning, remembered volume, Night Mode & Voice Boost) and Media3 + FFmpeg audio on Android TV. |
 | 🎧 | **Audio-Only Mode** | One-tap toggle inside the player to pause video decoding and blank the screen for documentaries, concerts, or stand-up specials while keeping audio & sleep timer running. |
 | 💬 | **Subtitles Done Right** | Live in-player **Text Size** (`S / M / L / XL` + `− / +`), clean color/box presets, **dual subtitles** (two languages at once), delay nudge (`G`/`H`), and **Smart Rewind** (auto-turns subtitles on for 15s when you jump back 10s). |
-| 🔀 | **Smart Fallback & Pack Badges** | One-click **Try Next Source** on errors, subtle **Fallback Reason Chips** explaining auto-switches, and **`⚡ Instant Pack` / `Pack`** indicators for reusable season packs. |
+| ⚡ | **Parallel 4K Range Proxy** | Built-in 8-worker HTTP Range ring buffer (`64 MiB` cap, pinned MKV head/tail, rapid-seek cancellation) plus automatic zero-double-buffer `24 / 8 MiB` `mpv` tuning behind local addons. |
+| 🔀 | **4K Direct & Addon Filters** | Dedicated **`4K Direct`** tab, pinned **`4K Direct Picks`**, per-addon filter pills, **`⚡ Instant Pack` / `Pack`** badges, one-click **Try Next Source**, and Fallback Reason Chips. |
 | ⏭️ | **Skip Intros & Auto-Next** | One-click or automatic skipping for intros, recaps, and credits (IntroDB + AniSkip), plus seamless next-episode playback. |
 | 💾 | **Downloads Overhaul** | Save direct HTTP/P2P streams or queue entire seasons with live speed (`MB/s`), ETA, storage bar, **Pause All / Resume All / Clear Completed**, **Retry**, and delete confirmation. |
 | 🧩 | **Starter Public Addons** | Optional one-click shelf for official public metadata/subtitle/free-catalog addons (Cinemeta, OpenSubtitles v3, Public Domain Movies, WatchHub) — zero piracy addons — plus addon health badges, Copy URL & Edit URL. |
@@ -261,10 +273,10 @@ flowchart LR
     TVUI["Compose for TV + Media3 + FFmpeg Audio\n(apps/nuvio-android-tv)"]
     JNI["16 KB ELF JNI Bridge + LAN /pair\n(crates/nuvio-mobile-ffi)"]
 
-    CORE["crates/nuvio-core\nAddons · Scorer · Discovery · Trakt · IntroDB/AniSkip"]
+    CORE["crates/nuvio-core\nAddons · SWR Cache · Circuit Breaker · Scorer · Trakt · IntroDB/AniSkip"]
     STORAGE["crates/nuvio-storage\nSQLite WAL · FTS5 · Profiles · DPAPI · Backups"]
-    ENGINE["crates/nuvio-engine\nlibrqbit · HTTP 206 Bridge · Downloads · Watch Party · Handoff"]
-    PLAYER["crates/nuvio-player\nlibmpv Config · Tracks/Chapters · Filters · Telemetry"]
+    ENGINE["crates/nuvio-engine\n8-Worker Range Proxy · librqbit (120 peers + DHT fallback + disk guard) · Bridge · Watch Party"]
+    PLAYER["crates/nuvio-player\nlibmpv Config · Dynamic Proxy Buffers · Tracks/Chapters · Telemetry"]
 
     UI <-->|"Tauri IPC / events"| IPC
     TVUI <-->|"JNI async RPC / events"| JNI
