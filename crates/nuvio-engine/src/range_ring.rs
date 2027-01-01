@@ -1,18 +1,18 @@
-//! Bounded-RAM parallel Range ring-buffer proxy with pinned MKV head/tail seek regions
-//! and `seek_epoch` rapid-seek cancellation for large HTTP 4K streams.
+//! Bounded-RAM parallel Range ring-buffer proxy with pinned MKV head/tail seek regions,
+//! `seek_epoch` rapid-seek cancellation, SSRF/redirect guards, and idle-reader tracking.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::{Bytes, BytesMut};
 use reqwest_013::header::{
     HeaderMap as ReqHeaderMap, HeaderName as ReqHeaderName, HeaderValue as ReqHeaderValue,
-    ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, RANGE,
+    ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, RANGE, RETRY_AFTER,
 };
-use reqwest_013::{Client, StatusCode};
+use reqwest_013::{redirect, Client, StatusCode};
 use tokio::sync::{watch, Notify, Semaphore};
 use tokio_util::sync::CancellationToken;
 use url::Url;
@@ -48,8 +48,21 @@ pub const DEFAULT_MKV_TAIL_LARGE_BYTES: u64 = 4 * 1024 * 1024;
 /// File size threshold (10 GiB) above which tail pinning bumps to 4 MiB.
 pub const LARGE_MKV_TAIL_THRESHOLD_BYTES: u64 = 10 * 1024 * 1024 * 1024;
 
-const UPSTREAM_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+/// Default idle timeout for reaping orphaned HTTP proxy sessions with 0 active readers.
+pub const DEFAULT_PROXY_IDLE_SECS: u64 = 60;
+
 const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
+const UPSTREAM_READ_TIMEOUT: Duration = Duration::from_secs(20);
+const FAILED_CHUNK_COOLDOWN_SECS: u64 = 8;
+const MAX_RETRY_AFTER_SECS: u64 = 2;
+const MAX_REDIRECT_HOPS: usize = 5;
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
 
 /// Returns `true` if `url_str` targets a loopback address (`localhost`, `127.0.0.1`, `[::1]`).
 pub fn is_loopback_url(url_str: &str) -> bool {
@@ -69,6 +82,28 @@ fn is_loopback_host(parsed: &Url) -> bool {
     }
     if let Ok(ip) = bare.parse::<IpAddr>() {
         return ip.is_loopback();
+    }
+    false
+}
+
+fn is_private_or_link_local_host(parsed: &Url) -> bool {
+    if is_loopback_host(parsed) {
+        return true;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = bare.parse::<IpAddr>() {
+        return match ip {
+            IpAddr::V4(v4) => v4.is_private() || v4.is_link_local() || v4.is_unspecified(),
+            IpAddr::V6(v6) => {
+                v6.is_loopback()
+                    || v6.is_unspecified()
+                    || (v6.segments()[0] & 0xfe00) == 0xfc00
+                    || (v6.segments()[0] & 0xffc0) == 0xfe80
+            }
+        };
     }
     false
 }
@@ -97,15 +132,30 @@ pub fn should_use_range_proxy(url: &Url) -> bool {
     true
 }
 
-/// Parses the total length suffix from a `Content-Range: bytes X-Y/TOTAL` header.
-pub fn parse_content_range_total(header_val: &str) -> Option<u64> {
+/// Parses `(start, end, total)` from a `Content-Range: bytes X-Y/TOTAL` header.
+pub fn parse_content_range_bounds(header_val: &str) -> Option<(u64, u64, Option<u64>)> {
     let rest = header_val.trim().strip_prefix("bytes ")?;
-    let (_, total_str) = rest.split_once('/')?;
-    let trimmed = total_str.trim();
-    if trimmed == "*" {
+    let (range_part, total_part) = rest.split_once('/')?;
+    let (start_s, end_s) = range_part.trim().split_once('-')?;
+    let start = start_s.trim().parse::<u64>().ok()?;
+    let end = end_s.trim().parse::<u64>().ok()?;
+    if end < start {
         return None;
     }
-    trimmed.parse::<u64>().ok().filter(|&n| n > 0)
+    let total = {
+        let trimmed = total_part.trim();
+        if trimmed == "*" {
+            None
+        } else {
+            Some(trimmed.parse::<u64>().ok().filter(|&n| n > 0)?)
+        }
+    };
+    Some((start, end, total))
+}
+
+/// Parses the total length suffix from a `Content-Range: bytes X-Y/TOTAL` header.
+pub fn parse_content_range_total(header_val: &str) -> Option<u64> {
+    parse_content_range_bounds(header_val).and_then(|(_, _, total)| total)
 }
 
 /// Computes `(head_pin, tail_pin)` byte sizes based on total file length.
@@ -249,7 +299,8 @@ impl RangeRingBuffer {
             || (self.tail_pin_bytes > 0 && end > self.total_len.saturating_sub(self.tail_pin_bytes))
     }
 
-    /// Inserts `data` at `offset`, evicting unpinned chunks farthest from `playhead` when over budget.
+    /// Inserts `data` at `offset`, reserving only the delta against `GlobalBufferBudget` before
+    /// replacing any existing chunk so contention never drops previously pinned data.
     pub fn insert(&self, offset: u64, data: Bytes, playhead: u64) -> bool {
         let needed = data.len();
         if needed == 0 {
@@ -259,31 +310,37 @@ impl RangeRingBuffer {
             Ok(m) => m,
             Err(_) => return false,
         };
-        if let Some(prev) = map.insert(offset, data) {
-            self.budget.release(prev.len());
-        }
-        if !self.budget.try_reserve(needed) {
+        let prev_len = map.get(&offset).map(Bytes::len).unwrap_or(0);
+        let extra = needed.saturating_sub(prev_len);
+
+        if extra > 0 && !self.budget.try_reserve(extra) {
             let mut candidates: Vec<(u64, u64)> = map
                 .iter()
                 .filter(|(&off, b)| off != offset && !self.is_pinned(off, b.len()))
-                .map(|(&off, b)| {
-                    let _ = b;
-                    (off, playhead.abs_diff(off))
-                })
+                .map(|(&off, _)| (off, playhead.abs_diff(off)))
                 .collect();
             // Evict farthest-from-playhead unpinned chunks first.
             candidates.sort_by_key(|c| std::cmp::Reverse(c.1));
+            let mut freed = false;
             for (evict_off, _) in candidates {
                 if let Some(removed) = map.remove(&evict_off) {
                     self.budget.release(removed.len());
-                    if self.budget.try_reserve(needed) {
-                        return true;
+                    if self.budget.try_reserve(extra) {
+                        freed = true;
+                        break;
                     }
                 }
             }
-            // Still over budget — roll back this insert so budget stays strictly respected.
-            map.remove(&offset);
-            return false;
+            if !freed {
+                return false;
+            }
+        }
+
+        if let Some(old) = map.insert(offset, data) {
+            let refund = old.len().saturating_sub(needed);
+            if refund > 0 {
+                self.budget.release(refund);
+            }
         }
         true
     }
@@ -328,11 +385,38 @@ impl Drop for RangeRingBuffer {
     }
 }
 
-/// Builds a shared `reqwest_013::Client` with TLS matching the platform (`native-tls` / `rustls`).
+/// Validates redirect hops against SSRF (public -> loopback/private) and HTTPS -> HTTP downgrade.
+fn redirect_allowed(from: &Url, to: &Url) -> bool {
+    if !matches!(to.scheme(), "http" | "https") {
+        return false;
+    }
+    if from.scheme() == "https" && to.scheme() == "http" {
+        return false;
+    }
+    if !is_private_or_link_local_host(from) && is_private_or_link_local_host(to) {
+        return false;
+    }
+    true
+}
+
+/// Builds a shared `reqwest_013::Client` with TLS matching the platform (`native-tls` / `rustls`),
+/// no total request timeout (so long passthrough streams stay alive), and hardened redirects.
 pub fn build_range_http_client() -> EngineResult<Client> {
+    let policy = redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= MAX_REDIRECT_HOPS {
+            return attempt.error("too many redirects");
+        }
+        if let Some(prev) = attempt.previous().last() {
+            if !redirect_allowed(prev, attempt.url()) {
+                return attempt.error("blocked unsafe redirect target");
+            }
+        }
+        attempt.follow()
+    });
     Client::builder()
         .connect_timeout(UPSTREAM_CONNECT_TIMEOUT)
-        .timeout(UPSTREAM_REQUEST_TIMEOUT)
+        .read_timeout(UPSTREAM_READ_TIMEOUT)
+        .redirect(policy)
         .pool_max_idle_per_host(DEFAULT_PREFETCH_WORKERS + 4)
         .build()
         .map_err(|e| EngineError::Resolution(format!("Failed to build HTTP proxy client: {e}")))
@@ -359,7 +443,12 @@ pub fn sanitize_proxy_headers(raw: Option<&HashMap<String, String>>) -> EngineRe
         let lower = name.to_ascii_lowercase();
         if matches!(
             lower.as_str(),
-            "host" | "range" | "content-length" | "connection" | "transfer-encoding" | "accept-encoding"
+            "host"
+                | "range"
+                | "content-length"
+                | "connection"
+                | "transfer-encoding"
+                | "accept-encoding"
         ) {
             continue;
         }
@@ -377,12 +466,13 @@ pub fn sanitize_proxy_headers(raw: Option<&HashMap<String, String>>) -> EngineRe
 /// Result of probing an upstream HTTP(S) media URL.
 #[derive(Debug, Clone)]
 pub struct HttpProbeResult {
+    pub final_url: String,
     pub total_len: u64,
     pub range_supported: bool,
     pub content_type: String,
 }
 
-/// Probes upstream for `Content-Length`, `Accept-Ranges: bytes`, and `Content-Type`.
+/// Probes upstream for `Content-Length`, `Accept-Ranges: bytes`, `Content-Type`, and post-redirect URL.
 pub async fn probe_upstream(
     client: &Client,
     url: &str,
@@ -395,6 +485,7 @@ pub async fn probe_upstream(
     let head_res = client.head(url).headers(headers.clone()).send().await;
     if let Ok(resp) = head_res {
         if resp.status().is_success() {
+            let final_url = resp.url().to_string();
             let ct = resp
                 .headers()
                 .get(CONTENT_TYPE)
@@ -417,6 +508,7 @@ pub async fn probe_upstream(
             if let Some(total_len) = content_len {
                 if accept_ranges {
                     return Ok(HttpProbeResult {
+                        final_url,
                         total_len,
                         range_supported: true,
                         content_type: ct,
@@ -435,6 +527,7 @@ pub async fn probe_upstream(
         .await;
     if let Ok(resp) = range_res {
         let status = resp.status();
+        let final_url = resp.url().to_string();
         let ct = resp
             .headers()
             .get(CONTENT_TYPE)
@@ -451,6 +544,7 @@ pub async fn probe_upstream(
                 .unwrap_or(0);
             if total_len > 0 {
                 return Ok(HttpProbeResult {
+                    final_url,
                     total_len,
                     range_supported: true,
                     content_type: ct,
@@ -467,6 +561,7 @@ pub async fn probe_upstream(
                 .or(known_size.filter(|&n| n > 0))
                 .unwrap_or(0);
             return Ok(HttpProbeResult {
+                final_url,
                 total_len,
                 range_supported: false,
                 content_type: ct,
@@ -475,6 +570,7 @@ pub async fn probe_upstream(
     }
 
     Ok(HttpProbeResult {
+        final_url: url.to_string(),
         total_len: known_size.unwrap_or(0),
         range_supported: false,
         content_type: fallback_ct,
@@ -489,6 +585,20 @@ fn infer_content_type_from_url(url: &str) -> String {
     infer_video_content_type(&path).to_string()
 }
 
+/// RAII guard tracking an active HTTP reader on a `RemoteHttpProxySession`.
+pub struct ProxyReaderGuard {
+    session: Arc<RemoteHttpProxySession>,
+}
+
+impl Drop for ProxyReaderGuard {
+    fn drop(&mut self) {
+        self.session.active_readers.fetch_sub(1, Ordering::AcqRel);
+        self.session
+            .last_active_unix
+            .store(now_unix_secs(), Ordering::Relaxed);
+    }
+}
+
 /// Active parallel HTTP Range ring-buffer proxy session registered on `LocalHttpBridge`.
 pub struct RemoteHttpProxySession {
     client: Client,
@@ -501,16 +611,19 @@ pub struct RemoteHttpProxySession {
     prefetch_workers: usize,
     ring: Arc<RangeRingBuffer>,
     inflight: Arc<Mutex<HashSet<u64>>>,
+    failed_cooldown: Arc<Mutex<HashMap<u64, u64>>>,
     chunk_notify: Arc<Notify>,
     worker_sem: Arc<Semaphore>,
     last_cursor: AtomicU64,
+    active_readers: AtomicUsize,
+    last_active_unix: AtomicU64,
     seek_epoch_tx: watch::Sender<u64>,
     cancel: CancellationToken,
 }
 
 impl RemoteHttpProxySession {
     /// Probes `url` and creates a bounded-RAM parallel Range proxy session.
-    /// Immediately kicks off MKV head + tail prefetch when `range_supported` is true.
+    /// Pins the post-redirect `final_url` and immediately starts MKV head + tail prefetch.
     pub async fn open(
         client: Client,
         url: String,
@@ -533,7 +646,7 @@ impl RemoteHttpProxySession {
 
         let session = Arc::new(Self {
             client,
-            url,
+            url: probe.final_url,
             headers,
             content_type: probe.content_type,
             total_len: probe.total_len,
@@ -542,9 +655,12 @@ impl RemoteHttpProxySession {
             prefetch_workers: DEFAULT_PREFETCH_WORKERS,
             ring,
             inflight: Arc::new(Mutex::new(HashSet::new())),
+            failed_cooldown: Arc::new(Mutex::new(HashMap::new())),
             chunk_notify: Arc::new(Notify::new()),
             worker_sem: Arc::new(Semaphore::new(DEFAULT_PREFETCH_WORKERS)),
             last_cursor: AtomicU64::new(0),
+            active_readers: AtomicUsize::new(0),
+            last_active_unix: AtomicU64::new(now_unix_secs()),
             seek_epoch_tx,
             cancel: CancellationToken::new(),
         });
@@ -553,6 +669,23 @@ impl RemoteHttpProxySession {
             session.spawn_head_tail_prefetch();
         }
         Ok(session)
+    }
+
+    /// Acquires an RAII reader guard marking this session actively consumed.
+    pub fn acquire_reader(self: &Arc<Self>) -> ProxyReaderGuard {
+        self.active_readers.fetch_add(1, Ordering::AcqRel);
+        self.last_active_unix
+            .store(now_unix_secs(), Ordering::Relaxed);
+        ProxyReaderGuard {
+            session: Arc::clone(self),
+        }
+    }
+
+    /// Returns `true` if this session has zero active readers and has been idle >= `max_idle_secs`.
+    pub fn is_idle_expired(&self, max_idle_secs: u64) -> bool {
+        self.active_readers.load(Ordering::Acquire) == 0
+            && now_unix_secs().saturating_sub(self.last_active_unix.load(Ordering::Relaxed))
+                >= max_idle_secs
     }
 
     pub fn total_len(&self) -> u64 {
@@ -586,6 +719,8 @@ impl RemoteHttpProxySession {
     /// Records a read cursor at `offset`. If this is an out-of-window seek, bumps `seek_epoch`
     /// so stale lookahead workers abort immediately.
     pub fn record_seek_and_get_epoch(&self, offset: u64) -> u64 {
+        self.last_active_unix
+            .store(now_unix_secs(), Ordering::Relaxed);
         let prev = self.last_cursor.swap(offset, Ordering::AcqRel);
         let window = (self.chunk_size as u64).saturating_mul((self.prefetch_workers as u64) + 2);
         if offset.abs_diff(prev) > window {
@@ -619,11 +754,30 @@ impl RemoteHttpProxySession {
         (offset / cs) * cs
     }
 
+    fn is_in_cooldown(&self, chunk_start: u64) -> bool {
+        let now = now_unix_secs();
+        let Ok(mut map) = self.failed_cooldown.lock() else {
+            return false;
+        };
+        if let Some(&until) = map.get(&chunk_start) {
+            if until > now {
+                return true;
+            }
+            map.remove(&chunk_start);
+        }
+        false
+    }
+
+    fn mark_cooldown(&self, chunk_start: u64) {
+        if let Ok(mut map) = self.failed_cooldown.lock() {
+            map.insert(chunk_start, now_unix_secs().saturating_add(FAILED_CHUNK_COOLDOWN_SECS));
+        }
+    }
+
     fn spawn_head_tail_prefetch(self: &Arc<Self>) {
         let epoch = self.seek_epoch();
         let cs = self.chunk_size as u64;
 
-        // Prefetch pinned MKV head chunks.
         let head_end = self.ring.head_pin_bytes().min(self.total_len);
         let mut off = 0u64;
         while off < head_end {
@@ -631,7 +785,6 @@ impl RemoteHttpProxySession {
             off = off.saturating_add(cs);
         }
 
-        // Prefetch pinned MKV tail chunks (for instant Cues / seek index).
         let tail_len = self.ring.tail_pin_bytes().min(self.total_len);
         if tail_len > 0 {
             let tail_start = self.align_chunk_start(self.total_len.saturating_sub(tail_len));
@@ -667,7 +820,7 @@ impl RemoteHttpProxySession {
         if chunk_start >= self.total_len || self.cancel.is_cancelled() {
             return;
         }
-        if self.ring.contains_offset(chunk_start) {
+        if self.ring.contains_offset(chunk_start) || self.is_in_cooldown(chunk_start) {
             return;
         }
         {
@@ -701,17 +854,29 @@ impl RemoteHttpProxySession {
             if !should_abort && !this.ring.contains_offset(chunk_start) {
                 let cs = this.chunk_size as u64;
                 let end = chunk_start.saturating_add(cs - 1).min(this.total_len - 1);
-                let fetch_fut = this.fetch_upstream_range(chunk_start, end);
-                let bytes_opt = tokio::select! {
-                    _ = this.cancel.cancelled() => None,
-                    res = fetch_fut => res.ok(),
+                let bytes_opt = if is_pin {
+                    tokio::select! {
+                        _ = this.cancel.cancelled() => None,
+                        res = this.fetch_upstream_range(chunk_start, end) => Some(res),
+                    }
+                } else {
+                    tokio::select! {
+                        _ = this.cancel.cancelled() => None,
+                        _ = wait_for_epoch_change(&mut epoch_rx, epoch) => None,
+                        res = this.fetch_upstream_range(chunk_start, end) => Some(res),
+                    }
                 };
-                if let Some(bytes) = bytes_opt {
-                    if !this.cancel.is_cancelled()
-                        && (is_pin || *this.seek_epoch_tx.borrow() == epoch)
+                match bytes_opt {
+                    Some(Ok(bytes))
+                        if !this.cancel.is_cancelled()
+                            && (is_pin || *this.seek_epoch_tx.borrow() == epoch) =>
                     {
                         let _ = this.ring.insert(chunk_start, bytes, playhead);
                     }
+                    Some(Err(_)) => {
+                        this.mark_cooldown(chunk_start);
+                    }
+                    _ => {}
                 }
             }
             drop(permit);
@@ -729,17 +894,60 @@ impl RemoteHttpProxySession {
             .client
             .get(&self.url)
             .headers(self.headers.clone())
-            .header(RANGE, range_val)
+            .header(RANGE, &range_val)
             .send()
             .await
             .map_err(|e| EngineError::Resolution(format!("Range GET failed: {e}")))?;
 
-        if resp.status() != StatusCode::PARTIAL_CONTENT && !resp.status().is_success() {
+        // Single short Retry-After backoff on 429 / 503.
+        if matches!(resp.status(), StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE) {
+            let wait_secs = resp
+                .headers()
+                .get(RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .unwrap_or(1)
+                .min(MAX_RETRY_AFTER_SECS);
+            tokio::select! {
+                _ = self.cancel.cancelled() => {
+                    return Err(EngineError::Resolution("Proxy session cancelled".to_string()));
+                }
+                _ = tokio::time::sleep(Duration::from_secs(wait_secs)) => {}
+            }
+            resp = self
+                .client
+                .get(&self.url)
+                .headers(self.headers.clone())
+                .header(RANGE, &range_val)
+                .send()
+                .await
+                .map_err(|e| EngineError::Resolution(format!("Range GET retry failed: {e}")))?;
+        }
+
+        // Strictly require 206 Partial Content matching the requested start byte to prevent
+        // silent byte corruption when a CDN ignores Range and replies 200 OK.
+        if resp.status() != StatusCode::PARTIAL_CONTENT {
             return Err(EngineError::Resolution(format!(
-                "Upstream Range returned HTTP {}",
+                "Upstream Range returned HTTP {} (expected 206)",
                 resp.status()
             )));
         }
+        let cr_header = resp
+            .headers()
+            .get(CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .ok_or_else(|| EngineError::Resolution("Upstream 206 missing Content-Range".into()))?;
+        let Some((cr_start, _, _)) = parse_content_range_bounds(cr_header) else {
+            return Err(EngineError::Resolution(format!(
+                "Malformed Content-Range header: {cr_header}"
+            )));
+        };
+        if cr_start != start {
+            return Err(EngineError::Resolution(format!(
+                "Content-Range start mismatch: requested {start}, got {cr_start}"
+            )));
+        }
+
         let expected = end.saturating_sub(start).saturating_add(1) as usize;
         let mut buf = BytesMut::with_capacity(expected.min(self.chunk_size));
         while let Some(chunk) = resp
@@ -765,14 +973,16 @@ impl RemoteHttpProxySession {
             return Ok(Bytes::new());
         }
         let epoch = self.record_seek_and_get_epoch(offset);
-        self.schedule_lookahead(offset, epoch);
 
+        // Fast-path cache hit: still top up lookahead asynchronously when playing.
         if let Some(hit) = self.ring.read_at(offset, max_len) {
+            self.schedule_lookahead(offset, epoch);
             return Ok(hit);
         }
 
+        self.schedule_lookahead(offset, epoch);
+
         let aligned = self.align_chunk_start(offset);
-        // Wait briefly for an in-flight worker on this exact chunk before falling back to direct fetch.
         let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(6);
         loop {
             if self.cancel.is_cancelled() {
@@ -803,12 +1013,21 @@ impl RemoteHttpProxySession {
             return Ok(hit);
         }
 
-        // Direct single-range fetch fallback (keeps playback alive even under tight budget pressure).
+        // Direct uncached fetch without inserting unaligned slices into the ring cache.
         let take = max_len.min(self.chunk_size) as u64;
         let end = offset.saturating_add(take - 1).min(self.total_len - 1);
-        let direct = self.fetch_upstream_range(offset, end).await?;
-        let _ = self.ring.insert(offset, direct.clone(), offset);
-        Ok(direct)
+        self.fetch_upstream_range(offset, end).await
+    }
+}
+
+async fn wait_for_epoch_change(rx: &mut watch::Receiver<u64>, expected: u64) {
+    loop {
+        if *rx.borrow() != expected {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
     }
 }
 
@@ -821,13 +1040,16 @@ impl Drop for RemoteHttpProxySession {
 #[cfg(test)]
 mod tests {
     use super::{
-        is_loopback_url, mkv_pin_windows, parse_content_range_total, sanitize_proxy_headers,
-        should_use_range_proxy, GlobalBufferBudget, RangeRingBuffer, DEFAULT_MKV_PIN_BYTES,
-        DEFAULT_MKV_TAIL_LARGE_BYTES, LARGE_MKV_TAIL_THRESHOLD_BYTES,
+        is_loopback_url, mkv_pin_windows, parse_content_range_bounds, parse_content_range_total,
+        redirect_allowed, sanitize_proxy_headers, should_use_range_proxy, GlobalBufferBudget,
+        RangeRingBuffer, DEFAULT_MKV_PIN_BYTES, DEFAULT_MKV_TAIL_LARGE_BYTES,
+        LARGE_MKV_TAIL_THRESHOLD_BYTES,
     };
     use bytes::Bytes;
     use std::collections::HashMap;
-    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, AtomicUsize};
+    use std::sync::{Arc, Mutex};
+    use tokio::sync::watch;
     use url::Url;
 
     #[test]
@@ -838,6 +1060,10 @@ mod tests {
             let half_mb = Bytes::from(vec![1u8; 512 * 1024]);
             assert!(ring.insert(0, half_mb.clone(), 0)); // pinned head
             assert!(ring.insert(10 * 1024 * 1024, half_mb.clone(), 10 * 1024 * 1024));
+            assert_eq!(budget.allocated(), 1024 * 1024);
+
+            // Replacing pinned head with same size succeeds via delta-reserve.
+            assert!(ring.insert(0, half_mb.clone(), 0));
             assert_eq!(budget.allocated(), 1024 * 1024);
 
             // Inserting a third 512 KiB chunk evicts the unpinned middle chunk, keeping head pinned.
@@ -866,9 +1092,14 @@ mod tests {
     }
 
     #[test]
-    fn parses_content_range_and_scales_mkv_tail_pin() {
+    fn parses_content_range_bounds_and_scales_mkv_tail_pin() {
+        assert_eq!(
+            parse_content_range_bounds("bytes 100-199/96636764160"),
+            Some((100, 199, Some(96_636_764_160)))
+        );
         assert_eq!(parse_content_range_total("bytes 0-0/96636764160"), Some(96_636_764_160));
         assert_eq!(parse_content_range_total("bytes 0-10/*"), None);
+        assert_eq!(parse_content_range_bounds("bytes 200-100/500"), None);
         assert_eq!(parse_content_range_total("invalid"), None);
 
         let (small_h, small_t) = mkv_pin_windows(1024 * 1024 * 1024);
@@ -878,6 +1109,20 @@ mod tests {
         let (big_h, big_t) = mkv_pin_windows(LARGE_MKV_TAIL_THRESHOLD_BYTES);
         assert_eq!(big_h, DEFAULT_MKV_PIN_BYTES);
         assert_eq!(big_t, DEFAULT_MKV_TAIL_LARGE_BYTES);
+    }
+
+    #[test]
+    fn blocks_ssrf_and_https_downgrade_redirects() {
+        let pub_https = Url::parse("https://cdn.example.com/a.mkv").unwrap();
+        let pub_https_2 = Url::parse("https://edge.example.com/a.mkv").unwrap();
+        let pub_http = Url::parse("http://edge.example.com/a.mkv").unwrap();
+        let loopback = Url::parse("https://127.0.0.1:7000/secret").unwrap();
+        let metadata = Url::parse("https://169.254.169.254/latest/meta-data").unwrap();
+
+        assert!(redirect_allowed(&pub_https, &pub_https_2));
+        assert!(!redirect_allowed(&pub_https, &pub_http));
+        assert!(!redirect_allowed(&pub_https, &loopback));
+        assert!(!redirect_allowed(&pub_https, &metadata));
     }
 
     #[test]
@@ -911,20 +1156,18 @@ mod tests {
             chunk_size: 2 * 1024 * 1024,
             prefetch_workers: 8,
             ring: Arc::new(RangeRingBuffer::new(90 * 1024 * 1024 * 1024, budget)),
-            inflight: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+            inflight: Arc::new(Mutex::new(std::collections::HashSet::new())),
+            failed_cooldown: Arc::new(Mutex::new(HashMap::new())),
             chunk_notify: Arc::new(tokio::sync::Notify::new()),
             worker_sem: Arc::new(tokio::sync::Semaphore::new(8)),
             last_cursor: AtomicU64::new(0),
+            active_readers: AtomicUsize::new(0),
+            last_active_unix: AtomicU64::new(super::now_unix_secs()),
             seek_epoch_tx: tx,
             cancel: tokio_util::sync::CancellationToken::new(),
         };
 
-        // Sequential read stays in epoch 0.
         assert_eq!(session.record_seek_and_get_epoch(2 * 1024 * 1024), 0);
-        // Far jump (50 GiB) bumps epoch to cancel stale lookahead workers.
         assert_eq!(session.record_seek_and_get_epoch(50 * 1024 * 1024 * 1024), 1);
     }
-
-    use std::sync::atomic::AtomicU64;
-    use tokio::sync::watch;
 }

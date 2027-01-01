@@ -23,7 +23,10 @@ import type {
   WatchProgressEntry,
 } from "../types/stremio";
 import { useParallaxTilt } from "../hooks/useParallaxTilt";
-import { prepareHttpStreamForPlayback } from "../utils/httpProxy";
+import {
+  isEphemeralLoopbackProxyUrl,
+  prepareHttpStreamForPlayback,
+} from "../utils/httpProxy";
 import { useSpatialNav } from "../hooks/useSpatialNav";
 import { buildOrderedEpisodesQueue, resolveEpisodeIdentity } from "../utils/episodes";
 import { optimizeImageUrl } from "../utils/imageUrl";
@@ -1227,14 +1230,16 @@ export function DetailView({
     if (meta.videos.length > 0) {
       saveLastPackHint(meta.id, stream);
     }
-    void invoke("stream_link_cache_set", {
-      entry: {
-        cache_key: linkCacheKey,
-        url: classified.playableUrl,
-        headers: requestHeaders ?? {},
-        resolution: stream.score?.resolution ?? null,
-      },
-    }).catch(() => {});
+    if (!isEphemeralLoopbackProxyUrl(classified.playableUrl)) {
+      void invoke("stream_link_cache_set", {
+        entry: {
+          cache_key: linkCacheKey,
+          url: classified.playableUrl,
+          headers: requestHeaders ?? {},
+          resolution: stream.score?.resolution ?? null,
+        },
+      }).catch(() => {});
+    }
 
     const rawVideoSize =
       stream.behaviorHints?.videoSize ?? stream.score?.size_bytes ?? null;
@@ -1681,6 +1686,16 @@ export function DetailView({
             {streamGroups.map((group) => {
               const key = addonGroupKey(group);
               const active = activeAddonFilter === key;
+              const duplicateName =
+                streamGroups.filter((g) => g.addon_name === group.addon_name).length > 1;
+              let label = group.addon_name;
+              if (duplicateName) {
+                try {
+                  label = `${group.addon_name} (${new URL(group.manifest_url).host})`;
+                } catch {
+                  label = group.addon_name;
+                }
+              }
               return (
                 <button
                   key={key}
@@ -1692,7 +1707,7 @@ export function DetailView({
                       : "bg-white/[0.05] text-white/65 ring-1 ring-white/[0.07] hover:bg-white/[0.1] hover:text-white"
                   }`}
                 >
-                  {group.addon_name} ({group.streams.length})
+                  {label} ({group.streams.length})
                 </button>
               );
             })}
@@ -1778,6 +1793,16 @@ export function DetailView({
                       const info = classifyStream(stream);
                       const badges = stream.score?.badges ?? [];
                       const sizeLabel = formatStreamSize(stream.score?.size_bytes);
+                      const packKind = classifyPackReuse(
+                        stream,
+                        meta.videos.length > 0,
+                        meta.videos.length > 0 ? readLastPackHint(meta.id) : null
+                      );
+                      const canDownload =
+                        info.kind === "http" || (info.kind === "p2p" && p2pEnabled !== false);
+                      const canExternal =
+                        externalPlayerEnabled &&
+                        (info.kind === "http" || (info.kind === "p2p" && p2pEnabled !== false));
                       return (
                         <div
                           key={`4k-direct-${idx}`}
@@ -1804,8 +1829,18 @@ export function DetailView({
                                   {stream.description ?? stream.title}
                                 </p>
                               )}
-                              {(badges.length > 0 || sizeLabel) && (
+                              {(badges.length > 0 || sizeLabel || packKind) && (
                                 <div className="mt-1.5 flex flex-wrap gap-1.5">
+                                  {packKind === "instant_pack" && (
+                                    <span className="rounded-full bg-emerald-500/20 px-2 py-0.5 text-[10px] font-semibold text-emerald-300 ring-1 ring-emerald-400/30">
+                                      ⚡ Instant Pack
+                                    </span>
+                                  )}
+                                  {packKind === "pack" && (
+                                    <span className="rounded-full bg-sky-500/20 px-2 py-0.5 text-[10px] font-semibold text-sky-300 ring-1 ring-sky-400/30">
+                                      Pack
+                                    </span>
+                                  )}
                                   {sizeLabel && (
                                     <span className="rounded-full bg-white/[0.1] px-2 py-0.5 font-mono text-[10px] font-medium text-white/85">
                                       {sizeLabel}
@@ -1826,6 +1861,32 @@ export function DetailView({
                               {info.badge}
                             </span>
                           </button>
+
+                          {canDownload && (
+                            <button
+                              type="button"
+                              data-focusable="true"
+                              disabled={p2pStartingTitle !== null}
+                              onClick={() => void handleQueueDownload(stream)}
+                              title="Save stream for offline playback"
+                              className="shrink-0 rounded-full bg-white/[0.08] px-3 py-1.5 text-[11px] font-medium text-white/85 transition hover:bg-white/[0.18] hover:text-white disabled:opacity-40"
+                            >
+                              Save ↓
+                            </button>
+                          )}
+
+                          {canExternal && (
+                            <button
+                              type="button"
+                              data-focusable="true"
+                              disabled={p2pStartingTitle !== null}
+                              onClick={() => void handleLaunchExternalPlayer(stream)}
+                              title={`Open in ${settings?.external_player_preset ?? "External Player"}`}
+                              className="shrink-0 rounded-full bg-white/[0.08] px-3 py-1.5 text-[11px] font-medium text-white/85 transition hover:bg-white/[0.18] hover:text-white disabled:opacity-40"
+                            >
+                              External ↗
+                            </button>
+                          )}
                         </div>
                       );
                     })}

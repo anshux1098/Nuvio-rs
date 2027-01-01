@@ -17,7 +17,10 @@ import { SearchView } from "./components/SearchView";
 import type { SettingsSection } from "./components/SettingsView";
 import { Titlebar, type NavTab } from "./components/Titlebar";
 import { buildOrderedEpisodesQueue, resolveEpisodeIdentity } from "./utils/episodes";
-import { prepareHttpStreamForPlayback } from "./utils/httpProxy";
+import {
+  isEphemeralLoopbackProxyUrl,
+  prepareHttpStreamForPlayback,
+} from "./utils/httpProxy";
 import { setImageBridgeBaseUrl } from "./utils/imageUrl";
 import { DEFAULT_SUBTITLE_STYLE } from "./types/player";
 import type {
@@ -593,14 +596,22 @@ export function App() {
         : undefined;
 
     try {
-      // Fast-path: reuse cached working HTTP/Debrid link (4h TTL) to launch playback in <400ms.
+      // Fast-path: reuse cached working HTTP/Debrid link (4h TTL), skipping ephemeral loopback
+      // tokens (which 403 after addon restarts) and routing remote HTTP through the Range proxy.
       const cachedLink = await invoke<CachedStreamLink | null>("stream_link_cache_get", {
         cacheKey: linkCacheKey,
       }).catch(() => null);
-      if (cachedLink && cachedLink.url) {
+      if (cachedLink && cachedLink.url && !isEphemeralLoopbackProxyUrl(cachedLink.url)) {
+        const cachedHeaders =
+          Object.keys(cachedLink.headers ?? {}).length > 0 ? cachedLink.headers : null;
+        const prepared = await prepareHttpStreamForPlayback(
+          cachedLink.url,
+          cachedHeaders,
+          null
+        );
         launchPlayerTarget({
-          url: cachedLink.url,
-          headers: Object.keys(cachedLink.headers ?? {}).length > 0 ? cachedLink.headers : null,
+          url: prepared.url,
+          headers: prepared.headers,
           linkCacheKey,
           title: entry.title,
           subtitle: episodeSubtitle,
@@ -608,6 +619,8 @@ export function App() {
           contentType: entry.content_type,
           videoId: entry.video_id,
           imdbId: resolvedIdentity.imdbId,
+          localSessionId: prepared.localSessionId,
+          videoSizeBytes: prepared.videoSizeBytes,
           poster: entry.poster,
           backdrop: entry.backdrop,
           seasonNumber: resolvedIdentity.season,
@@ -666,14 +679,16 @@ export function App() {
         const firstHttpUrl = matchedStream.url!.trim();
         const headers = matchedStream.behaviorHints?.proxyHeaders?.request ?? null;
 
-        void invoke("stream_link_cache_set", {
-          entry: {
-            cache_key: linkCacheKey,
-            url: firstHttpUrl,
-            headers: headers ?? {},
-            resolution: matchedStream.score?.resolution ?? null,
-          },
-        }).catch(() => {});
+        if (!isEphemeralLoopbackProxyUrl(firstHttpUrl)) {
+          void invoke("stream_link_cache_set", {
+            entry: {
+              cache_key: linkCacheKey,
+              url: firstHttpUrl,
+              headers: headers ?? {},
+              resolution: matchedStream.score?.resolution ?? null,
+            },
+          }).catch(() => {});
+        }
 
         const rawVideoSize =
           matchedStream.behaviorHints?.videoSize ?? matchedStream.score?.size_bytes ?? null;

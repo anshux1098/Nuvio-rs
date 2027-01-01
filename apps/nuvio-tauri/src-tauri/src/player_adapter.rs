@@ -686,9 +686,26 @@ async fn log_playback_telemetry<R: Runtime>(app: &AppHandle<R>) {
         let hwdec = get_str("hwdec-current", "none");
         let width = get_i64("video-params/w");
         let height = get_i64("video-params/h");
-        // Query scalar sub-properties rather than nested `demuxer-cache-state` node maps.
-        let total_bytes = get_i64("demuxer-cache-state/total-bytes").max(0) as u64;
-        let fw_bytes = get_i64("demuxer-cache-state/fw-bytes").max(0) as u64;
+        // `demuxer-cache-state` is an MPV_FORMAT_NODE map, not scalar sub-properties.
+        let (total_bytes, fw_bytes) = mpv
+            .get_property(
+                "demuxer-cache-state".to_string(),
+                "node".to_string(),
+                MAIN_WINDOW_LABEL,
+            )
+            .ok()
+            .map(|node| {
+                let total = node
+                    .get("total-bytes")
+                    .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f.max(0.0) as u64)))
+                    .unwrap_or(0);
+                let fw = node
+                    .get("fw-bytes")
+                    .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f.max(0.0) as u64)))
+                    .unwrap_or(0);
+                (total, fw)
+            })
+            .unwrap_or((0, 0));
         let cache_dur = get_f64("demuxer-cache-duration").max(0.0);
 
         Ok((vo, hwdec, width, height, total_bytes, fw_bytes, cache_dur))
@@ -880,7 +897,19 @@ async fn query_snapshot<R: Runtime>(
             } else {
                 get_f64("container-fps", 0.0)
             };
-            let cache_total_bytes = get_i64("demuxer-cache-state/total-bytes").max(0) as f64;
+            let cache_total_bytes = mpv
+                .get_property(
+                    "demuxer-cache-state".to_string(),
+                    "node".to_string(),
+                    MAIN_WINDOW_LABEL,
+                )
+                .ok()
+                .and_then(|node| {
+                    node.get("total-bytes")
+                        .and_then(|v| v.as_f64().or_else(|| v.as_u64().map(|u| u as f64)))
+                })
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .unwrap_or(0.0);
             Some(PlaybackStats {
                 video_codec: get_str("video-codec").or_else(|| get_str("video-format")),
                 width: get_i64("video-params/w"),
@@ -1036,10 +1065,15 @@ pub async fn player_command<R: Runtime>(
         }
     }
     let current_aspect = state.aspect_mode();
-    let launch_cfg_for_buffer = resolve_saved_launch_config(&app).await;
-    let p2p_file_len_for_buffer = match app.try_state::<AppState>() {
-        Some(s) => s.active_p2p_file_len().await,
-        None => None,
+    let (launch_cfg_for_buffer, p2p_file_len_for_buffer) = if is_load_url {
+        let cfg = resolve_saved_launch_config(&app).await;
+        let p2p_len = match app.try_state::<AppState>() {
+            Some(s) => s.active_p2p_file_len().await,
+            None => None,
+        };
+        (Some(cfg), p2p_len)
+    } else {
+        (None, None)
     };
 
     let cmd_res = run_mpv_blocking(move || {
@@ -1079,15 +1113,25 @@ pub async fn player_command<R: Runtime>(
                         }
                     })
                     .unwrap_or_else(|_| "<invalid-url>".to_string());
-                let is_p2p_bridge = p2p_file_len_for_buffer.is_some()
+                let is_loopback = nuvio_player::config::is_loopback_stream_url(&url);
+                let is_p2p_bridge = is_loopback
+                    && p2p_file_len_for_buffer.is_some()
                     && url.contains("/stream/")
                     && !url.contains("/stream/local-")
                     && !url.contains("/stream/offline-");
-                let effective_size = video_size_bytes.or(p2p_file_len_for_buffer);
-                let (max_bytes, back_bytes, readahead_secs, cache_secs) = launch_cfg_for_buffer
-                    .runtime_buffer_properties(&url, effective_size, is_p2p_bridge);
+                let effective_size = if is_p2p_bridge {
+                    video_size_bytes.or(p2p_file_len_for_buffer)
+                } else {
+                    video_size_bytes
+                };
+                let base_cfg = launch_cfg_for_buffer
+                    .clone()
+                    .unwrap_or_else(MpvLaunchConfig::desktop_default);
+                let (max_bytes, back_bytes, readahead_secs, cache_secs) =
+                    base_cfg.runtime_buffer_properties(&url, effective_size, is_p2p_bridge);
                 tracing::info!(
                     target = %sanitized_target,
+                    is_loopback,
                     is_p2p_bridge,
                     demuxer_max_bytes = max_bytes,
                     demuxer_max_back_bytes = back_bytes,
@@ -1099,6 +1143,14 @@ pub async fn player_command<R: Runtime>(
                 let _ = set_prop("demuxer-readahead-secs", &json!(readahead_secs));
                 let _ = set_prop("cache-secs", &json!(cache_secs));
                 let _ = set_prop("cache-pause-wait", &json!(1));
+                let _ = set_prop(
+                    "stream-lavf-o",
+                    &json!(if is_loopback {
+                        ""
+                    } else {
+                        "reconnect=1,reconnect_streamed=1,reconnect_delay_max=3"
+                    }),
+                );
                 let (keepaspect, panscan) = current_aspect.mpv_properties();
                 let header_list = validated_headers.unwrap_or_default();
                 for op in plan_mpv_header_ops(&header_list, had_custom_headers) {

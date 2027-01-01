@@ -23,11 +23,12 @@ pub use p2p::{
     PUBLIC_FALLBACK_TRACKERS,
 };
 pub use range_ring::{
-    build_range_http_client, is_loopback_url, mkv_pin_windows, parse_content_range_total,
-    sanitize_proxy_headers, select_chunk_size, should_use_range_proxy, GlobalBufferBudget,
-    HttpProbeResult, RangeRingBuffer, RemoteHttpProxySession, DEFAULT_MKV_PIN_BYTES,
-    DEFAULT_MKV_TAIL_LARGE_BYTES, DEFAULT_PREFETCH_WORKERS, DEFAULT_RANGE_CHUNK_SIZE,
-    DEFAULT_RANGE_PROXY_BUDGET_BYTES, LARGE_MKV_TAIL_THRESHOLD_BYTES, RING_CHUNK_STEP_DOWNS,
+    build_range_http_client, is_loopback_url, mkv_pin_windows, parse_content_range_bounds,
+    parse_content_range_total, sanitize_proxy_headers, select_chunk_size, should_use_range_proxy,
+    GlobalBufferBudget, HttpProbeResult, ProxyReaderGuard, RangeRingBuffer, RemoteHttpProxySession,
+    DEFAULT_MKV_PIN_BYTES, DEFAULT_MKV_TAIL_LARGE_BYTES, DEFAULT_PREFETCH_WORKERS,
+    DEFAULT_PROXY_IDLE_SECS, DEFAULT_RANGE_CHUNK_SIZE, DEFAULT_RANGE_PROXY_BUDGET_BYTES,
+    LARGE_MKV_TAIL_THRESHOLD_BYTES, RING_CHUNK_STEP_DOWNS,
 };
 pub use watch_party::{
     normalize_ws_server_url, WatchPartyManager, WatchPartyStatus, WatchPartySyncPayload,

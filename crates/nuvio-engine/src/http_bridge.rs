@@ -26,6 +26,7 @@ use crate::error::EngineResult;
 use crate::p2p::{infer_video_content_type, TorrentEngine, TorrentStats};
 use crate::range_ring::{
     build_range_http_client, sanitize_proxy_headers, GlobalBufferBudget, RemoteHttpProxySession,
+    DEFAULT_PROXY_IDLE_SECS,
 };
 
 pub const STREAM_CHUNK_SIZE: usize = 1024 * 1024;
@@ -235,13 +236,33 @@ impl LocalHttpBridge {
         Arc::clone(&self.proxy_budget)
     }
 
-    /// Registers an active `RemoteHttpProxySession` under `session_id`.
+    /// Registers an active `RemoteHttpProxySession` under `session_id`, cancelling any previous
+    /// session on overwrite and lazily reaping idle orphaned sessions.
     pub async fn register_http_proxy(
         &self,
         session_id: String,
         session: Arc<RemoteHttpProxySession>,
     ) {
-        self.http_proxies.write().await.insert(session_id, session);
+        let mut stale = Vec::new();
+        {
+            let mut map = self.http_proxies.write().await;
+            if let Some(prev) = map.insert(session_id, session) {
+                stale.push(prev);
+            }
+            let expired_keys: Vec<String> = map
+                .iter()
+                .filter(|(_, s)| s.is_idle_expired(DEFAULT_PROXY_IDLE_SECS))
+                .map(|(k, _)| k.clone())
+                .collect();
+            for key in expired_keys {
+                if let Some(old) = map.remove(&key) {
+                    stale.push(old);
+                }
+            }
+        }
+        for s in stale {
+            s.cancel_all();
+        }
     }
 
     /// Probes `url`, registers an 8-worker parallel Range proxy session, and returns its metadata.
@@ -622,13 +643,19 @@ async fn handle_proxy(
                 resp_headers.insert(CONTENT_LENGTH, val);
             }
         }
-        let body_stream = futures_util::stream::unfold(upstream, |mut r| async move {
-            match r.chunk().await {
-                Ok(Some(chunk)) => Some((Ok::<bytes::Bytes, std::io::Error>(chunk), r)),
-                Ok(None) => None,
-                Err(e) => Some((Err(std::io::Error::other(e)), r)),
-            }
-        });
+        let reader_guard = session.acquire_reader();
+        let body_stream = futures_util::stream::unfold(
+            (upstream, reader_guard),
+            |(mut r, guard)| async move {
+                match r.chunk().await {
+                    Ok(Some(chunk)) => {
+                        Some((Ok::<bytes::Bytes, std::io::Error>(chunk), (r, guard)))
+                    }
+                    Ok(None) => None,
+                    Err(e) => Some((Err(std::io::Error::other(e)), (r, guard))),
+                }
+            },
+        );
         return (StatusCode::OK, resp_headers, Body::from_stream(body_stream)).into_response();
     }
 
@@ -663,9 +690,10 @@ async fn handle_proxy(
         }
     }
 
+    let reader_guard = session.acquire_reader();
     let body_stream = futures_util::stream::unfold(
-        (session, start, end.saturating_add(1)),
-        |(sess, pos, limit)| async move {
+        (session, start, end.saturating_add(1), reader_guard),
+        |(sess, pos, limit, guard)| async move {
             if pos >= limit {
                 return None;
             }
@@ -680,9 +708,15 @@ async fn handle_proxy(
                         chunk
                     };
                     let next_pos = pos.saturating_add(out.len() as u64);
-                    Some((Ok::<bytes::Bytes, std::io::Error>(out), (sess, next_pos, limit)))
+                    Some((
+                        Ok::<bytes::Bytes, std::io::Error>(out),
+                        (sess, next_pos, limit, guard),
+                    ))
                 }
-                Err(e) => Some((Err(std::io::Error::other(e.to_string())), (sess, limit, limit))),
+                Err(e) => Some((
+                    Err(std::io::Error::other(e.to_string())),
+                    (sess, limit, limit, guard),
+                )),
             }
         },
     );

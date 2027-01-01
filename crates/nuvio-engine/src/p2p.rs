@@ -814,6 +814,19 @@ impl TorrentEngine {
             return Err(EngineError::P2p("selected file index missing".into()));
         };
 
+        if let Some(free_bytes) = available_disk_bytes(&self.cache_dir) {
+            const MIN_HEADROOM_BYTES: u64 = 512 * 1024 * 1024;
+            let required = file_len.saturating_add(MIN_HEADROOM_BYTES);
+            if free_bytes < required {
+                let _ = self.delete_torrent_with_retry(torrent_id).await;
+                let need_gb = required as f64 / (1024.0 * 1024.0 * 1024.0);
+                let free_gb = free_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+                return Err(EngineError::P2p(format!(
+                    "Not enough free disk space for this P2P file: need {need_gb:.1} GB (including 0.5 GB headroom), only {free_gb:.1} GB free. Pick a smaller stream, use a direct HTTP stream, or free up disk space."
+                )));
+            }
+        }
+
         if req.file_idx != Some(selected_idx) {
             let mut only_files = HashSet::new();
             only_files.insert(selected_idx);
@@ -1085,6 +1098,39 @@ impl TorrentEngine {
         self.stop_all_unlocked().await?;
         sweep_orphan_cache(&self.cache_dir).await
     }
+}
+
+/// Returns available bytes for the caller on the filesystem containing `path`.
+#[cfg(windows)]
+pub fn available_disk_bytes(path: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+
+    extern "system" {
+        fn GetDiskFreeSpaceExW(
+            lp_directory_name: *const u16,
+            lp_free_bytes_available_to_caller: *mut u64,
+            lp_total_number_of_bytes: *mut u64,
+            lp_total_number_of_free_bytes: *mut u64,
+        ) -> i32;
+    }
+
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut free_avail: u64 = 0;
+    let mut total: u64 = 0;
+    let mut total_free: u64 = 0;
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(wide.as_ptr(), &mut free_avail, &mut total, &mut total_free)
+    };
+    (ok != 0).then_some(free_avail)
+}
+
+#[cfg(not(windows))]
+pub fn available_disk_bytes(_path: &Path) -> Option<u64> {
+    None
 }
 
 #[cfg(test)]

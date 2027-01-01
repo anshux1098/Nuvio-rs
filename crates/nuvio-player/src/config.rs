@@ -166,6 +166,10 @@ impl MpvLaunchConfig {
         }
         if let Some(len) = video_size_bytes {
             if len >= LARGE_FILE_BUFFER_THRESHOLD_BYTES {
+                // Respect explicit LowMemory profile instead of forcing 150/50 MiB.
+                if self.graphics_profile == GraphicsProfile::LowMemory {
+                    return ("64MiB", "16MiB", 15, 15);
+                }
                 return ("150MiB", "50MiB", 30, 30);
             }
         }
@@ -177,18 +181,29 @@ impl MpvLaunchConfig {
         )
     }
 
-    /// Auto-bumps demuxer buffer limits to `150 MiB` / `30s` when playing files `>= 10 GiB`.
+    /// Auto-bumps demuxer buffer limits for files `>= 10 GiB`, respecting explicit `LowMemory`.
     pub fn with_large_file_buffer(mut self, file_len_bytes: Option<u64>) -> Self {
         if let Some(len) = file_len_bytes {
             if len >= LARGE_FILE_BUFFER_THRESHOLD_BYTES {
-                if matches!(self.demuxer_max_bytes.as_str(), "32MiB" | "64MiB") {
-                    self.demuxer_max_bytes = "150MiB".to_string();
+                if self.graphics_profile == GraphicsProfile::LowMemory {
+                    if self.demuxer_max_bytes == "32MiB" {
+                        self.demuxer_max_bytes = "64MiB".to_string();
+                    }
+                    if self.demuxer_max_back_bytes == "8MiB" {
+                        self.demuxer_max_back_bytes = "16MiB".to_string();
+                    }
+                    self.demuxer_readahead_secs = self.demuxer_readahead_secs.max(15);
+                    self.cache_secs = self.cache_secs.max(15);
+                } else {
+                    if matches!(self.demuxer_max_bytes.as_str(), "32MiB" | "64MiB") {
+                        self.demuxer_max_bytes = "150MiB".to_string();
+                    }
+                    if matches!(self.demuxer_max_back_bytes.as_str(), "8MiB" | "16MiB") {
+                        self.demuxer_max_back_bytes = "50MiB".to_string();
+                    }
+                    self.demuxer_readahead_secs = self.demuxer_readahead_secs.max(30);
+                    self.cache_secs = self.cache_secs.max(30);
                 }
-                if matches!(self.demuxer_max_back_bytes.as_str(), "8MiB" | "16MiB") {
-                    self.demuxer_max_back_bytes = "50MiB".to_string();
-                }
-                self.demuxer_readahead_secs = self.demuxer_readahead_secs.max(30);
-                self.cache_secs = self.cache_secs.max(30);
             }
         }
         self
@@ -278,6 +293,10 @@ impl MpvLaunchConfig {
         opts.insert("cache-pause-initial".to_string(), json!("yes"));
         opts.insert("cache-pause-wait".to_string(), json!(1));
         opts.insert("network-timeout".to_string(), json!(15));
+        opts.insert("demuxer-lavf-probesize".to_string(), json!(1_048_576));
+        opts.insert("demuxer-lavf-analyzeduration".to_string(), json!(1.5));
+        #[cfg(target_os = "windows")]
+        opts.insert("d3d11-flip".to_string(), json!("yes"));
         opts.insert(
             "stream-lavf-o".to_string(),
             json!("reconnect=1,reconnect_streamed=1,reconnect_delay_max=3"),
@@ -409,7 +428,9 @@ impl MpvLaunchConfig {
         if self.map_dv7_to_hevc {
             opts.insert("vo".to_string(), json!("gpu-next,gpu"));
             opts.insert("target-colorspace-hint".to_string(), json!("yes"));
-            opts.insert("hdr-compute-peak".to_string(), json!("yes"));
+            if self.graphics_profile != GraphicsProfile::LowMemory {
+                opts.insert("hdr-compute-peak".to_string(), json!("yes"));
+            }
         }
 
         #[cfg(target_os = "windows")]

@@ -11,7 +11,10 @@ import type {
   VideoAdjustments,
 } from "../types/player";
 import { DEFAULT_VIDEO_ADJUSTMENTS } from "../types/player";
-import { prepareHttpStreamForPlayback } from "../utils/httpProxy";
+import {
+  isEphemeralLoopbackProxyUrl,
+  prepareHttpStreamForPlayback,
+} from "../utils/httpProxy";
 import type {
   AddonStreamGroup,
   AddonSubtitleGroup,
@@ -996,6 +999,7 @@ export function PlayerOverlay({
       targetContentType,
       targetFallbackStreams,
       targetLinkCacheKey,
+      targetLocalSessionId,
       targetP2pSessionId,
       targetPreferredHint?.bingeGroup,
       targetPreferredHint?.resolution,
@@ -2146,14 +2150,16 @@ export function PlayerOverlay({
 
         if (targetLinkCacheKey) {
           if (isHttp) {
-            void invoke("stream_link_cache_set", {
-              entry: {
-                cache_key: targetLinkCacheKey,
-                url: rawCacheUrl,
-                headers: rawCacheHeaders ?? {},
-                resolution: opt.stream.score?.resolution ?? null,
-              },
-            }).catch(() => {});
+            if (!isEphemeralLoopbackProxyUrl(rawCacheUrl)) {
+              void invoke("stream_link_cache_set", {
+                entry: {
+                  cache_key: targetLinkCacheKey,
+                  url: rawCacheUrl,
+                  headers: rawCacheHeaders ?? {},
+                  resolution: opt.stream.score?.resolution ?? null,
+                },
+              }).catch(() => {});
+            }
           } else {
             void invoke("stream_link_cache_invalidate", {
               cacheKey: targetLinkCacheKey,
@@ -2202,6 +2208,7 @@ export function PlayerOverlay({
       switchingSourceKey,
       target,
       targetLinkCacheKey,
+      targetLocalSessionId,
       targetP2pSessionId,
       targetPreferredHint?.bingeGroup,
       targetPreferredHint?.resolution,
@@ -2483,6 +2490,7 @@ export function PlayerOverlay({
       targetContentId,
       targetContentType,
       targetEpisodeTitle,
+      targetLocalSessionId,
       targetP2pSessionId,
       targetPoster,
       targetPreferredHint,

@@ -17,6 +17,25 @@ export interface PreparedHttpPlayback {
 }
 
 /**
+ * Returns `true` for ephemeral loopback proxy URLs (such as `veloce-4k`'s `/play/<token>` or
+ * `/hls/<token>`) that expire when the local addon restarts and must never be stored in
+ * `stream_link_cache`.
+ */
+export function isEphemeralLoopbackProxyUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl.trim());
+    const host = parsed.hostname.toLowerCase();
+    const isLoopback =
+      host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "[::1]";
+    if (!isLoopback) return false;
+    const p = parsed.pathname.toLowerCase();
+    return p.startsWith("/play/") || p.startsWith("/hls/") || p.startsWith("/proxy/");
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Starts the in-process 8-worker parallel Range proxy for remote non-HLS HTTP(S) streams.
  * Loopback proxies (e.g. `veloce-4k` `/play/<token>`) and HLS playlists bypass proxying
  * automatically so there is never a triple-hop or double-buffering.

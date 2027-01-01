@@ -3,9 +3,21 @@
 use std::cmp::Reverse;
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
+use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinSet;
+
+const ADDON_CIRCUIT_FAIL_THRESHOLD: u32 = 2;
+const ADDON_CIRCUIT_COOLDOWN_SECS: u64 = 60;
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
 
 use crate::addon::{
     AddonClient, Manifest, MetaPreview, MetaResponse, StreamItem, SubtitleItem,
@@ -69,6 +81,8 @@ pub struct AddonSubtitleGroup {
 pub struct AddonAggregator {
     client: AddonClient,
     stream_cache: Arc<StreamCache>,
+    /// Per-addon circuit breaker: `manifest_url -> (consecutive_failures, cooldown_until_unix)`.
+    addon_circuit: Arc<DashMap<String, (u32, u64)>>,
 }
 
 impl Default for AddonAggregator {
@@ -82,6 +96,7 @@ impl AddonAggregator {
         Self {
             client,
             stream_cache: Arc::new(StreamCache::new()),
+            addon_circuit: Arc::new(DashMap::new()),
         }
     }
 
@@ -92,6 +107,33 @@ impl AddonAggregator {
         Self {
             client,
             stream_cache: Arc::new(StreamCache::with_persistent(persistent)),
+            addon_circuit: Arc::new(DashMap::new()),
+        }
+    }
+
+    fn is_addon_cooling_down(&self, manifest_url: &str) -> bool {
+        let now = now_unix_secs();
+        if let Some(entry) = self.addon_circuit.get(manifest_url) {
+            if entry.1 > now {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn record_addon_success(&self, manifest_url: &str) {
+        self.addon_circuit.remove(manifest_url);
+    }
+
+    fn record_addon_failure(&self, manifest_url: &str) {
+        let now = now_unix_secs();
+        let mut entry = self
+            .addon_circuit
+            .entry(manifest_url.to_string())
+            .or_insert((0, 0));
+        entry.0 = entry.0.saturating_add(1);
+        if entry.0 >= ADDON_CIRCUIT_FAIL_THRESHOLD {
+            entry.1 = now.saturating_add(ADDON_CIRCUIT_COOLDOWN_SECS);
         }
     }
 
@@ -355,10 +397,14 @@ impl AddonAggregator {
                 let key_owned = cache_key.clone();
                 tokio::spawn(async move {
                     if let Ok(guard) = agg.stream_cache.acquire_singleflight(&key_owned) {
-                        let fresh = agg
+                        let (fresh, no_store) = agg
                             .fetch_streams_live(&targets_owned, &mt_owned, &vid_owned, |_| {})
                             .await;
-                        let stored = agg.stream_cache.store(&key_owned, fresh).await;
+                        let stored = if no_store {
+                            Arc::new(fresh)
+                        } else {
+                            agg.stream_cache.store(&key_owned, fresh).await
+                        };
                         guard.finish(Ok(stored));
                     }
                 });
@@ -381,10 +427,14 @@ impl AddonAggregator {
             }
         };
 
-        let result = self
+        let (result, no_store) = self
             .fetch_streams_live(targets, media_type, video_id, on_group)
             .await;
-        let stored = self.stream_cache.store(&cache_key, result.clone()).await;
+        let stored = if no_store {
+            Arc::new(result.clone())
+        } else {
+            self.stream_cache.store(&cache_key, result.clone()).await
+        };
         guard.finish(Ok(stored));
         result
     }
@@ -395,7 +445,7 @@ impl AddonAggregator {
         media_type: &str,
         video_id: &str,
         mut on_group: F,
-    ) -> Vec<AddonStreamGroup>
+    ) -> (Vec<AddonStreamGroup>, bool)
     where
         F: FnMut(AddonStreamGroup),
     {
@@ -408,6 +458,14 @@ impl AddonAggregator {
             {
                 continue;
             }
+            if self.is_addon_cooling_down(&target.manifest_url) {
+                tracing::debug!(
+                    addon_id = %target.manifest.id,
+                    manifest_url = %target.manifest_url,
+                    "[nuvio-aggregator] skipping cooling-down addon"
+                );
+                continue;
+            }
             let client = self.client.clone();
             let mt = media_type.to_string();
             let vid = video_id.to_string();
@@ -417,17 +475,24 @@ impl AddonAggregator {
             let sort_order = target.sort_order;
 
             join_set.spawn(async move {
-                let res = client.fetch_streams(&manifest_url, &mt, &vid, false).await;
+                let res = client
+                    .fetch_streams_with_cache_hint(&manifest_url, &mt, &vid, false)
+                    .await;
                 (sort_order, idx, addon_id, addon_name, manifest_url, res)
             });
         }
 
         let mut buffered: Vec<(i32, usize, AddonStreamGroup)> = Vec::new();
         let mut raw_fallback: Vec<(i32, usize, AddonStreamGroup)> = Vec::new();
+        let mut any_no_store = false;
 
         while let Some(joined) = join_set.join_next().await {
             match joined {
-                Ok((order, idx, addon_id, addon_name, manifest_url, Ok(stream_res))) => {
+                Ok((order, idx, addon_id, addon_name, manifest_url, Ok((stream_res, no_store)))) => {
+                    self.record_addon_success(&manifest_url);
+                    if no_store {
+                        any_no_store = true;
+                    }
                     if !stream_res.streams.is_empty() {
                         // Deduplicate within each addon only so one addon responding faster
                         // never wipes overlapping streams from another addon's pill/group
@@ -477,6 +542,7 @@ impl AddonAggregator {
                     }
                 }
                 Ok((_, _, addon_id, addon_name, manifest_url, Err(err))) => {
+                    self.record_addon_failure(&manifest_url);
                     tracing::warn!(
                         addon_id = %addon_id,
                         addon_name = %addon_name,
@@ -500,7 +566,10 @@ impl AddonAggregator {
             buffered
         };
         final_groups.sort_by_key(|(order, idx, _)| (*order, *idx));
-        final_groups.into_iter().map(|(_, _, group)| group).collect()
+        (
+            final_groups.into_iter().map(|(_, _, group)| group).collect(),
+            any_no_store,
+        )
     }
 
     /// Fetches subtitles concurrently across matching addons, isolating failing addons.
