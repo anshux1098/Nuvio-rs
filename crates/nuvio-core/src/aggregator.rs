@@ -423,19 +423,22 @@ impl AddonAggregator {
         }
 
         let mut buffered: Vec<(i32, usize, AddonStreamGroup)> = Vec::new();
-        let mut seen_keys: HashSet<String> = HashSet::new();
         let mut raw_fallback: Vec<(i32, usize, AddonStreamGroup)> = Vec::new();
 
         while let Some(joined) = join_set.join_next().await {
             match joined {
                 Ok((order, idx, addon_id, addon_name, manifest_url, Ok(stream_res))) => {
                     if !stream_res.streams.is_empty() {
+                        // Deduplicate within each addon only so one addon responding faster
+                        // never wipes overlapping streams from another addon's pill/group
+                        // (e.g. veloce-4k + Torrentio both installed).
+                        let mut addon_seen: HashSet<String> = HashSet::new();
                         let mut strict: Vec<ScoredStreamItem> = Vec::new();
                         let mut all_scored: Vec<ScoredStreamItem> = Vec::new();
                         for stream in stream_res.streams {
                             let score = score_stream(&stream);
                             if let Some(key) = canonical_stream_key(&stream) {
-                                if !seen_keys.insert(key) {
+                                if !addon_seen.insert(key) {
                                     continue;
                                 }
                             }
