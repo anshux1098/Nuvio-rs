@@ -224,11 +224,19 @@ impl GlobalBufferBudget {
     }
 
     pub fn release(&self, bytes: usize) {
-        let _ = self
-            .allocated
-            .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |cur| {
-                Some(cur.saturating_sub(bytes))
-            });
+        let mut cur = self.allocated.load(Ordering::Relaxed);
+        loop {
+            let next = cur.saturating_sub(bytes);
+            match self.allocated.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return,
+                Err(actual) => cur = actual,
+            }
+        }
     }
 }
 
@@ -377,7 +385,7 @@ impl RangeRingBuffer {
 impl Drop for RangeRingBuffer {
     fn drop(&mut self) {
         if let Ok(mut map) = self.chunks.lock() {
-            for (_, chunk) in map.iter() {
+            for chunk in map.values() {
                 self.budget.release(chunk.len());
             }
             map.clear();
