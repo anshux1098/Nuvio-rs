@@ -3486,7 +3486,7 @@ dependencies = [
 
 [[package]]
 name = "nuvio-core"
-version = "4.3.1"
+version = "4.3.2"
 dependencies = [
  "async-trait",
  "axum",
@@ -3502,7 +3502,7 @@ dependencies = [
 
 [[package]]
 name = "nuvio-engine"
-version = "4.3.1"
+version = "4.3.2"
 dependencies = [
  "async-trait",
  "axum",
@@ -3528,7 +3528,7 @@ dependencies = [
 
 [[package]]
 name = "nuvio-mobile-ffi"
-version = "4.3.1"
+version = "4.3.2"
 dependencies = [
  "android_logger",
  "async-trait",
@@ -3550,7 +3550,7 @@ dependencies = [
 
 [[package]]
 name = "nuvio-player"
-version = "4.3.1"
+version = "4.3.2"
 dependencies = [
  "async-trait",
  "serde",
@@ -3562,7 +3562,7 @@ dependencies = [
 
 [[package]]
 name = "nuvio-storage"
-version = "4.3.1"
+version = "4.3.2"
 dependencies = [
  "nuvio-core",
  "nuvio-player",
@@ -3576,7 +3576,7 @@ dependencies = [
 
 [[package]]
 name = "nuvio-tauri"
-version = "4.3.1"
+version = "4.3.2"
 dependencies = [
  "async-trait",
  "nuvio-core",

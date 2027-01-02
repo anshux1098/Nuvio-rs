@@ -87,13 +87,13 @@ Think of **Nuvio** as a fast, modern **shell** for your media — inspired by th
 
 ## Download
 
-Grab the latest release (**v4.3.1**) from [**GitHub Releases**](https://github.com/anshux1098/Nuvio-rs/releases/latest):
+Grab the latest release (**v4.3.2**) from [**GitHub Releases**](https://github.com/anshux1098/Nuvio-rs/releases/latest):
 
 | Platform | Recommended Download | Alternative | Notes |
 | --- | --- | --- | --- |
-| **Windows PC (most laptops & desktops)** | [**`Nuvio_4.3.1_x64-setup.exe`**](https://github.com/anshux1098/Nuvio-rs/releases/latest/download/Nuvio_4.3.1_x64-setup.exe) | [**Portable ZIP**](https://github.com/anshux1098/Nuvio-rs/releases/latest/download/Nuvio_4.3.1_x64-portable.zip) | Installer adds Start Menu entry & `stremio://` link support |
-| **Windows ARM64 (Snapdragon X laptops)** | [**`Nuvio_4.3.1_arm64-setup.exe`**](https://github.com/anshux1098/Nuvio-rs/releases/latest/download/Nuvio_4.3.1_arm64-setup.exe) | [**Portable ZIP**](https://github.com/anshux1098/Nuvio-rs/releases/latest/download/Nuvio_4.3.1_arm64-portable.zip) | Native ARM64 build — no emulation needed |
-| **Android TV / Google TV / Fire TV** | [**`NuvioTV_4.3.1.apk`**](https://github.com/anshux1098/Nuvio-rs/releases/latest/download/NuvioTV_4.3.1.apk) | — | Android 8.0+ (`arm64-v8a` & `armeabi-v7a`, 16 KB aligned) |
+| **Windows PC (most laptops & desktops)** | [**`Nuvio_4.3.2_x64-setup.exe`**](https://github.com/anshux1098/Nuvio-rs/releases/latest/download/Nuvio_4.3.2_x64-setup.exe) | [**Portable ZIP**](https://github.com/anshux1098/Nuvio-rs/releases/latest/download/Nuvio_4.3.2_x64-portable.zip) | Installer adds Start Menu entry & `stremio://` link support |
+| **Windows ARM64 (Snapdragon X laptops)** | [**`Nuvio_4.3.2_arm64-setup.exe`**](https://github.com/anshux1098/Nuvio-rs/releases/latest/download/Nuvio_4.3.2_arm64-setup.exe) | [**Portable ZIP**](https://github.com/anshux1098/Nuvio-rs/releases/latest/download/Nuvio_4.3.2_arm64-portable.zip) | Native ARM64 build — no emulation needed |
+| **Android TV / Google TV / Fire TV** | [**`NuvioTV_4.3.2.apk`**](https://github.com/anshux1098/Nuvio-rs/releases/latest/download/NuvioTV_4.3.2.apk) | — | Android 8.0+ (`arm64-v8a` & `armeabi-v7a`, 16 KB aligned) |
 | **Checksums (Windows & Android TV)** | [**`SHA256SUMS.txt`**](https://github.com/anshux1098/Nuvio-rs/releases/latest/download/SHA256SUMS.txt) | [**`NuvioTV-SHA256SUMS.txt`**](https://github.com/anshux1098/Nuvio-rs/releases/latest/download/NuvioTV-SHA256SUMS.txt) | Verify file integrity before installing |
 
 <details>
@@ -101,7 +101,7 @@ Grab the latest release (**v4.3.1**) from [**GitHub Releases**](https://github.c
 
 - **Windows SmartScreen:** Community builds are currently unsigned, so Windows may show *"Windows protected your PC"*. Click **More info → Run anyway** (you can optionally verify the SHA-256 hash against `SHA256SUMS.txt` first).
 - **Installer vs. Portable ZIP:** Pick the **`*-setup.exe`** installer if you want normal installation and `stremio://` links. Pick the **`*-portable.zip`** if you just want to unzip and run `Nuvio.exe` with no install.
-- **Android TV sideloading:** Transfer `NuvioTV_4.3.1.apk` to your TV using **Downloader**, **Send Files to TV**, or `adb install NuvioTV_4.3.1.apk`, allow *Install unknown apps* for that app, and open it. Note that CI APKs are currently debug-signed, so Play Protect may show a standard sideload warning.
+- **Android TV sideloading:** Transfer `NuvioTV_4.3.2.apk` to your TV using **Downloader**, **Send Files to TV**, or `adb install NuvioTV_4.3.2.apk`, allow *Install unknown apps* for that app, and open it. Note that CI APKs are currently debug-signed, so Play Protect may show a standard sideload warning.
 - **Not sure if your PC is x64 or ARM64?** Almost all Intel/AMD Windows PCs are **x64**. Only Snapdragon / ARM laptops need **ARM64**.
 
 </details>
@@ -125,12 +125,20 @@ Grab the latest release (**v4.3.1**) from [**GitHub Releases**](https://github.c
 
 ---
 
-## What's New in v4.3.1
+## What's New in v4.3.2
+
+- **Even Leaner Desktop Idle RAM (Full Hardware Smoothness):** Added `ICoreWebView2_3::TrySuspend` / `Resume` when minimized (automatically skipped during playback), lazy-mounted offscreen Home shelves (`useState(false)` until intersecting), and tightened WebView2 GPU/V8 caps (`--force-gpu-mem-available-mb=32`, `--js-flags=--max-old-space-size=96`) while keeping full hardware GPU compositing.
+- **Co-op P2P Polish & Apache-2.0 Attribution:** Added `CANCEL` broadcast to co-op peers upon piece completion, avoided disconnecting an innocent final peer on multi-peer co-op SHA-1 mismatches, and included full upstream Apache-2.0 `LICENSE` and `NOTICE` files in `crates/vendor/librqbit/`.
+
+<details>
+<summary><strong>Previous release highlights (v4.3.1)</strong></summary>
 
 - **ARM64 `libmpv` Crash Fix:** Switched `demuxer-cache-state` property reads from `"node"` to JSON `"string"` parsing, eliminating the `0xC0000005` crash on Windows ARM64 and restoring accurate live cache telemetry in **Stats for Nerds**.
 - **2×–4× Faster 4K P2P Startup (Multi-Peer Co-op Block Downloading):** Vendored `librqbit` now splits large head-of-line streaming pieces (`≥ 512 KiB`) across multiple peers in `1 MiB` batches with `1s` endgame hedging, strict deadlock-free lock ordering, co-prioritized tail metadata (`Cues`/`moov`), and duplicate-request filtering — cutting `20 GiB` `16 MiB`-piece startup from `33.9 s` → **`14.5 s`** live (`466 ms` tail seek, `0 ms` post-tail resume). Reverted Windows listener to `TcpOnly` to avoid `librqbit-utp` `os error 10054` dispatcher failures.
 - **Massive Idle RAM Reduction (-58% Total Working Set):** Capped WebView2 GPU/JS/disk caches (`--force-gpu-mem-available-mb=64`, `--js-flags=--max-old-space-size=128`, `--disk-cache-size=10485760`), enabled `ICoreWebView2_19::SetMemoryUsageTargetLevel(Low)` when minimized/unfocused, removed full-surface `backdrop-filter: blur(32px)` and full-screen loading blurs, added `contentVisibility: "auto"` on Home shelves, and tuned TMDB backdrops to `w780` — dropping total idle Working Set from **`707 MiB` → `297 MiB`** (`~41 MiB` private Rust backend).
 - **Pre-Release Stability & Security Audit:** Bumped addon stream timeout back to `15s` (so slower local companions never time out early), fixed UTF-8 slicing panic in `p2p.rs`, added concurrent torrent stream cap + `spawn_blocking` disk checks + disk-space guard for `AlreadyManaged` torrents, hardened `range_ring.rs` SSRF/redirect/206 validation and pin fast-path, stopped circuit breaker tripping on `404`/`400`, skipped caching incomplete stream results, and fixed player close/ghost-init edge cases.
+
+</details>
 
 <details>
 <summary><strong>Previous release highlights (v4.3.0)</strong></summary>
