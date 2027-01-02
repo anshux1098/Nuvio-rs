@@ -254,6 +254,10 @@ impl PlayerSessionState {
             .unwrap_or(false)
     }
 
+    pub(crate) fn is_player_active(&self) -> bool {
+        self.inner.try_lock().map(|g| g.initialized).unwrap_or(true)
+    }
+
     fn set_initialized(&self, initialized: bool) {
         if let Ok(mut guard) = self.inner.lock() {
             guard.initialized = initialized;

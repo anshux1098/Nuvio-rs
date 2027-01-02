@@ -74,13 +74,19 @@ where
 }
 
 #[cfg(windows)]
-fn set_webview_memory_usage_low(window: &tauri::Window, low: bool) {
+fn set_webview_memory_usage_low(window: &tauri::Window, low: bool, suspend_when_idle: bool) {
     let Some(webview) = window.app_handle().get_webview_window(window.label()) else {
         return;
     };
+    let player_active = window
+        .app_handle()
+        .try_state::<PlayerSessionState>()
+        .map(|s| s.is_player_active())
+        .unwrap_or(false);
+    let should_suspend = suspend_when_idle && !player_active;
     let _ = webview.with_webview(move |platform_webview| {
         use webview2_com::Microsoft::Web::WebView2::Win32::{
-            ICoreWebView2_19, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+            ICoreWebView2_19, ICoreWebView2_3, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
             COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
         };
         use windows_core::Interface;
@@ -94,6 +100,13 @@ fn set_webview_memory_usage_low(window: &tauri::Window, low: bool) {
             if let Ok(core) = platform_webview.controller().CoreWebView2() {
                 if let Ok(core19) = core.cast::<ICoreWebView2_19>() {
                     let _ = core19.SetMemoryUsageTargetLevel(level);
+                }
+                if let Ok(core3) = core.cast::<ICoreWebView2_3>() {
+                    if should_suspend {
+                        let _ = core3.TrySuspend(None);
+                    } else if !low {
+                        let _ = core3.Resume();
+                    }
                 }
             }
         }
@@ -187,11 +200,11 @@ pub fn run() {
             #[cfg(windows)]
             tauri::WindowEvent::Focused(focused) => {
                 let minimized = window.is_minimized().unwrap_or(false);
-                set_webview_memory_usage_low(window, minimized || !focused);
+                set_webview_memory_usage_low(window, minimized || !focused, minimized);
             }
             #[cfg(windows)]
             tauri::WindowEvent::Resized(_) if window.is_minimized().unwrap_or(false) => {
-                set_webview_memory_usage_low(window, true);
+                set_webview_memory_usage_low(window, true, true);
             }
             _ => {}
         })

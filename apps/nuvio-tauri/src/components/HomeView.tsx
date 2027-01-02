@@ -243,7 +243,7 @@ function VirtualizedPosterShelf({
   const sectionRef = useRef<HTMLElement | null>(null);
   const scrollerRef = useRef<HTMLDivElement | null>(null);
   const scrollLeftRef = useRef(0);
-  const [isNearViewport, setIsNearViewport] = useState(true);
+  const [isNearViewport, setIsNearViewport] = useState(false);
   const [range, setRange] = useState<{ start: number; end: number }>({
     start: 0,
     end: 14,
