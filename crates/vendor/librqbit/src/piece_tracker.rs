@@ -39,6 +39,14 @@ pub struct InflightPiece {
     pub started: Instant,
 }
 
+/// Completion metadata returned when removing a piece from inflight/co-op tracking.
+#[derive(Debug, Clone)]
+pub struct InflightDone {
+    pub elapsed: Duration,
+    pub coop_peers: Vec<PeerHandle>,
+    pub was_coop: bool,
+}
+
 /// Tracks a blocking streaming piece being downloaded cooperatively by multiple peers in parallel.
 #[derive(Debug, Clone)]
 struct CoopPieceState {
@@ -176,15 +184,14 @@ impl PieceTracker {
                 checked_blocking_head = true;
                 if (req.peer_has_piece)(piece) {
                     let total_chunks = self.chunks.get_lengths().chunks_per_piece(piece);
-                    if total_chunks >= COOP_MIN_CHUNKS {
-                        if let Some(batch) =
+                    if total_chunks >= COOP_MIN_CHUNKS
+                        && let Some(batch) =
                             self.try_assign_coop_batch(piece, req.peer, total_chunks)
-                        {
-                            return AcquireResult::Coop {
-                                piece,
-                                chunks: batch,
-                            };
-                        }
+                    {
+                        return AcquireResult::Coop {
+                            piece,
+                            chunks: batch,
+                        };
                     }
                 }
             }
@@ -273,12 +280,12 @@ impl PieceTracker {
                 if self.chunks.is_chunk_downloaded(piece, idx) {
                     continue;
                 }
-                if let Some((owner, assigned_at)) = coop.chunk_owners[idx as usize] {
-                    if owner != peer && now.saturating_duration_since(assigned_at) >= COOP_ENDGAME_REASSIGN
-                    {
-                        coop.chunk_owners[idx as usize] = Some((peer, now));
-                        batch.push(idx);
-                    }
+                if let Some((owner, assigned_at)) = coop.chunk_owners[idx as usize]
+                    && owner != peer
+                    && now.saturating_duration_since(assigned_at) >= COOP_ENDGAME_REASSIGN
+                {
+                    coop.chunk_owners[idx as usize] = Some((peer, now));
+                    batch.push(idx);
                 }
             }
         }
@@ -352,12 +359,28 @@ impl PieceTracker {
     /// Returns download duration if piece was in-flight.
     /// Note: Does NOT mark the piece as downloaded - caller should do hash check
     /// and then call `mark_piece_hash_ok` or `mark_piece_hash_failed`.
+    #[allow(dead_code)]
     pub fn take_inflight(&mut self, piece: ValidPieceIndex) -> Option<Duration> {
+        self.take_inflight_done(piece).map(|done| done.elapsed)
+    }
+
+    /// Remove piece from inflight or co-op tracking, returning elapsed time and any
+    /// participating co-op peers so callers can send `CANCEL` and avoid blaming an
+    /// innocent peer on a multi-peer SHA-1 failure.
+    pub fn take_inflight_done(&mut self, piece: ValidPieceIndex) -> Option<InflightDone> {
         if let Some(inflight) = self.inflight.remove(&piece) {
-            return Some(inflight.started.elapsed());
+            return Some(InflightDone {
+                elapsed: inflight.started.elapsed(),
+                coop_peers: Vec::new(),
+                was_coop: false,
+            });
         }
         let coop = self.coop_pieces.remove(&piece)?;
-        Some(coop.started.elapsed())
+        Some(InflightDone {
+            elapsed: coop.started.elapsed(),
+            coop_peers: coop.peers.into_iter().collect(),
+            was_coop: true,
+        })
     }
 
     /// Mark piece as downloaded after successful hash verification.
@@ -1014,7 +1037,7 @@ mod tests {
             other => panic!("Expected Coop for peer_b, got {:?}", other),
         };
         assert_eq!(batch_b.len(), COOP_BATCH_SIZE);
-        assert_eq!(batch_b[0], COOP_BATCH_SIZE as u32);
+        assert_eq!(batch_b[0], u32::try_from(COOP_BATCH_SIZE).unwrap());
         assert!(tracker.is_peer_allowed_for_piece(p0, peer_a));
         assert!(tracker.is_peer_allowed_for_piece(p0, peer_b));
 
@@ -1022,5 +1045,11 @@ mod tests {
         assert_eq!(tracker.release_pieces_owned_by(peer_a), 1);
         assert!(!tracker.is_peer_allowed_for_piece(p0, peer_a));
         assert!(tracker.is_peer_allowed_for_piece(p0, peer_b));
+
+        // Completing a co-op piece reports was_coop=true and returns remaining co-op peers.
+        let done = tracker.take_inflight_done(p0).expect("Expected InflightDone");
+        assert!(done.was_coop);
+        assert_eq!(done.coop_peers, vec![peer_b]);
+        assert!(tracker.take_inflight_done(p0).is_none());
     }
 }

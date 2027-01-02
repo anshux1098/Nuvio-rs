@@ -1,0 +1,31 @@
+librqbit (vendored copy for nuvio-rs)
+Copyright (c) Igor Katson and contributors
+Upstream: https://github.com/ikatson/rqbit (crate `librqbit` v9.1.0)
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Modifications made by nuvio-rs (2027):
+- src/chunk_tracker.rs:
+  Added `ChunkTracker::is_chunk_downloaded(piece, chunk_index)` helper so
+  piece stealing and multi-peer co-op downloads skip already-written chunks.
+- src/piece_tracker.rs:
+  Added `CoopPieceState`, `InflightDone`, `take_inflight_done`, and
+  `AcquireResult::Coop { piece, chunks }` to split the head-of-line blocking
+  streaming piece (>= 32 chunks / 512 KiB) across multiple peers in 64-chunk
+  (1 MiB) batches with 1s endgame hedging, `is_peer_allowed_for_piece`,
+  peer-disconnect cleanup, and unit tests.
+- src/torrent_state/live/mod.rs:
+  Updated `acquire_next_piece`, `task_peer_chunk_requester`, and `write_to_disk`
+  to support co-op chunk batches, skip already-downloaded and already-inflight
+  chunks, enforce strict `per_piece_locks -> state._locked` ordering to prevent
+  AB-BA deadlocks during SHA-1 verification, cancel leftover co-op chunk
+  requests upon completion, avoid disconnecting the final peer on a multi-peer
+  co-op SHA-1 mismatch, and lower duplicate-request race logging from `warn!`
+  to `debug!`.
+- src/torrent_state/live/peer/mod.rs:
+  Added `LivePeerState::has_inflight_request(&ChunkInfo)`.
+- src/torrent_state/live/peers/mod.rs:
+  Added `PeerStates::cancel_piece_for_peer`.
+- src/torrent_state/streaming.rs:
+  Co-prioritized the streamed file's final piece directly behind Piece 0 when
+  starting within the first 32 MiB so MKV Cues / MP4 moov tail metadata is
+  ready immediately.

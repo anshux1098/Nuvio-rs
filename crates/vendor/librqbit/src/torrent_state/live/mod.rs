@@ -1922,7 +1922,7 @@ impl PeerHandler {
             // hold per_piece_locks across mark_chunk_downloaded.
             drop(ppl_guard);
 
-            let full_piece_download_time = {
+            let inflight_done = {
                 let mut g = state.lock_write("mark_chunk_downloaded");
                 let chunk_marking_result = g.get_pieces_mut()?.mark_chunk_downloaded(piece);
                 trace!(?piece, chunk_marking_result=?chunk_marking_result);
@@ -1931,7 +1931,7 @@ impl PeerHandler {
                     Some(ChunkMarkingResult::Completed) => {
                         trace!("piece={} done, will write and checksum", piece.index);
                         // Remove from inflight to prevent others from stealing it during hash check.
-                        g.get_pieces_mut()?.take_inflight(chunk_info.piece_index)
+                        g.get_pieces_mut()?.take_inflight_done(chunk_info.piece_index)
                     }
                     Some(ChunkMarkingResult::PreviouslyCompleted) => {
                         // TODO: we might need to send cancellations here.
@@ -1948,10 +1948,19 @@ impl PeerHandler {
                 }
             };
 
-            let full_piece_download_time = match full_piece_download_time {
-                Some(t) => t,
+            let inflight_done = match inflight_done {
+                Some(d) => d,
                 None => return Ok(()),
             };
+            let full_piece_download_time = inflight_done.elapsed;
+
+            // Cancel remaining in-flight requests for this piece across co-op peers now that
+            // every chunk has been written (outside state._locked and per_piece_locks).
+            for coop_peer in &inflight_done.coop_peers {
+                state
+                    .peers
+                    .cancel_piece_for_peer(*coop_peer, chunk_info.piece_index);
+            }
 
             // Wait for any concurrent co-op chunk writes on this piece to finish before SHA-1,
             // then drop the write guard before acquiring state.lock_write below.
@@ -2010,17 +2019,28 @@ impl PeerHandler {
                     state.transmit_haves(chunk_info.piece_index);
                 }
                 false => {
+                    state
+                        .lock_write("mark_piece_broken")
+                        .get_pieces_mut()?
+                        .mark_piece_hash_failed(chunk_info.piece_index);
+                    state.new_pieces_notify.notify_waiters();
+                    if inflight_done.was_coop {
+                        warn!(
+                            id = state.shared.id,
+                            info_hash = ?state.shared.info_hash,
+                            ?addr,
+                            coop_peers = inflight_done.coop_peers.len(),
+                            "checksum for co-op piece={} did not validate; requeuing without disconnecting final peer",
+                            index
+                        );
+                        return Ok(());
+                    }
                     warn!(
                         id = state.shared.id,
                         info_hash = ?state.shared.info_hash,
                         ?addr,
                         "checksum for piece={} did not validate. disconnecting peer.", index
                     );
-                    state
-                        .lock_write("mark_piece_broken")
-                        .get_pieces_mut()?
-                        .mark_piece_hash_failed(chunk_info.piece_index);
-                    state.new_pieces_notify.notify_waiters();
                     anyhow::bail!("i am probably a bogus peer. dying.")
                 }
             };
